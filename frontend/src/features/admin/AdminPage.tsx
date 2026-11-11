@@ -105,7 +105,6 @@ export default function AdminPage() {
                                 key={flow.view}
                                 register={flow.view === 'register'}
                                 reset={flow.view === 'reset'}
-                                mobile={false}
                             />
                         </>
                     ) : (
