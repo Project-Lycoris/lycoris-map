@@ -239,14 +239,6 @@ export const uiMessages = {
     'Login Here.': '去登录',
     'Register Here.': '去注册',
     'Please wait…': '请稍候…',
-    'Third Party Login': '第三方登录',
-    '--OR--': '--或--',
-    'Continue with Apple': '使用 Apple 登录',
-    'Continue with Google': '使用 Google 登录',
-    'Apple login is not available yet. Please use your email or username.':
-        'Apple 登录暂未接入，请使用邮箱或用户名登录。',
-    'Google login is not available yet. Please use your email or username.':
-        'Google 登录暂未接入，请使用邮箱或用户名登录。',
     'Please fill in all required fields.': '请填写所有必填项。',
     'Please log in to open your account.': '请登录后查看账号。',
     'Checking your session…': '正在确认登录状态…',

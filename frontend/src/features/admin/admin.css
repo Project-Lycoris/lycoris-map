@@ -154,53 +154,27 @@
     font: 400 26px/1.3 var(--ui-font-heading);
     margin-bottom: 22px;
 }
-.admin-gate .account-submit {
-    margin-top: 22px;
-    width: 208px;
-    margin-inline: auto;
-    border: 1px solid var(--ui-brand);
-    background: var(--ui-brand-blush);
-    color: var(--ui-brand);
-    font: 500 20px/20px var(--ui-font-logo);
-}
 .admin-gate .account-field {
     width: 100%;
 }
 .admin-gate .auth-form {
     padding: 0;
 }
-.admin-gate .auth-social {
-    margin-top: 22px;
-}
-.admin-gate .auth-social-buttons button {
-    white-space: nowrap;
-}
 .admin-gate .auth-switch button {
     background: transparent;
-    padding: 0;
-    min-height: 22px;
 }
 .admin-login {
     max-width: 375px;
 }
 .admin-login h2 {
-    font: 500 32px/1.2 var(--ui-font-logo);
+    font: 600 26px/1.3 var(--ui-font-heading);
+    color: var(--ui-brand-deep);
     text-align: center;
 }
 .admin-gate .account-fields {
     gap: 16px;
 }
 @media (max-width: 767px) {
-    .admin-gate .auth-social-buttons {
-        width: 100%;
-    }
-    .admin-gate .auth-social-buttons button {
-        width: 100%;
-    }
-    .admin-gate .auth-social-buttons span {
-        flex: 1;
-        text-align: center;
-    }
     .admin-page {
         padding: 22px 11px;
     }
