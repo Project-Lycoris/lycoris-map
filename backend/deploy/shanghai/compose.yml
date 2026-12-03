@@ -110,8 +110,6 @@ services:
       LYCORIS_EDGE_SECRET: ${LYCORIS_EDGE_SECRET:?Set the API Worker shared secret}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - /opt/lycoris/private/tls/lycoris-map.cn/fullchain.pem:/etc/caddy/tls/fullchain.pem:ro
-      - /opt/lycoris/private/tls/lycoris-map.cn/privkey.pem:/etc/caddy/tls/privkey.pem:ro
       - /opt/lycoris/data/caddy:/data
       - /opt/lycoris/data/caddy-config:/config
     cap_drop: [ALL]

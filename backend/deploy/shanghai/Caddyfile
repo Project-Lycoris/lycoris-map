@@ -3,9 +3,10 @@
 # identify the API Worker. Only a request carrying the Worker's exact shared secret
 # (at least 32 characters, matched via CEL equality rather than wildcard header syntax)
 # may supply the client address used for rate limits.
+# Caddy manages both hostnames' certificates in the persistent /data volume.
+# Keep public ports 80/443 reachable for ACME validation and renewal.
 
 lycoris-map.cn {
-    tls /etc/caddy/tls/fullchain.pem /etc/caddy/tls/privkey.pem
     header {
         X-Lycoris-Region shanghai
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -40,7 +41,6 @@ lycoris-map.cn {
 }
 
 www.lycoris-map.cn {
-    tls /etc/caddy/tls/fullchain.pem /etc/caddy/tls/privkey.pem
     header Strict-Transport-Security "max-age=31536000; includeSubDomains"
     redir https://lycoris-map.cn{uri} permanent
 }
