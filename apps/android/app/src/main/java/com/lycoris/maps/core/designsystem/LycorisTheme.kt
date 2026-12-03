@@ -18,6 +18,8 @@ object LycorisColors {
     val SecondaryText = Color(0xFF49454F)
     val Primary = Color(0xFF6750A4)
     val Plum = Color(0xFF5A3850)
+    /** Field and control outlines: 3:1 on the panel surfaces without reading as black. */
+    val Outline = Color(0xFF8E7A93)
     val Blue = Color(0xFF0C79FE)
     val Orange = Color(0xFFFEA90C)
     val Green = Color(0xFF1FBC00)
@@ -27,7 +29,8 @@ object LycorisColors {
 fun LycorisTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = lightColorScheme(
-            primary = LycorisColors.Primary,
+            // The brand plum drives buttons, links, focus and selection, as on the Web.
+            primary = LycorisColors.Plum,
             onPrimary = Color.White,
             surface = LycorisColors.Surface,
             surfaceContainer = LycorisColors.Surface,
@@ -35,6 +38,7 @@ fun LycorisTheme(content: @Composable () -> Unit) {
             onSurface = LycorisColors.Text,
             onSurfaceVariant = LycorisColors.SecondaryText,
             background = LycorisColors.Surface,
+            outline = LycorisColors.Outline,
         ),
         typography = LycorisTypography,
         content = content,

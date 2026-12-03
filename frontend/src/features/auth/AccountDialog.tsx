@@ -86,7 +86,6 @@ export function AccountDialog({
                                     key={view}
                                     register={view === 'register'}
                                     reset={view === 'reset'}
-                                    mobile={mobile}
                                 />
                             )}
                             {(view === 'profile' || view === 'password') && (
