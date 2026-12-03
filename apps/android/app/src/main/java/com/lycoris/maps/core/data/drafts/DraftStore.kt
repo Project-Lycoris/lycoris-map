@@ -1,6 +1,7 @@
 package com.lycoris.maps.core.data.drafts
 
 import android.content.Context
+import android.util.Log
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -75,9 +76,9 @@ abstract class ContributionDatabase : RoomDatabase() {
 
 class RoomDraftStore(private val dao: DraftDao) : DraftStore {
     override fun observe(origin: String, owner: String): Flow<List<ContributionDraft>> =
-        dao.observe(origin, owner).map { values -> values.map(::decode) }
+        dao.observe(origin, owner).map { values -> values.mapNotNull(::decodeOrNull) }
     override suspend fun get(id: String): ContributionDraft? = dao.get(id)?.let(::decode)
-    override suspend fun list(origin: String, owner: String): List<ContributionDraft> = dao.list(origin, owner).map(::decode)
+    override suspend fun list(origin: String, owner: String): List<ContributionDraft> = dao.list(origin, owner).mapNotNull(::decodeOrNull)
     override suspend fun insert(draft: ContributionDraft) { dao.insert(encode(draft)) }
     override suspend fun update(expected: ContributionDraft, next: ContributionDraft): ContributionDraft {
         if (expected.id != next.id || expected.owner != next.owner || expected.origin != next.origin) throw DraftStorageFailure()
@@ -92,6 +93,12 @@ class RoomDraftStore(private val dao: DraftDao) : DraftStore {
     private fun encode(draft: ContributionDraft): DraftEntity {
         if (!draft.isValidCheckpoint()) throw DraftStorageFailure()
         return DraftEntity(draft.id, draft.origin, draft.owner, draft.revision, draft.updatedAt, LycorisJson.encodeToString(draft))
+    }
+    private fun decodeOrNull(entity: DraftEntity): ContributionDraft? = try {
+        decode(entity)
+    } catch (_: DraftStorageFailure) {
+        runCatching { Log.w("LycorisDrafts", "Skipping unreadable draft row id=${entity.id}") }
+        null
     }
     private fun decode(entity: DraftEntity): ContributionDraft = try {
         LycorisJson.decodeFromString<ContributionDraft>(entity.payload).also {

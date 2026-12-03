@@ -143,6 +143,12 @@ fun AccountPanel(
                             focus.clearFocus()
                             logoutAction.run { accounts.logout(); currentOnClose() }
                         },
+                        canClearLocalSession = logoutAction.failure != null,
+                        onClearLocalSession = {
+                            keyboard?.hide()
+                            focus.clearFocus()
+                            logoutAction.run { accounts.clearLocalSession(); currentOnClose() }
+                        },
                     )
                 }
                 AccountPage.EDIT_PROFILE -> account.user?.let { user ->
@@ -315,6 +321,8 @@ private fun ProfileContent(
     onPassword: () -> Unit,
     onMyPlaces: () -> Unit,
     onLogout: () -> Unit,
+    canClearLocalSession: Boolean = false,
+    onClearLocalSession: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var pickerIdentity by remember { mutableStateOf<SessionIdentity?>(null) }
@@ -369,6 +377,11 @@ private fun ProfileContent(
     }
     OutlinedButton(onClick = onLogout, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(24.dp)) {
         Text(language.text("退出登录", "Log Out"), textAlign = TextAlign.Center)
+    }
+    if (canClearLocalSession) {
+        TextButton(onClick = onClearLocalSession, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            Text(language.text("仅在此设备上清除登录状态", "Sign out on this device"), textAlign = TextAlign.Center)
+        }
     }
 }
 

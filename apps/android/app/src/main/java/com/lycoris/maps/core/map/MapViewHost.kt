@@ -32,6 +32,7 @@ data class MapBounds(val south: Double, val north: Double, val west: Double, val
 class NativeMapState {
     internal var map by mutableStateOf<MapLibreMap?>(null)
     internal var googleMap by mutableStateOf<GoogleMap?>(null)
+    internal var googleCoordinates by mutableStateOf<GoogleCoordinates?>(null)
     internal var tencentMap by mutableStateOf<com.tencent.tencentmap.mapsdk.maps.TencentMap?>(null)
     internal var tencentCoordinates by mutableStateOf<TencentCoordinates?>(null)
     var camera by mutableStateOf(MapCamera())
@@ -49,7 +50,10 @@ class NativeMapState {
     internal fun snapshotCamera(): MapCamera {
         googleMap?.let { google ->
             // A failed remote SDK delegate must not make retry/save/provider-switch crash again.
-            return try { google.cameraPosition.toNativeCamera() } catch (_: RuntimeException) { camera }
+            return try {
+                val position = google.cameraPosition
+                googleCoordinates?.camera(position) ?: position.toNativeCamera()
+            } catch (_: RuntimeException) { camera }
         }
         tencentMap?.let { tencent ->
             return try { tencentCoordinates?.camera(tencent.cameraPosition) ?: camera } catch (_: RuntimeException) { camera }
@@ -64,9 +68,11 @@ class NativeMapState {
         val current = snapshotCamera()
         val destination = current.copy(latitude = latitude, longitude = longitude, zoom = zoom)
         googleMap?.let { google ->
-            val position = destination.copy(zoom = zoom.coerceIn(
+            val clamped = destination.copy(zoom = zoom.coerceIn(
                 google.minZoomLevel.toDouble() - 1.0, google.maxZoomLevel.toDouble() - 1.0,
-            )).toGoogleCameraPosition()
+            ))
+            val position = googleCoordinates?.camera(clamped, google.minZoomLevel, google.maxZoomLevel)
+                ?: clamped.toGoogleCameraPosition(google.minZoomLevel, google.maxZoomLevel)
             try {
                 // Padding changes while the panel opens must not interrupt movement mid-flight.
                 google.moveCamera(com.google.android.gms.maps.CameraUpdateFactory.newCameraPosition(position))

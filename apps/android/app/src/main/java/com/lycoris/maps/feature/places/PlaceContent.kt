@@ -76,11 +76,13 @@ private fun PlaceRow(place: Marker, clients: ApiClients, account: AccountState, 
 }
 
 @Composable
-fun PlaceDetailContent(place: Marker, clients: ApiClients, account: AccountState, chinese: Boolean, referenceLat: Double, referenceLng: Double, onFavorite: () -> Unit, onNavigate: () -> Unit, onShare: () -> Unit, onEdit: () -> Unit) {
+fun PlaceDetailContent(place: Marker, clients: ApiClients, account: AccountState, chinese: Boolean, referenceLat: Double?, referenceLng: Double?, onFavorite: () -> Unit, onNavigate: () -> Unit, onShare: () -> Unit, onEdit: () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 30.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(11.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(categoryName(place.category, chinese), Modifier.weight(1f), color = LycorisColors.SecondaryText)
-            Text(distanceLabel(referenceLat, referenceLng, place.lat, place.lng), style = LycorisTextStyles.PlaceDistance, color = LycorisColors.SecondaryText)
+            if (referenceLat != null && referenceLng != null) {
+                Text(distanceLabel(referenceLat, referenceLng, place.lat, place.lng), style = LycorisTextStyles.PlaceDistance, color = LycorisColors.SecondaryText)
+            }
         }
         PlaceMetadataRow(place, chinese)
         if (!place.openingHoursNote.isNullOrBlank()) Text(place.openingHoursNote, style = MaterialTheme.typography.bodyMedium)

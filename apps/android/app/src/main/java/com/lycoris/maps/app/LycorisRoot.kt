@@ -9,6 +9,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lycoris.maps.core.data.PlaceListState
 import com.lycoris.maps.core.data.preferences.MapSource
@@ -25,6 +28,14 @@ import com.lycoris.maps.feature.contributions.ContributionPanel
 @Composable
 fun LycorisRoot(model: HomeViewModel) {
     val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, model) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) model.retryUnverifiedSession()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     val map = rememberNativeMapState()
     val preferences by model.preferences.collectAsStateWithLifecycle()
     val account by model.accounts.state.collectAsStateWithLifecycle()
@@ -156,7 +167,7 @@ fun LycorisRoot(model: HomeViewModel) {
                     if (detail.missing) Text(if (zh) "这个点位已不可用。" else "This place is no longer available.", Modifier.padding(horizontal = 30.dp))
                     detail.place?.let { place ->
                         val fix = devices.location.fix
-                        PlaceDetailContent(place, model.container.clients, account, zh, fix?.latitude ?: map.camera.latitude, fix?.longitude ?: map.camera.longitude,
+                        PlaceDetailContent(place, model.container.clients, account, zh, fix?.latitude, fix?.longitude,
                             onFavorite = { model.favorite(place.id) },
                             onNavigate = {
                                 val destination = NavigationDestination(place.id, place.title, place.lat, place.lng)
