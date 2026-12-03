@@ -178,6 +178,13 @@ impl MarkerWriteService {
         if db_len(&title) > TITLE_MAX {
             return Err(WriteError::BadRequest("title 过长".to_string()));
         }
+        reject_nul(&title, "title")?;
+        if let Some(desc) = req.description.as_deref() {
+            reject_nul(desc, "description")?;
+        }
+        if let Some(note) = opening_hours_note.as_deref() {
+            reject_nul(note, "openingHoursNote")?;
+        }
         // 安全收紧：新建点位不得直接携带图片引用（null/空白归一为 null），
         // 图片只能经上传提案与审核流程关联，避免调用者伪造引用读取他人私有图片。
         let mark_image = normalize_mark_image(req.mark_image.as_deref())?;
@@ -363,6 +370,13 @@ impl MarkerWriteService {
         if db_len(&text.title) > TITLE_MAX {
             return Err(WriteError::BadRequest("title 过长".to_string()));
         }
+        reject_nul(&text.title, "title")?;
+        if let Some(desc) = text.description.as_deref() {
+            reject_nul(desc, "description")?;
+        }
+        if let Some(note) = opening_hours_note.as_deref() {
+            reject_nul(note, "openingHoursNote")?;
+        }
         let (open_time_start, open_time_end) =
             if req.open_time_start.is_some() || req.open_time_end.is_some() {
                 resolve_open_window(req.open_time_start.as_deref(), req.open_time_end.as_deref())?
@@ -394,7 +408,7 @@ impl MarkerWriteService {
             category.as_str(),
             text.title.as_str(),
             text.description.as_deref(),
-            "zh",
+            text.language.as_str(),
             is_public,
             is_active,
             open_time_start.as_deref(),
@@ -596,6 +610,11 @@ impl MarkerWriteService {
                 MSG_RELATED_MARKER_NOT_FOUND.to_string(),
             ));
         }
+        if marker.review_status.eq_ignore_ascii_case("REJECTED") {
+            return Err(WriteError::Conflict(
+                "关联点位已驳回，无法直接通过修改提案".to_string(),
+            ));
+        }
         if proposal.base_marker_version.is_none()
             || (proposal.base_marker_version != Some(marker.version)
                 && proposal.base_content.as_ref()
@@ -625,10 +644,10 @@ impl MarkerWriteService {
                 )
             }
             None => {
-                // Public contributions always update Chinese source content. Only the
-                // explicit admin edit path below can write a manual English translation.
+                // Public text contributions always update Chinese source content, while
+                // metadata-only proposals preserve the marker's existing source language.
                 let mut values = base_values(&marker);
-                values.source_language = "zh".to_string();
+                values.source_language = normalize(Some(&proposal.language)).to_string();
                 values.category = normalize_category(Some(&proposal.category))?;
                 values.categories = proposal.categories.clone();
                 values.opening_hours_note = proposal.opening_hours_note.clone();
@@ -643,10 +662,9 @@ impl MarkerWriteService {
                 values.last_edited_by_owner = proposal.proposer_is_owner;
                 values.title = proposal.title.clone();
                 values.description = proposal.description.clone();
-                (
-                    write_marker_fields(&mut tx, marker.id, values).await?,
-                    "approve",
-                )
+                let updated = write_marker_fields(&mut tx, marker.id, values).await?;
+                set_marker_review_note(&mut tx, updated.id, None).await?;
+                (updated, "approve")
             }
         };
         update_proposal_status(&mut tx, proposal_id, "APPROVED", &actor.username, None).await?;
@@ -1398,6 +1416,13 @@ async fn content_snapshot(
     }))
 }
 
+fn reject_nul(value: &str, field: &str) -> Result<(), WriteError> {
+    if value.contains('\0') {
+        return Err(WriteError::BadRequest(format!("{field} 包含非法字符")));
+    }
+    Ok(())
+}
+
 /// 管理员直接编辑与“先改再通过”共用的校验/写入逻辑（调用方已锁定点位）。
 async fn apply_update_locked(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1433,6 +1458,16 @@ async fn apply_update_locked(
         request_language,
     )
     .await?;
+    if db_len(&text.title) > TITLE_MAX {
+        return Err(WriteError::BadRequest("title 过长".to_string()));
+    }
+    reject_nul(&text.title, "title")?;
+    if let Some(desc) = text.description.as_deref() {
+        reject_nul(desc, "description")?;
+    }
+    if let Some(note) = opening_hours_note.as_deref() {
+        reject_nul(note, "openingHoursNote")?;
+    }
     let target = normalize(Some(&text.language)).to_string();
     let source_edit = target == normalize(Some(&marker.source_language));
     let (open_time_start, open_time_end) =
@@ -1467,6 +1502,7 @@ async fn apply_update_locked(
         values.description = text.description.clone();
     }
     let updated = write_marker_fields(tx, marker.id, values).await?;
+    set_marker_review_note(tx, updated.id, None).await?;
     if !source_edit {
         upsert_translation(
             tx,
@@ -1491,7 +1527,7 @@ fn proposal_as_marker(marker: &MarkerRow, proposal: &EditProposalRow) -> MarkerR
         category: proposal.category.clone(),
         title: proposal.title.clone(),
         description: proposal.description.clone(),
-        source_language: "zh".to_string(),
+        source_language: normalize(Some(&proposal.language)).to_string(),
         is_public: proposal.is_public,
         username: marker.username.clone(),
         user_public_id: marker.user_public_id.clone(),

@@ -1,6 +1,6 @@
 //! Immutable, content-addressed renditions. Resource authorization stays in MediaService.
-use std::collections::HashMap;
-use std::io::{Cursor, Read, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +12,9 @@ use super::{
     DECODE_MAX_ALLOC_BYTES, ImageStore, MAX_DIMENSION, MAX_PIXELS, MAX_READ_BYTES, MediaError,
     OpenedImage,
 };
+
+const RENDITION_CACHE_CAPACITY: usize = 1024;
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -36,11 +39,54 @@ struct Cached {
     content_type: &'static str,
 }
 
-// Only metadata is held in memory, with a hard cap. Originals are immutable in the app;
+// Only metadata is held in memory, with a hard LRU cap. Originals are immutable in the app;
 // file-handle metadata invalidates this cache on an operator's replacement as well.
 type CacheKey = (String, ImageVariant, String);
+
+#[derive(Default)]
+struct LruRenditions {
+    entries: HashMap<CacheKey, Cached>,
+    order: VecDeque<CacheKey>,
+}
+
+impl LruRenditions {
+    fn get(&mut self, key: &CacheKey) -> Option<Cached> {
+        let value = self.entries.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|item| item == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.clone());
+        }
+        Some(value)
+    }
+
+    fn insert(&mut self, key: CacheKey, value: Cached) {
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key.clone(), value);
+            if let Some(pos) = self.order.iter().position(|item| item == &key) {
+                self.order.remove(pos);
+                self.order.push_back(key);
+            }
+            return;
+        }
+        while self.entries.len() >= RENDITION_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    fn remove(&mut self, key: &CacheKey) {
+        self.entries.remove(key);
+        self.order.retain(|item| item != key);
+    }
+}
+
 #[derive(Clone, Default)]
-pub(super) struct RenditionCache(Arc<Mutex<HashMap<CacheKey, Cached>>>);
+pub(super) struct RenditionCache(Arc<Mutex<LruRenditions>>);
 
 impl ImageStore {
     /// The caller must authorize and open the source first, even on every cache hit.
@@ -75,31 +121,45 @@ impl ImageStore {
             .0
             .lock()
             .map_err(|_| MediaError::Task)?
-            .get(&key)
-            .cloned();
-        if let Some(cached) = cached {
-            return finish(source, cached, self.root()).await;
-        }
+            .get(&key);
+        let source = if let Some(cached) = cached {
+            match finish(source, cached, self.root()).await? {
+                FinishOutcome::Ready(prepared) => return Ok(prepared),
+                FinishOutcome::Stale(recovered_source) => {
+                    // On-disk rendition disappeared (e.g. operator pruned `.renditions-v1`);
+                    // evict the stale entry and regenerate cleanly instead of failing 500.
+                    if let Ok(mut cache) = self.renditions.0.lock() {
+                        cache.remove(&key);
+                    }
+                    recovered_source
+                }
+            }
+        } else {
+            source
+        };
         let permit = self.image_permit().await?;
         let root = self.root().to_owned();
         let source_type = source.content_type;
         let mut input = source.file.into_std().await;
         let (input, cached) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut bytes = Vec::new();
-            (&mut input)
-                .take(MAX_READ_BYTES + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_READ_BYTES {
-                return Err(MediaError::TooLarge);
-            }
             let cached = match variant {
-                ImageVariant::Original => Cached {
-                    path: None,
-                    digest: hex_digest(&bytes),
-                    content_type: source_type,
-                },
+                ImageVariant::Original => {
+                    let digest = stream_hex_digest(&mut input)?;
+                    Cached {
+                        path: None,
+                        digest,
+                        content_type: source_type,
+                    }
+                }
                 _ => {
+                    let mut bytes = Vec::new();
+                    (&mut input)
+                        .take(MAX_READ_BYTES + 1)
+                        .read_to_end(&mut bytes)?;
+                    if bytes.len() as u64 > MAX_READ_BYTES {
+                        return Err(MediaError::TooLarge);
+                    }
                     let (bytes, content_type) = thumbnail(&bytes, variant)?;
                     let digest = hex_digest(&bytes);
                     let path = persist(&root, &digest, &bytes)?;
@@ -118,12 +178,9 @@ impl ImageStore {
         .map_err(|_| MediaError::Task)??;
         {
             let mut cache = self.renditions.0.lock().map_err(|_| MediaError::Task)?;
-            if cache.len() >= 1024 {
-                cache.clear();
-            }
             cache.insert(key, cached.clone());
         }
-        finish(
+        match finish(
             OpenedImage {
                 file: tokio::fs::File::from_std(input),
                 content_type: source_type,
@@ -132,25 +189,55 @@ impl ImageStore {
             cached,
             self.root(),
         )
-        .await
+        .await?
+        {
+            FinishOutcome::Ready(prepared) => Ok(prepared),
+            FinishOutcome::Stale(_) => Err(MediaError::NotFound),
+        }
     }
+}
+
+enum FinishOutcome {
+    Ready(PreparedImage),
+    Stale(OpenedImage),
 }
 
 async fn finish(
     mut source: OpenedImage,
     cached: Cached,
     root: &Path,
-) -> Result<PreparedImage, MediaError> {
+) -> Result<FinishOutcome, MediaError> {
     if let Some(path) = cached.path {
-        let metadata = tokio::fs::symlink_metadata(&path).await?;
+        let metadata = match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(FinishOutcome::Stale(source));
+            }
+            Err(error) => return Err(MediaError::Io(error)),
+        };
         if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err(MediaError::NotFound);
+            return Ok(FinishOutcome::Stale(source));
         }
-        if !tokio::fs::canonicalize(&path).await?.starts_with(root) {
-            return Err(MediaError::NotFound);
+        let canonical = match tokio::fs::canonicalize(&path).await {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(FinishOutcome::Stale(source));
+            }
+            Err(error) => return Err(MediaError::Io(error)),
+        };
+        if !canonical.starts_with(root) {
+            return Ok(FinishOutcome::Stale(source));
         }
-        source.file = tokio::fs::File::open(path).await?;
-        source.len = source.file.metadata().await?.len();
+        let opened = match tokio::fs::File::open(path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(FinishOutcome::Stale(source));
+            }
+            Err(error) => return Err(MediaError::Io(error)),
+        };
+        let len = opened.metadata().await?.len();
+        source.file = opened;
+        source.len = len;
     }
     source.content_type = cached.content_type;
     let extension = match cached.content_type {
@@ -160,11 +247,33 @@ async fn finish(
         "image/gif" => "gif",
         _ => return Err(MediaError::UnsupportedFormat),
     };
-    Ok(PreparedImage {
+    Ok(FinishOutcome::Ready(PreparedImage {
         object_key: format!("media/v1/{}.{}", cached.digest, extension),
         digest: cached.digest,
         opened: source,
-    })
+    }))
+}
+
+fn stream_hex_digest(reader: &mut impl Read) -> Result<String, MediaError> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; HASH_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > MAX_READ_BYTES {
+            return Err(MediaError::TooLarge);
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn hex_digest(bytes: &[u8]) -> String {

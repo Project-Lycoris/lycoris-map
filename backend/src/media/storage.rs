@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-use image::{ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits};
+use image::{ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// 单张上传图片的压缩字节上限（5 MiB）。
@@ -137,10 +137,14 @@ impl MediaError {
 }
 
 /// 图片存储核心。`Clone` 廉价（`PathBuf` + `Arc<Semaphore>`），可放入共享状态。
+///
+/// 上传保存（`permits`）与缩略图/原图摘要渲染（`rendition_permits`）使用独立许可池，
+/// 避免公开图片读取的缩略图计算饿死已登录用户的上传请求。
 #[derive(Clone)]
 pub struct ImageStore {
     root: PathBuf,
     permits: Arc<Semaphore>,
+    rendition_permits: Arc<Semaphore>,
     pub(super) renditions: super::renditions::RenditionCache,
 }
 
@@ -164,6 +168,7 @@ impl ImageStore {
         Ok(Self {
             root: canonical,
             permits: Arc::new(Semaphore::new(max_concurrent)),
+            rendition_permits: Arc::new(Semaphore::new(max_concurrent)),
             renditions: Default::default(),
         })
     }
@@ -183,7 +188,7 @@ impl ImageStore {
         // a cold nearby list does not turn every simultaneous thumbnail into a 503.
         tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            self.permits.clone().acquire_owned(),
+            self.rendition_permits.clone().acquire_owned(),
         )
         .await
         .map_err(|_| MediaError::Busy)?
@@ -469,7 +474,8 @@ fn decode_and_reencode(bytes: &[u8]) -> Result<(Vec<u8>, &'static str), MediaErr
         return Err(MediaError::Dimensions);
     }
 
-    // 2) 配置内存与边长上限后只解首帧，避免为动画/超大图分配整段缓冲。
+    // 2) 配置内存与边长上限后只解首帧，并读取 EXIF Orientation 旋正像素，
+    // 避免剥离元数据后手机竖拍照片被永久存成侧躺或倒置。
     let mut decode_reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| MediaError::Decode)?;
@@ -478,9 +484,16 @@ fn decode_and_reencode(bytes: &[u8]) -> Result<(Vec<u8>, &'static str), MediaErr
     limits.max_image_height = Some(MAX_DIMENSION);
     limits.max_alloc = Some(DECODE_MAX_ALLOC_BYTES);
     decode_reader.limits(limits);
-    let decoded = decode_reader.decode().map_err(|_| MediaError::Decode)?;
+    let mut decoder = decode_reader
+        .into_decoder()
+        .map_err(|_| MediaError::Decode)?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|_| MediaError::Decode)?;
+    decoded.apply_orientation(orientation);
 
-    // 3) 真正解码后复核维度，防止头部与实际不一致的构造文件。
+    // 3) 真正解码并旋正后复核维度，防止头部与实际不一致的构造文件。
     if !dimensions_within_limits(decoded.width(), decoded.height()) {
         return Err(MediaError::Dimensions);
     }
