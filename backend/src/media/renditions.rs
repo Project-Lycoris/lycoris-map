@@ -284,6 +284,14 @@ fn hex_digest(bytes: &[u8]) -> String {
 }
 
 fn thumbnail(bytes: &[u8], variant: ImageVariant) -> Result<(Vec<u8>, &'static str), MediaError> {
+    thumbnail_with_budget(bytes, variant, DECODE_MAX_ALLOC_BYTES)
+}
+
+fn thumbnail_with_budget(
+    bytes: &[u8],
+    variant: ImageVariant,
+    max_alloc: u64,
+) -> Result<(Vec<u8>, &'static str), MediaError> {
     let header = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| MediaError::Decode)?;
@@ -302,9 +310,14 @@ fn thumbnail(bytes: &[u8], variant: ImageVariant) -> Result<(Vec<u8>, &'static s
     let mut limits = Limits::no_limits();
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
-    limits.max_alloc = Some(DECODE_MAX_ALLOC_BYTES);
-    reader.limits(limits);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits.clone());
     let mut decoder = reader.into_decoder().map_err(|_| MediaError::Decode)?;
+    // Account for DynamicImage's output before passing the remaining budget to the codec.
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|_| MediaError::Decode)?;
+    decoder.set_limits(limits).map_err(|_| MediaError::Decode)?;
     let orientation = decoder.orientation().map_err(|_| MediaError::Decode)?;
     let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|_| MediaError::Decode)?;
     decoded.apply_orientation(orientation);
@@ -373,4 +386,33 @@ fn persist(root: &Path, digest: &str, bytes: &[u8]) -> Result<PathBuf, MediaErro
         Err(error) => return Err(error.error.into()),
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rendition_rejects_decoded_output_over_budget() {
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(
+                &vec![0; 128 * 128 * 8],
+                128,
+                128,
+                image::ExtendedColorType::Rgba16,
+            )
+            .unwrap();
+        for variant in [ImageVariant::Thumb, ImageVariant::Detail] {
+            assert!(matches!(
+                thumbnail_with_budget(&png, variant, 64 * 1024),
+                Err(MediaError::Decode)
+            ));
+            let (encoded, mime) = thumbnail(&png, variant).unwrap();
+            let decoded = image::load_from_memory(&encoded).unwrap();
+            assert_eq!(mime, "image/png");
+            assert_eq!((decoded.width(), decoded.height()), (128, 128));
+            assert_eq!(decoded.color(), image::ColorType::Rgba8);
+        }
+    }
 }
