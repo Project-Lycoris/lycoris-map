@@ -291,4 +291,29 @@ struct PlaceStoreTests {
     #expect(store.mapPlaces.map(\.id) == ["1"])
     store.stop()
   }
+
+  @Test func viewportFailureRetainsMarkersAndRetriesTypedNetworkFailures() async throws {
+    let api = DeferredMarkers()
+    let store = PlaceStore(api: api)
+    let viewport = MapViewport(
+      rect: MKMapRect.world, center: CLLocationCoordinate2D(latitude: 31, longitude: 121))!
+    store.viewportChanged(viewport, debounce: false)
+    try await waitFor { await api.count() == 1 }
+    await api.finish(0, .success([sampleMarker(1)]))
+    try await waitFor { store.viewportState == .loaded }
+    #expect(store.viewportMarkers.map(\.id) == [1])
+
+    store.viewportChanged(viewport, debounce: false)
+    try await waitFor { await api.count() == 2 }
+    await api.finish(1, .failure(PlaceFailure.network))
+    try await waitFor { store.viewportState == .failed(.network) }
+    #expect(store.viewportMarkers.map(\.id) == [1])
+
+    store.retryFailedRequests()
+    try await waitFor { await api.count() == 3 }
+    await api.finish(2, .success([sampleMarker(1), sampleMarker(2)]))
+    try await waitFor { store.viewportState == .loaded }
+    #expect(store.viewportMarkers.map(\.id) == [1, 2])
+    store.stop()
+  }
 }
