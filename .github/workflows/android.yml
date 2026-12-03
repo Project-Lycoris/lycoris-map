@@ -28,9 +28,9 @@ jobs:
     name: Build and synthetic tests
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    env:
-      LYCORIS_TENCENT_MAPS_API_KEY: ${{ secrets.LYCORIS_TENCENT_MAPS_API_KEY }}
-      LYCORIS_TIANDITU_MAPS_API_KEY: ${{ secrets.LYCORIS_TIANDITU_MAPS_API_KEY_APP }}
+    # Do not inject production map API keys here: this job uploads QA, preview,
+    # and unsigned release APKs as workflow artifacts. Opt-in online map tests
+    # skip cleanly when map keys are absent.
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,7 +60,9 @@ jobs:
           "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
 
       - name: Run unit tests and Android lint
-        run: ./gradlew --no-daemon --max-workers=2 :app:testQaUnitTest :app:lintQa
+        run: >-
+          ./gradlew --no-daemon --max-workers=2
+          :app:testQaUnitTest :app:lintQa :app:lintRelease
 
       - name: Build QA, installable preview, unsigned release and instrumentation APKs
         run: >-

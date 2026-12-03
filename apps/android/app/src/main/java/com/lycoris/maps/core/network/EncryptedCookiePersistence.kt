@@ -4,7 +4,9 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.security.KeyStore
 import java.security.MessageDigest
 import javax.crypto.Cipher
@@ -22,10 +24,23 @@ class EncryptedCookiePersistence(context: Context, origin: String) : CookiePersi
 
     @Synchronized
     override fun read(): ByteArray? {
-        if (!file.baseFile.exists()) return null
-        val bytes = file.openRead().use { stream ->
-            if (file.baseFile.length() > 128 * 1024) throw ApiFailure.SecureStorage()
-            stream.readBytes()
+        // Call openRead() directly so AtomicFile can recover from a .bak file after a crash mid-write.
+        val bytes = try {
+            file.openRead().use { stream ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(4096)
+                var total = 0
+                while (true) {
+                    val read = stream.read(buf)
+                    if (read < 0) break
+                    total += read
+                    if (total > 128 * 1024) throw ApiFailure.SecureStorage()
+                    out.write(buf, 0, read)
+                }
+                out.toByteArray()
+            }
+        } catch (_: FileNotFoundException) {
+            return null
         }
         require(bytes.size >= 1 + 12 + 16 && bytes[0] == 1.toByte())
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")

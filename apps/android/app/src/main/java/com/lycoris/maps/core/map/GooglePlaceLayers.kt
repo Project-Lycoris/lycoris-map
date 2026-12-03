@@ -53,6 +53,7 @@ fun GooglePlaceLayers(
     val pick by rememberUpdatedState(onPickCoordinate)
     val map = state.googleMap
     val ready = state.ready
+    val coordinates = state.googleCoordinates
     val band = PlaceClustering.zoomBand(state.camera.zoom)
     val bitmaps by produceState<PlaceBitmaps?>(null, context, density) {
         value = try {
@@ -64,8 +65,8 @@ fun GooglePlaceLayers(
             null
         }
     }
-    val renderer = remember(state, map, density, clusterTypeface) {
-        map?.let { GooglePlaceRenderer(state, it, density, clusterTypeface,
+    val renderer = remember(state, map, coordinates, density, clusterTypeface) {
+        map?.let { GooglePlaceRenderer(state, it, coordinates, density, clusterTypeface,
             onSelect = { selected(it) },
             onPick = { latitude, longitude ->
                 val callback = pick
@@ -113,6 +114,7 @@ fun GooglePlaceLayers(
 private class GooglePlaceRenderer(
     private val state: NativeMapState,
     private val map: GoogleMap,
+    private val coordinates: GoogleCoordinates?,
     private val density: Float,
     private val clusterTypeface: Typeface,
     private val onSelect: (Long) -> Unit,
@@ -131,12 +133,21 @@ private class GooglePlaceRenderer(
     private var heading: Double? = null
     private val active: Boolean get() = !disposed && state.ready && state.googleMap === map && state.map == null && state.tencentMap == null
 
+    private fun toMapLatLng(latitude: Double, longitude: Double): LatLng =
+        coordinates?.toMap(latitude, longitude) ?: LatLng(latitude, longitude)
+
     fun listen() {
         if (!active || listening) return
         listening = true
         map.setOnMarkerClickListener { marker ->
             if (!active) return@setOnMarkerClickListener true
-            if (onPick(marker.position.latitude, marker.position.longitude)) return@setOnMarkerClickListener true
+            if (coordinates != null) {
+                if (coordinates.fromMap(marker.position)?.let { onPick(it.latitude, it.longitude) } == true) {
+                    return@setOnMarkerClickListener true
+                }
+            } else if (onPick(marker.position.latitude, marker.position.longitude)) {
+                return@setOnMarkerClickListener true
+            }
             val symbol = symbols[marker.tag as? String] ?: return@setOnMarkerClickListener true
             if (symbol.clustered) {
                 state.moveTo(symbol.latitude, symbol.longitude, min(state.camera.zoom + 2.0, 20.0))
@@ -196,7 +207,7 @@ private class GooglePlaceRenderer(
                     else -> circleBitmap(categoryColor(symbol.category), radiusDp = 7f, strokeDp = 2f)
                 })
             }
-            val point = LatLng(symbol.latitude, symbol.longitude)
+            val point = toMapLatLng(symbol.latitude, symbol.longitude)
             // The shared Figma pin has the same four-dp bottom offset as the MapLibre symbol layer.
             val anchorY = if (isPin) 1f - 4f / 43f else 0.5f
             val marker = markers[key]
@@ -224,7 +235,7 @@ private class GooglePlaceRenderer(
             cone?.remove(); cone = null
             return
         }
-        val point = LatLng(fix.latitude, fix.longitude)
+        val point = toMapLatLng(fix.latitude, fix.longitude)
         val circle = accuracy
         if (circle == null) {
             accuracy = map.addCircle(CircleOptions().center(point).radius(fix.accuracyMeters.toDouble())
@@ -254,7 +265,7 @@ private class GooglePlaceRenderer(
             return
         }
         val icon = descriptors.getOrPut("location-heading") { BitmapDescriptorFactory.fromBitmap(bitmap) }
-        val point = LatLng(fix.latitude, fix.longitude)
+        val point = toMapLatLng(fix.latitude, fix.longitude)
         val rotation = ((degrees - map.cameraPosition.bearing - HEADING_ARTWORK_BEARING) % 360.0 + 360.0).toFloat() % 360f
         if (cone == null) {
             cone = map.addMarker(MarkerOptions().position(point).icon(icon).anchor(0.5f, 0.5f)

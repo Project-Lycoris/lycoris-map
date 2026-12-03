@@ -1,0 +1,62 @@
+name: Frontend
+
+on:
+  push:
+    paths:
+      - 'frontend/**'
+      - 'backend/deploy/cloudflare-api/**'
+      - '.github/workflows/frontend.yml'
+  pull_request:
+    paths:
+      - 'frontend/**'
+      - 'backend/deploy/cloudflare-api/**'
+      - '.github/workflows/frontend.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Typecheck, unit tests, build, and Workers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@4992456781334f2795ae9dd169f5041797d85689 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Enable corepack
+        run: corepack enable
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        working-directory: frontend
+        run: pnpm typecheck
+
+      - name: Run unit tests
+        working-directory: frontend
+        run: pnpm test:unit
+
+      - name: Build production bundle
+        working-directory: frontend
+        run: pnpm build
+
+      - name: Test Cloudflare Pages Worker
+        run: node --test frontend/deploy/cloudflare/worker.test.js
+
+      - name: Test Cloudflare API Worker
+        run: node --test backend/deploy/cloudflare-api/worker.test.mjs

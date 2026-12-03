@@ -87,6 +87,10 @@ class AccountRepository(
         current.user?.let { SessionIdentity(cookies.origin.toString(), it.publicId, current.epoch) }
     }
 
+    fun hasUnverifiedSession(): Boolean = state.value.let { current ->
+        current.initialized && !current.busy && current.user == null && cookies.hasCookies()
+    }
+
     /** A retained cookie after a failed restore is an unknown session, not proven anonymity. */
     internal suspend fun awaitReadyState(): AccountState {
         val ready = state.first { it.initialized && !it.busy }
@@ -167,29 +171,32 @@ class AccountRepository(
         }
     }
 
-    suspend fun logout() = withContext(io) {
-        gate.withLock {
-            val identity = identity()
-            if (identity == null) {
-                transition(clearCookies = true)
-                return@withLock
-            }
-            mutable.update { it.copy(busy = true, failure = null) }
-            try {
-                apiCall { apiForEpoch(identity.epoch).logout().requireEnvelope() }
-                transition(clearCookies = true)
-            } catch (failure: ApiFailure) {
-                if (failure is ApiFailure.Http && failure.status == 401) {
-                    expire(identity.epoch)
-                } else {
-                    // A 503 is not proof of logout: preserve the identity and explain the error.
-                    mutable.update { if (it.epoch == identity.epoch) it.copy(failure = failure) else it }
-                    throw failure
+    suspend fun logout() {
+        // Run on the repository scope so dismissing the account panel cannot cancel an in-flight logout.
+        scope.async(io) {
+            gate.withLock {
+                val identity = identity()
+                if (identity == null) {
+                    transition(clearCookies = true)
+                    return@withLock
                 }
-            } finally {
-                mutable.update { it.copy(busy = false) }
+                mutable.update { it.copy(busy = true, failure = null) }
+                try {
+                    apiCall { apiForEpoch(identity.epoch).logout().requireEnvelope() }
+                    transition(clearCookies = true)
+                } catch (failure: ApiFailure) {
+                    if (failure is ApiFailure.Http && failure.status == 401) {
+                        expire(identity.epoch)
+                    } else {
+                        // A 503 is not proof of logout: preserve the identity and explain the error.
+                        mutable.update { if (it.epoch == identity.epoch) it.copy(failure = failure) else it }
+                        throw failure
+                    }
+                } finally {
+                    mutable.update { it.copy(busy = false) }
+                }
             }
-        }
+        }.await()
     }
 
     /** Explicit local lock, distinct from successful server logout. */

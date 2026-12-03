@@ -33,6 +33,8 @@ class DevicePoliciesTest {
     @Test fun `an older provider cannot overwrite a new fix`() {
         assertFalse(LocationFixPolicy.shouldReplace(fix(), fix(elapsed = 99_000_000_000L, accuracy = 1f)))
         assertTrue(LocationFixPolicy.shouldReplace(fix(), fix(elapsed = 101_000_000_000L, accuracy = 100f)))
+        assertFalse(LocationFixPolicy.shouldReplace(fix(), fix(elapsed = 101_000_000_000L, accuracy = 500f)))
+        assertTrue(LocationFixPolicy.shouldReplace(fix(), fix(elapsed = 116_000_000_000L, accuracy = 500f)))
         assertTrue(LocationFixPolicy.shouldReplace(fix(), fix(accuracy = 5f)))
         assertFalse(LocationFixPolicy.shouldReplace(fix(), fix(accuracy = 20f)))
     }
