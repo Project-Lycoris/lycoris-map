@@ -36,7 +36,7 @@ export function PlaceDetails({
                     : 'desktop-place-detail live-place-detail'
             }
         >
-            {!place || detailState.error ? (
+            {!place || (detailState.error && detailState.retryable === false) ? (
                 <ReadMessage state={detailState} />
             ) : (
                 <>

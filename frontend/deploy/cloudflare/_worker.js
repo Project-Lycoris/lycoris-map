@@ -4,6 +4,30 @@ const MEDIA_PATH = /^\/uploads\/(avatars|markers)\/[A-Za-z0-9_.-]+\.(?:jpe?g|png
 const MEDIA_KEY = /^media\/v1\/([a-f0-9]{64})\.(jpg|png|webp|gif)$/
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024
 const OSM_TILE = /^\/tiles\/osm\/(0|[1-9]\d?)\/(0|[1-9]\d*)\/(0|[1-9]\d*)\.png$/
+const ALLOWED_TILE_HOSTS = new Set([
+    'lycoris-map.com',
+    'www.lycoris-map.com',
+    'lycoris-map.cn',
+    'www.lycoris-map.cn',
+    'localhost',
+    '127.0.0.1',
+])
+
+function isAllowedTileCaller(request, incoming) {
+    const fetchSite = request.headers.get('Sec-Fetch-Site')?.toLowerCase()
+    if (fetchSite === 'cross-site') return false
+    const referer = request.headers.get('Referer')
+    if (referer) {
+        try {
+            const host = new URL(referer).hostname.toLowerCase()
+            if (host !== incoming.hostname.toLowerCase() && !ALLOWED_TILE_HOSTS.has(host))
+                return false
+        } catch {
+            return false
+        }
+    }
+    return true
+}
 
 async function osmTile(request) {
     const url = new URL(request.url)
@@ -20,6 +44,7 @@ async function osmTile(request) {
         response.headers.set('Allow', 'GET, HEAD')
         return response
     }
+    if (!isAllowedTileCaller(request, url)) return fail(403)
     // Fixed provider/path only: never forward cookies, credentials or arbitrary URLs.
     // OSM requires stable application identification and a Referer. Send only the
     // site origin: the page URL carries marker IDs, coordinates and shared titles.
@@ -49,7 +74,8 @@ async function osmTile(request) {
         if (
             upstream.status !== 304 &&
             (upstream.status !== 200 ||
-                upstream.headers.get('Content-Type')?.split(';')[0] !== 'image/png' ||
+                upstream.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase() !==
+                    'image/png' ||
                 upstream.headers.has('x-blocked'))
         ) {
             await upstream.body?.cancel()
@@ -90,8 +116,13 @@ function backendRequest(request, method = request.method) {
     // visitor seen by Cloudflare so callers cannot choose their rate-limit identity.
     const client = request.headers.get('CF-Connecting-IP') || ''
     forwarded.headers.delete('Forwarded')
-    forwarded.headers.set('X-Real-IP', client)
-    forwarded.headers.set('X-Forwarded-For', client)
+    if (client) {
+        forwarded.headers.set('X-Real-IP', client)
+        forwarded.headers.set('X-Forwarded-For', client)
+    } else {
+        forwarded.headers.delete('X-Real-IP')
+        forwarded.headers.delete('X-Forwarded-For')
+    }
     return method === request.method ? forwarded : new Request(forwarded, { method, body: null })
 }
 
@@ -100,6 +131,7 @@ const originOptions = { redirect: 'manual', cf: { cacheTtl: 0, cacheEverything: 
 function privateResponse(response) {
     const result = new Response(response.body, response)
     result.headers.set('Cache-Control', 'private, no-store')
+    result.headers.set('X-Content-Type-Options', 'nosniff')
     result.headers.delete('x-lycoris-media-key')
     return result
 }
@@ -196,16 +228,21 @@ async function controlledImage(request, env, context) {
             headers.set('X-Lycoris-Media-Source', 'edge')
             return new Response(hit.body, { headers })
         }
+        if (hit) await hit.body?.cancel()
     } catch {
         /* An unavailable edge cache falls through to R2. */
     }
 
     let response
+    let repairR2 = false
     try {
         const object = await env.MEDIA_BUCKET.get(key)
         if (object?.body && object.size === length && object.customMetadata?.sha256 === match[1]) {
             headers.set('X-Lycoris-Media-Source', 'r2')
             response = new Response(object.body, { headers })
+        } else if (object) {
+            repairR2 = true
+            await object.body?.cancel()
         }
     } catch {
         /* Retain origin fallback when R2 is temporarily unavailable. */
@@ -225,7 +262,10 @@ async function controlledImage(request, env, context) {
             await fetched.body?.cancel()
             return new Response(null, {
                 status: 503,
-                headers: { 'Cache-Control': 'private, no-store' },
+                headers: {
+                    'Cache-Control': 'private, no-store',
+                    'X-Content-Type-Options': 'nosniff',
+                },
             })
         }
         // Originals and renditions are copied lazily. SHA-256 verifies the transfer;
@@ -237,7 +277,7 @@ async function controlledImage(request, env, context) {
                 sha256: match[1],
                 httpMetadata: { contentType: mime[match[2]], cacheControl: 'private, no-store' },
                 customMetadata: { sha256: match[1] },
-                onlyIf: { etagDoesNotMatch: '*' },
+                ...(repairR2 ? {} : { onlyIf: { etagDoesNotMatch: '*' } }),
             }),
         )
         headers.set('X-Lycoris-Media-Source', 'origin')
@@ -266,7 +306,10 @@ export default {
         if (incoming.pathname === '/tiles/osm' || incoming.pathname.startsWith('/tiles/osm/'))
             return osmTile(request)
         if (incoming.pathname.startsWith('/__lycoris_media_cache/'))
-            return new Response(null, { status: 404 })
+            return new Response(null, {
+                status: 404,
+                headers: { 'X-Content-Type-Options': 'nosniff' },
+            })
         const isBackend = ['/api', '/uploads', '/health'].some(
             (prefix) => incoming.pathname === prefix || incoming.pathname.startsWith(`${prefix}/`),
         )
@@ -286,7 +329,13 @@ export default {
         } catch {
             return Response.json(
                 { message: 'Service temporarily unavailable' },
-                { status: 503, headers: { 'Cache-Control': 'private, no-store' } },
+                {
+                    status: 503,
+                    headers: {
+                        'Cache-Control': 'private, no-store',
+                        'X-Content-Type-Options': 'nosniff',
+                    },
+                },
             )
         }
     },

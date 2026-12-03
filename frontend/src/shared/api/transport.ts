@@ -99,8 +99,10 @@ async function fetchWithinDeadline(
     } catch (error) {
         if (deadline.reason() === 'timeout')
             throw ApiError.network('Request timed out. Please try again.', undefined, 'timeout')
+        if (deadline.reason() === 'caller')
+            throw new DOMException('The operation was aborted.', 'AbortError')
         if (error instanceof DOMException && error.name === 'AbortError') throw error
-        throw ApiError.network('网络请求失败，请检查网络连接')
+        throw ApiError.network('Network request failed. Check your connection.')
     }
     let body: unknown
     try {
@@ -108,6 +110,8 @@ async function fetchWithinDeadline(
     } catch (error) {
         if (deadline.reason() === 'timeout')
             throw ApiError.network('Request timed out. Please try again.', undefined, 'timeout')
+        if (deadline.reason() === 'caller')
+            throw new DOMException('The operation was aborted.', 'AbortError')
         if (error instanceof DOMException && error.name === 'AbortError') throw error
         throw ApiError.network(
             'Response interrupted. Please try again.',
