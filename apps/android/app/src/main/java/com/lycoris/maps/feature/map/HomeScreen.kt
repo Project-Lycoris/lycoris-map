@@ -129,7 +129,8 @@ fun HomeScreen(
     var stopPageKey by rememberSaveable { mutableStateOf(pageKey) }
     LaunchedEffect(pageKey) {
         if (stopPageKey != pageKey) {
-            stop = PanelStop.MIDDLE
+            // Account forms open at full height so their primary action is not below the fold.
+            stop = if (pageKey.startsWith("account:")) PanelStop.EXPANDED else PanelStop.MIDDLE
             stopPageKey = pageKey
         }
     }
