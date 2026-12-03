@@ -83,6 +83,9 @@ pub enum CodeError {
     Limited(u32),
     Locked(u32),
     Unavailable,
+    /// SMTP transport timed out after submission may already have occurred:
+    /// maps to HTTP 50321 like `Unavailable`, but must NOT refund `send-budget`.
+    TimedOut,
 }
 pub type SendResult<'a> = Pin<Box<dyn Future<Output = Result<(), CodeError>> + Send + 'a>>;
 /// Injected transport allows integration tests to capture mail without sending
@@ -136,10 +139,13 @@ impl CodeMailer for SmtpMailer {
                 .subject(subject)
                 .body(body)
                 .map_err(|_| CodeError::Unavailable)?;
-            self.transport
-                .send(message)
-                .await
-                .map_err(|_| CodeError::Unavailable)?;
+            self.transport.send(message).await.map_err(|error| {
+                if error.is_timeout() {
+                    CodeError::TimedOut
+                } else {
+                    CodeError::Unavailable
+                }
+            })?;
             Ok(())
         })
     }
@@ -230,7 +236,7 @@ impl EmailCodes {
             secret: config.email_verification_secret.as_deref().map(Arc::from),
             timeout: config.redis_command_timeout,
             mailer,
-            slots: Arc::new(Semaphore::new(2)),
+            slots: Arc::new(Semaphore::new(4)),
         })
     }
     pub fn with_mailer(mut self, mailer: Arc<dyn CodeMailer>) -> Self {
@@ -346,11 +352,11 @@ impl EmailCodes {
         chinese: bool,
     ) -> Result<(), CodeError> {
         let mailer = self.mailer.as_ref().ok_or(CodeError::Unavailable)?;
-        let _slot = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| CodeError::Unavailable)?;
+        let _slot =
+            tokio::time::timeout(Duration::from_secs(3), self.slots.clone().acquire_owned())
+                .await
+                .map_err(|_| CodeError::Unavailable)?
+                .map_err(|_| CodeError::Unavailable)?;
         let code = random_code()?;
         let nonce = self.reserve(email, purpose, binding, ip, &code).await?;
         let sent = tokio::time::timeout(
@@ -358,15 +364,16 @@ impl EmailCodes {
             mailer.send(email, purpose, &code, chinese),
         )
         .await;
-        // The site-wide budget models mail actually handed to SMTP. A rejected
-        // delivery returns its slot so an outage cannot exhaust registration and
-        // recovery for everyone. Per-email and per-source counters stay spent, and a
-        // timeout keeps its slot because the server may still have accepted the mail.
-        if matches!(sent, Ok(Err(_))) {
+        // The site-wide budget models mail actually handed to SMTP. A definite non-timeout
+        // rejection returns its slot so an outage cannot exhaust registration and recovery
+        // for everyone. Per-email and per-source counters stay spent, and both inner Lettre
+        // timeouts (`CodeError::TimedOut`) and outer timeouts keep their slot because the
+        // server may still have accepted the mail.
+        if matches!(sent, Ok(Err(error)) if error != CodeError::TimedOut) {
             self.refund_budget().await;
         }
         let sent = sent
-            .map_err(|_| CodeError::Unavailable)
+            .map_err(|_| CodeError::TimedOut)
             .and_then(|result| result);
         self.finish(email, purpose, &nonce, sent.is_ok()).await?;
         sent

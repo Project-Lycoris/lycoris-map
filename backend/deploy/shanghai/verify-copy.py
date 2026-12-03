@@ -56,7 +56,8 @@ def main():
 
     sequences = {}
     for table in ['users', 'map_markers', 'map_marker_translations', 'marker_favorites',
-                  'marker_edit_proposals', 'marker_image_proposals', 'marker_photos']:
+                  'marker_edit_proposals', 'marker_image_proposals', 'marker_photos',
+                  'moderation_events']:
         sequence = query(f"SELECT pg_get_serial_sequence('public.{table}','id')").decode().strip()
         assert re.fullmatch(r'public\.[a-z_][a-z0-9_]*', sequence), 'Unexpected identity sequence.'
         sequence_owner = query(f"SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid='{sequence}'::regclass").decode().strip()
