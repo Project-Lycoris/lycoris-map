@@ -150,11 +150,10 @@ final class PlaceStore {
         self.viewportState = .loaded
       } catch {
         guard !Task.isCancelled, let self, generation == self.viewportGeneration else { return }
-        if error is URLError, network != self.networkGeneration {
+        if self.isAutoRetryableError(error), network != self.networkGeneration {
           self.viewportChanged(viewport, debounce: false)
           return
         }
-        self.viewportMarkers = []
         self.viewportState = .failed(self.failureReason(error))
       }
     }
@@ -259,7 +258,7 @@ final class PlaceStore {
         self.detailState = .loaded
       } catch {
         guard !Task.isCancelled, let self, generation == self.detailGeneration else { return }
-        if error is URLError, network != self.networkGeneration {
+        if self.isAutoRetryableError(error), network != self.networkGeneration {
           self.loadDetail(id)
           return
         }
@@ -324,11 +323,28 @@ final class PlaceStore {
   }
 
   func retryFailedRequests() {
-    if case .failed(.requestFailed) = viewportState, let viewport {
+    if isRetryableState(viewportState), let viewport {
       viewportChanged(viewport, debounce: false)
     }
-    if case .failed(.requestFailed) = resultsState { retryResults() }
-    if case .failed(.requestFailed) = detailState { retryDetail() }
+    if isRetryableState(resultsState) { retryResults() }
+    if isRetryableState(detailState) { retryDetail() }
+  }
+
+  private func isRetryableState(_ state: LoadState) -> Bool {
+    guard case .failed(let failure) = state else { return false }
+    switch failure {
+    case .network, .timeout, .server, .requestFailed: return true
+    default: return false
+    }
+  }
+
+  private func isAutoRetryableError(_ error: any Error) -> Bool {
+    if error is URLError { return true }
+    let failure = (error as? MarkerRequestFailure)?.failure ?? (error as? PlaceFailure)
+    switch failure {
+    case .network, .timeout, .server, .requestFailed: return true
+    default: return false
+    }
   }
 
   func stop() {
@@ -362,7 +378,7 @@ final class PlaceStore {
         self.resultsState = .loaded
       } catch {
         guard !Task.isCancelled, let self, generation == self.browseGeneration else { return }
-        if error is URLError, network != self.networkGeneration {
+        if self.isAutoRetryableError(error), network != self.networkGeneration {
           self.loadResults(query)
           return
         }

@@ -85,6 +85,29 @@ struct MarkerHTTPTests {
       try await api("wrongid").detail(id: 2, language: "en")
     }
   }
+
+  @Test func unknownPlaceCategoryFallsBackToOtherPreservesPatchAndEncodesPlusSign() throws {
+    let raw = Data(
+      #"{"id":7,"version":1,"lat":31.2,"lng":121.4,"category":"future_facility","categories":["future_facility","another_future","accessible_toilet"],"title":"New","contentLanguage":"en"}"#
+        .utf8)
+    let marker = try JSONDecoder().decode(Marker.self, from: raw)
+    #expect(marker.category == .other)
+    #expect(marker.hasUnknownCategory == true)
+    #expect(marker.facilityCategories == [.other, .toilet])
+
+    var edit = ContributionDraft(
+      owner: "a", origin: "https://api.example.test", point: marker.point!, language: "zh",
+      marker: marker)
+    edit.fields.title = "Updated title"
+    let payload = try #require(
+      JSONSerialization.jsonObject(with: try edit.encodedRequest()) as? [String: Any])
+    #expect(payload["category"] == nil && payload["categories"] == nil)
+
+    let client = MarkerAPI(baseURL: URL(string: "https://api.example.test")!)
+    let req = try client.request(for: .search("LGBTQ+ clinic"), language: "en")
+    let query = try #require(req.url?.query)
+    #expect(query.contains("q=LGBTQ%2B%20clinic"))
+  }
 }
 
 private final class MarkerStubProtocol: URLProtocol, @unchecked Sendable {

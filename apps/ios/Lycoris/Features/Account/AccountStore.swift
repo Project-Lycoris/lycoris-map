@@ -615,6 +615,7 @@ final class AccountStore {
     user?.publicId == owner && epoch == token
   }
   private func expire() {
+    api.clearSession()
     invalidatePrivateData()
     user = nil
     hasVerifiedIdentity = true

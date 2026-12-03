@@ -79,15 +79,64 @@ struct AccountHTTPTests {
     }
   }
 
-  @Test func accountSessionUsesPersistentCookiesButNoPrivateCache() {
+  @Test func accountSessionUsesIsolatedEphemeralCookiesAndNoPrivateCache() {
     let config = AccountAPI().session.configuration
     #expect(config.httpShouldSetCookies)
     #expect(config.httpCookieStorage != nil)
+    #expect(config.httpCookieStorage !== HTTPCookieStorage.shared)
     #expect(config.urlCache == nil && config.urlCredentialStorage == nil)
     #expect(!config.waitsForConnectivity && config.timeoutIntervalForResource == 60)
     let publicConfig = MarkerAPI().session.configuration
     #expect(!publicConfig.httpShouldSetCookies && publicConfig.httpCookieStorage == nil)
     #expect(publicConfig.waitsForConnectivity && publicConfig.timeoutIntervalForResource == 60)
+  }
+
+  @Test func upgradePreservesKeychainSessionWhileFreshInstallAndClearWipeIt() throws {
+    let origin = URL(string: "https://upgrade-vault-test.example.invalid")!
+    let vault = SessionCookieVault(origin: origin)
+    let sentinelKey = "com.lycoris.maps.session-cookies.installed"
+    let priorSentinel = UserDefaults.standard.object(forKey: sentinelKey)
+    defer {
+      vault.clear()
+      if let priorSentinel {
+        UserDefaults.standard.set(priorSentinel, forKey: sentinelKey)
+      } else {
+        UserDefaults.standard.removeObject(forKey: sentinelKey)
+      }
+    }
+    let cookie = try #require(
+      HTTPCookie(properties: [
+        .name: "LYCORIS_SESSION", .value: "upgrade-token",
+        .domain: "upgrade-vault-test.example.invalid", .path: "/",
+        .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: Date().addingTimeInterval(3600),
+      ]))
+
+    // Seed Keychain + legacy shared jar with no sentinel -> simulates upgrading an existing signed-in user.
+    let seedStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    seedStorage.setCookie(cookie)
+    try vault.save(from: seedStorage)
+    HTTPCookieStorage.shared.setCookie(cookie)
+    UserDefaults.standard.removeObject(forKey: sentinelKey)
+
+    let upgradedStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: upgradedStorage)
+    #expect(upgradedStorage.cookies(for: vault.cookieURL)?.map(\.value) == ["upgrade-token"])
+    #expect((HTTPCookieStorage.shared.cookies(for: vault.cookieURL) ?? []).isEmpty)
+
+    // Remove sentinel without any legacy shared cookie -> simulates fresh reinstall after uninstall.
+    UserDefaults.standard.removeObject(forKey: sentinelKey)
+    let freshStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: freshStorage)
+    #expect((freshStorage.cookies(for: vault.cookieURL) ?? []).isEmpty)
+
+    // Explicit clear wipes both storage and Keychain.
+    freshStorage.setCookie(cookie)
+    try vault.save(from: freshStorage)
+    vault.clear(from: freshStorage)
+    let afterClear = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: afterClear)
+    #expect((afterClear.cookies(for: vault.cookieURL) ?? []).isEmpty)
   }
 
   @Test func privateMarkerFlagsSurviveDecodingAndFavoriteMayHaveEmptyBody() async throws {

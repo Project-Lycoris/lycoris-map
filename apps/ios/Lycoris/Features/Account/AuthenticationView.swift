@@ -84,13 +84,13 @@ private struct CredentialForm: View {
             .onSubmit { focus = .password }
             .accessibilityIdentifier("auth.username")
         }
-        SecureField(resetting ? "New Password" : "Password", text: $password)
+        SecureField(resetting ? "New password" : "Password", text: $password)
           .textContentType(verification ? .newPassword : .password)
           .focused($focus, equals: .password).submitLabel(.go)
           .onSubmit(submit)
           .accessibilityIdentifier("auth.password")
         if resetting {
-          SecureField("Confirm Password", text: $confirmation).textContentType(.newPassword)
+          SecureField("Confirm password", text: $confirmation).textContentType(.newPassword)
         }
       } footer: {
         if verification {

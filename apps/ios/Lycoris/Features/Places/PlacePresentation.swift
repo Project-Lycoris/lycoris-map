@@ -28,7 +28,7 @@ struct PlacePresentation: Identifiable, Equatable, Sendable {
   var imageURLs: [URL] = []
 
   var point: GeoPoint? { GeoPoint(latitude: latitude, longitude: longitude) }
-  var hasPhoto: Bool { photoAsset != nil || imageURL != nil }
+  var hasPhoto: Bool { photoAsset != nil || imageURL != nil || !imageURLs.isEmpty }
 
   /// The real-time status for the given instant, computed from the server zone.
   func openingStatus(at now: Date) -> OpeningStatus {
@@ -64,8 +64,9 @@ struct PlacePresentation: Identifiable, Equatable, Sendable {
     hoursTimezone = marker.hoursTimezone
     if let origin, let point = marker.point {
       let meters = origin.distance(to: point)
+      let roundedMeters = meters.rounded()
       distance =
-        meters < 1000 ? "\(Int(meters.rounded()))m" : String(format: "%.1fkm", meters / 1000)
+        roundedMeters < 1000 ? "\(Int(roundedMeters))m" : String(format: "%.1fkm", meters / 1000)
       distanceReference =
         located
         ? nil
