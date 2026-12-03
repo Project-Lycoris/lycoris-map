@@ -461,6 +461,13 @@ fn process_and_store(
 
 /// 校验并重编码；不触盘，便于在测试中直接验证边界。
 fn decode_and_reencode(bytes: &[u8]) -> Result<(Vec<u8>, &'static str), MediaError> {
+    decode_and_reencode_with_budget(bytes, DECODE_MAX_ALLOC_BYTES)
+}
+
+fn decode_and_reencode_with_budget(
+    bytes: &[u8],
+    max_alloc: u64,
+) -> Result<(Vec<u8>, &'static str), MediaError> {
     // 1) 只读头部尺寸。`with_guessed_format` 依据魔数判格式，忽略扩展名/Content-Type。
     let header = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -482,11 +489,16 @@ fn decode_and_reencode(bytes: &[u8]) -> Result<(Vec<u8>, &'static str), MediaErr
     let mut limits = Limits::no_limits();
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
-    limits.max_alloc = Some(DECODE_MAX_ALLOC_BYTES);
-    decode_reader.limits(limits);
+    limits.max_alloc = Some(max_alloc);
+    decode_reader.limits(limits.clone());
     let mut decoder = decode_reader
         .into_decoder()
         .map_err(|_| MediaError::Decode)?;
+    // into_decoder() does not reserve DynamicImage's output buffer as decode() does.
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|_| MediaError::Decode)?;
+    decoder.set_limits(limits).map_err(|_| MediaError::Decode)?;
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -561,6 +573,25 @@ fn write_atomically(directory: &Path, final_path: &Path, data: &[u8]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_rejects_decoded_output_over_budget() {
+        // A valid 128 KiB RGBA16 image exercises the same limit as a large upload,
+        // without allocating a production-size decoded buffer in the regression test.
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&vec![0; 128 * 128 * 8], 128, 128, ExtendedColorType::Rgba16)
+            .unwrap();
+        assert!(matches!(
+            decode_and_reencode_with_budget(&png, 64 * 1024),
+            Err(MediaError::Decode)
+        ));
+        let (encoded, extension) = decode_and_reencode(&png).unwrap();
+        let decoded = image::load_from_memory(&encoded).unwrap();
+        assert_eq!(extension, "png");
+        assert_eq!((decoded.width(), decoded.height()), (128, 128));
+        assert_eq!(decoded.color(), image::ColorType::Rgba8);
+    }
 
     #[test]
     fn filename_rules_enforce_charset_and_extension() {
