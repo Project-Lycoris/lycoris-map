@@ -67,9 +67,11 @@ fun GoogleMapViewHost(
     val topPadding by rememberUpdatedState(topPaddingPx)
     val bottomPadding by rememberUpdatedState(bottomPaddingPx)
     val savedView = rememberSaveable(saver = GoogleViewSavedState.Saver) { GoogleViewSavedState() }
-    val mapView = remember(context, state) {
+    val coordinates = remember(context) { GoogleCoordinates.load(context) }
+    val mapView = remember(context, state, coordinates) {
         try {
-            MapView(context, GoogleMapOptions().camera(state.camera.toGoogleCameraPosition()))
+            val initialCamera = coordinates?.camera(state.camera) ?: state.camera.toGoogleCameraPosition()
+            MapView(context, GoogleMapOptions().camera(initialCamera))
         } catch (_: RuntimeException) {
             null
         } catch (_: LinkageError) {
@@ -106,10 +108,18 @@ fun GoogleMapViewHost(
         fun emitCamera() {
             val map = ownedMap ?: return
             if (!alive || failed || state.googleMap !== map || state.map != null || state.tencentMap != null || mapView.width <= 0 || mapView.height <= 0) return
-            state.camera = map.cameraPosition.toNativeCamera()
+            val nextCamera = if (coordinates != null) {
+                coordinates.camera(map.cameraPosition) ?: return
+            } else {
+                map.cameraPosition.toNativeCamera()
+            }
+            state.camera = nextCamera
             val bounds = map.projection.visibleRegion.latLngBounds
-            idle(state.camera, MapBounds(bounds.southwest.latitude, bounds.northeast.latitude,
-                bounds.southwest.longitude, bounds.northeast.longitude))
+            val queryBounds = coordinates?.queryBounds(bounds) ?: MapBounds(
+                bounds.southwest.latitude, bounds.northeast.latitude,
+                bounds.southwest.longitude, bounds.northeast.longitude,
+            )
+            idle(state.camera, queryBounds)
         }
         fun syncLifecycle() {
             if (!initialized || failed) return
@@ -149,6 +159,7 @@ fun GoogleMapViewHost(
                 try {
                     ownedMap = map
                     attachedMap[0] = map
+                    state.googleCoordinates = coordinates
                     state.googleMap = map
                     map.uiSettings.apply {
                         isCompassEnabled = true
@@ -162,11 +173,27 @@ fun GoogleMapViewHost(
                         if (alive && !failed && reason == GoogleMap.OnCameraMoveStartedListener.REASON_GESTURE) gesture()
                     }
                     map.setOnCameraIdleListener { if (alive && !failed) emitCamera() }
-                    map.setOnMapClickListener { point -> if (alive && !failed) clicked(point.latitude, point.longitude) }
-                    map.setOnPoiClickListener { poi -> if (alive && !failed) clicked(poi.latLng.latitude, poi.latLng.longitude) }
+                    map.setOnMapClickListener { point ->
+                        if (!alive || failed) return@setOnMapClickListener
+                        if (coordinates != null) {
+                            coordinates.fromMap(point)?.let { clicked(it.latitude, it.longitude) }
+                        } else {
+                            clicked(point.latitude, point.longitude)
+                        }
+                    }
+                    map.setOnPoiClickListener { poi ->
+                        if (!alive || failed) return@setOnPoiClickListener
+                        if (coordinates != null) {
+                            coordinates.fromMap(poi.latLng)?.let { clicked(it.latitude, it.longitude) }
+                        } else {
+                            clicked(poi.latLng.latitude, poi.latLng.longitude)
+                        }
+                    }
                     map.setOnMapLoadedCallback { if (alive && !failed && state.googleMap === map) loaded() }
                     applyPadding()
-                    map.moveCamera(CameraUpdateFactory.newCameraPosition(state.camera.toGoogleCameraPosition(map.minZoomLevel, map.maxZoomLevel)))
+                    val initialPosition = coordinates?.camera(state.camera, map.minZoomLevel, map.maxZoomLevel)
+                        ?: state.camera.toGoogleCameraPosition(map.minZoomLevel, map.maxZoomLevel)
+                    map.moveCamera(CameraUpdateFactory.newCameraPosition(initialPosition))
                     state.ready = true
                     emitCamera()
                 } catch (_: RuntimeException) { fail() }
@@ -183,10 +210,14 @@ fun GoogleMapViewHost(
             ownedMap?.let { map ->
                 if (state.googleMap === map) {
                     if (state.map == null && state.tencentMap == null) {
-                        runCatching { state.camera = map.cameraPosition.toNativeCamera() }
+                        runCatching {
+                            val current = coordinates?.camera(map.cameraPosition) ?: map.cameraPosition.toNativeCamera()
+                            state.camera = current
+                        }
                         state.ready = false
                     }
                     state.googleMap = null
+                    state.googleCoordinates = null
                 }
                 runCatching {
                     map.setOnCameraMoveStartedListener(null)

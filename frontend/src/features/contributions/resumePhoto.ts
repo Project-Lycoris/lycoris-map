@@ -1,5 +1,6 @@
 import * as api from '@/shared/api/photoUploads'
 import { ApiError } from '@/shared/api/ApiError'
+import { combineSignals } from '@/shared/api/combineSignals'
 export type PrivatePhotoCall = <T>(
     task: (signal: AbortSignal) => Promise<T>,
     signal: AbortSignal,
@@ -53,8 +54,14 @@ export async function resumePhoto(
     let receipt: api.PhotoReceipt | null = null,
         failures = 0,
         reconcile = false
-    const call = <T>(task: (s: AbortSignal) => Promise<T>) =>
-        run(task, AbortSignal.any([signal, AbortSignal.timeout(35000)]))
+    const call = async <T>(task: (s: AbortSignal) => Promise<T>) => {
+        const combined = combineSignals([signal], 35000)
+        try {
+            return await run(task, combined.signal)
+        } finally {
+            combined.cleanup()
+        }
+    }
     const check = (next: api.PhotoReceipt) => {
         if (
             next.markerId !== markerId ||

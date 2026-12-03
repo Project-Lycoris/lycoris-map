@@ -1,46 +1,22 @@
 import { useUi } from '@/shared/i18n/ui'
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useId, useState, type FormEvent } from 'react'
 import { DesignButton } from '@/shared/ui/design-primitives'
 import { ApiError } from '@/shared/api/ApiError'
 import { sendEmailCode } from '@/shared/api/session'
 import { useAccountFlow } from './AccountFlow'
 import { useSession } from './SessionProvider'
-import { AccountField, AccountSubmit, accountError, passwordError } from './accountFields'
-import apple from '@/assets/figma/auth-apple.svg'
-import google from '@/assets/figma/auth-google.svg'
+import {
+    AccountField,
+    AccountSubmit,
+    accountError,
+    passwordError,
+    retryDelaySeconds,
+    usernameRuleError,
+} from './accountFields'
 
-function retryDelay(error: unknown): number {
-    if (!(error instanceof ApiError) || error.status !== 429) return 0
-    try {
-        const body: unknown = JSON.parse(error.body ?? '{}')
-        if (
-            body &&
-            typeof body === 'object' &&
-            'data' in body &&
-            body.data &&
-            typeof body.data === 'object' &&
-            'retryAfterSeconds' in body.data
-        ) {
-            const seconds = body.data.retryAfterSeconds
-            if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0)
-                return Math.min(86400, seconds)
-        }
-    } catch {
-        /* A malformed response must not hide the original error. */
-    }
-    return error.code === 42931 ? 3600 : 60
-}
-
-export function AuthForm({
-    register,
-    mobile,
-    reset = false,
-}: {
-    register: boolean
-    mobile: boolean
-    reset?: boolean
-}) {
+export function AuthForm({ register, reset = false }: { register: boolean; reset?: boolean }) {
     const ui = useUi(),
+        usernameRuleId = useId(),
         session = useSession(),
         flow = useAccountFlow()!
     const [identity, setIdentity] = useState(''),
@@ -57,16 +33,22 @@ export function AuthForm({
     const verification = register || reset,
         busy = session.busy || sending
     useEffect(() => {
-        if (Math.max(sendUntil, lockUntil) <= Date.now()) return
-        const timer = window.setInterval(() => setNow(Date.now()), 1000)
+        const target = Math.max(sendUntil, lockUntil)
+        if (target <= Date.now()) return
+        const timer = window.setInterval(() => {
+            const current = Date.now()
+            setNow(current)
+            if (current >= target) window.clearInterval(timer)
+        }, 1000)
         return () => window.clearInterval(timer)
     }, [sendUntil, lockUntil])
     const remaining = Math.max(0, Math.ceil((Math.max(sendUntil, lockUntil) - now) / 1000))
     const locked = lockUntil > now
+    const usernameRejected = register && usernameRuleError(identity) !== null
     const failed = (error: unknown) => {
         if (!flow.isCurrent(flow.round)) return
         setError(accountError(error))
-        const delay = retryDelay(error)
+        const delay = retryDelaySeconds(error)
         if (delay) {
             const time = Date.now()
             setNow(time)
@@ -106,6 +88,11 @@ export function AuthForm({
         if (!session.store || busy || locked) return
         if ((!reset && !identity.trim()) || !password || (verification && !email.trim())) {
             setError('Please fill in all required fields.')
+            return
+        }
+        const usernameError = register ? usernameRuleError(identity) : null
+        if (usernameError) {
+            setError(usernameError)
             return
         }
         const invalid = verification ? passwordError(password) : null
@@ -154,36 +141,36 @@ export function AuthForm({
         }
     }
     return (
-        <>
-            <form className="auth-form" onSubmit={(event) => void submit(event)}>
-                <div className="account-fields">
-                    {verification && (
-                        <AccountField
-                            label="Email"
-                            type="email"
-                            autoComplete="email"
-                            required
-                            maxLength={254}
-                            value={email}
-                            onChange={(event) => {
-                                if (
-                                    event.target.value.trim().toLowerCase() !==
-                                    email.trim().toLowerCase()
-                                ) {
-                                    setSendUntil(0)
-                                    setLockUntil(0)
-                                    setError(null)
-                                }
-                                setEmail(event.target.value)
-                                setCode('')
-                                setNotice(null)
-                            }}
-                            disabled={busy}
-                            autoCapitalize="none"
-                            spellCheck={false}
-                        />
-                    )}
-                    {!reset && (
+        <form className="auth-form" onSubmit={(event) => void submit(event)}>
+            <div className="account-fields">
+                {verification && (
+                    <AccountField
+                        label="Email"
+                        type="email"
+                        autoComplete="email"
+                        required
+                        maxLength={254}
+                        value={email}
+                        onChange={(event) => {
+                            if (
+                                event.target.value.trim().toLowerCase() !==
+                                email.trim().toLowerCase()
+                            ) {
+                                setSendUntil(0)
+                                setLockUntil(0)
+                                setError(null)
+                            }
+                            setEmail(event.target.value)
+                            setCode('')
+                            setNotice(null)
+                        }}
+                        disabled={busy}
+                        autoCapitalize="none"
+                        spellCheck={false}
+                    />
+                )}
+                {!reset && (
+                    <>
                         <AccountField
                             label={register ? 'Username' : 'Email or Username'}
                             name="username"
@@ -193,155 +180,131 @@ export function AuthForm({
                             value={identity}
                             onChange={(event) => setIdentity(event.target.value)}
                             disabled={busy}
+                            aria-invalid={usernameRejected || undefined}
+                            aria-describedby={usernameRejected ? usernameRuleId : undefined}
                             autoCapitalize="none"
                             spellCheck={false}
                         />
-                    )}
+                        {usernameRejected && (
+                            <p id={usernameRuleId} className="account-status" role="alert">
+                                {ui.text("Usernames can't contain @.")}
+                            </p>
+                        )}
+                    </>
+                )}
+                <AccountField
+                    label={reset ? 'New Password' : 'Password'}
+                    name="password"
+                    type="password"
+                    autoComplete={verification ? 'new-password' : 'current-password'}
+                    required
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    disabled={busy}
+                />
+                {reset && (
                     <AccountField
-                        label={reset ? 'New Password' : 'Password'}
-                        name="password"
+                        label="Confirm Password"
                         type="password"
-                        autoComplete={verification ? 'new-password' : 'current-password'}
+                        autoComplete="new-password"
                         required
-                        value={password}
-                        onChange={(event) => setPassword(event.target.value)}
+                        value={confirmation}
+                        onChange={(event) => setConfirmation(event.target.value)}
                         disabled={busy}
                     />
-                    {reset && (
+                )}
+                {verification && (
+                    <div className="verification-row">
                         <AccountField
-                            label="Confirm Password"
-                            type="password"
-                            autoComplete="new-password"
+                            label="Verification Code"
+                            name="verificationCode"
+                            autoComplete="one-time-code"
+                            inputMode="numeric"
+                            pattern="[0-9]{6}"
+                            maxLength={6}
                             required
-                            value={confirmation}
-                            onChange={(event) => setConfirmation(event.target.value)}
-                            disabled={busy}
+                            value={code}
+                            onChange={(event) =>
+                                setCode(event.target.value.replace(/\D/g, '').slice(0, 6))
+                            }
+                            disabled={busy || locked}
                         />
-                    )}
-                    {verification && (
-                        <div className="verification-row">
-                            <AccountField
-                                label="Verification Code"
-                                name="verificationCode"
-                                autoComplete="one-time-code"
-                                inputMode="numeric"
-                                pattern="[0-9]{6}"
-                                maxLength={6}
-                                required
-                                value={code}
-                                onChange={(event) =>
-                                    setCode(event.target.value.replace(/\D/g, '').slice(0, 6))
-                                }
-                                disabled={busy || locked}
-                            />
-                            <DesignButton
-                                className="verification-send"
-                                disabled={busy || remaining > 0}
-                                onClick={() => void send()}
-                            >
-                                {ui.text(
-                                    sending
-                                        ? 'Sending…'
-                                        : remaining > 0
-                                          ? 'Resend in {seconds}s'
-                                          : 'Send code',
-                                    { seconds: remaining },
-                                )}
-                            </DesignButton>
-                        </div>
-                    )}
-                </div>
-                <p className="auth-switch">
-                    {reset ? (
                         <DesignButton
-                            disabled={busy}
-                            onClick={() => {
-                                flow.notify(null)
-                                flow.setView('login')
-                            }}
+                            className="verification-send"
+                            disabled={busy || remaining > 0}
+                            onClick={() => void send()}
                         >
-                            {ui.text('Back to login')}
-                        </DesignButton>
-                    ) : (
-                        <>
                             {ui.text(
-                                register ? 'Already have an account?' : 'Haven’t got an account?',
-                            )}{' '}
-                            <DesignButton
-                                disabled={busy}
-                                onClick={() => {
-                                    flow.notify(null)
-                                    flow.setView(register ? 'login' : 'register')
-                                }}
-                            >
-                                {ui.text(register ? 'Login Here.' : 'Register Here.')}
-                            </DesignButton>
-                        </>
-                    )}
-                    {!verification && (
-                        <DesignButton
-                            className="auth-forgot"
-                            disabled={busy}
-                            onClick={() => {
-                                flow.notify(null)
-                                flow.setView('reset')
-                            }}
-                        >
-                            {ui.text('Forgot password?')}
-                        </DesignButton>
-                    )}
-                </p>
-                {(error || flow.message) && (
-                    <p className="account-status" role="alert">
-                        {ui.message(error ?? flow.message)}
-                    </p>
-                )}
-                {notice && (
-                    <p className="account-status" role="status">
-                        {ui.message(notice)}
-                    </p>
-                )}
-                <AccountSubmit disabled={busy || locked} aria-busy={busy}>
-                    {locked
-                        ? ui.text('Try again in {seconds}s', { seconds: remaining })
-                        : busy
-                          ? 'Please wait…'
-                          : reset
-                            ? 'Reset Password'
-                            : register
-                              ? 'Register'
-                              : 'Login'}
-                </AccountSubmit>
-            </form>
-            {!reset && (
-                <div className="auth-social">
-                    <h3>{ui.text(mobile ? 'Third Party Login' : '--OR--')}</h3>
-                    <div className="auth-social-buttons">
-                        <DesignButton
-                            className="auth-apple"
-                            onClick={() =>
-                                setError(
-                                    'Apple login is not available yet. Please use your email or username.',
-                                )
-                            }
-                        >
-                            <img src={apple} alt="" width={24} height={24} />
-                            <span>{ui.text('Continue with Apple')}</span>
-                        </DesignButton>
-                        <DesignButton
-                            className="auth-google"
-                            onClick={() =>
-                                setError(
-                                    'Google login is not available yet. Please use your email or username.',
-                                )
-                            }
-                        >
-                            <img src={google} alt="" width={23} height={23} />
-                            <span>{ui.text('Continue with Google')}</span>
+                                sending
+                                    ? 'Sending…'
+                                    : remaining > 0
+                                      ? 'Resend in {seconds}s'
+                                      : 'Send code',
+                                { seconds: remaining },
+                            )}
                         </DesignButton>
                     </div>
-                </div>
+                )}
+            </div>
+            <p className="auth-switch">
+                {reset ? (
+                    <DesignButton
+                        disabled={busy}
+                        onClick={() => {
+                            flow.notify(null)
+                            flow.setView('login')
+                        }}
+                    >
+                        {ui.text('Back to login')}
+                    </DesignButton>
+                ) : (
+                    <>
+                        {ui.text(register ? 'Already have an account?' : 'Haven’t got an account?')}{' '}
+                        <DesignButton
+                            disabled={busy}
+                            onClick={() => {
+                                flow.notify(null)
+                                flow.setView(register ? 'login' : 'register')
+                            }}
+                        >
+                            {ui.text(register ? 'Login Here.' : 'Register Here.')}
+                        </DesignButton>
+                    </>
+                )}
+                {!verification && (
+                    <DesignButton
+                        className="auth-forgot"
+                        disabled={busy}
+                        onClick={() => {
+                            flow.notify(null)
+                            flow.setView('reset')
+                        }}
+                    >
+                        {ui.text('Forgot password?')}
+                    </DesignButton>
+                )}
+            </p>
+            {(error || flow.message) && (
+                <p className="account-status" role="alert">
+                    {ui.message(error ?? flow.message)}
+                </p>
             )}
-        </>
+            {notice && (
+                <p className="account-status" role="status">
+                    {ui.message(notice)}
+                </p>
+            )}
+            <AccountSubmit disabled={busy || locked || usernameRejected} aria-busy={busy}>
+                {locked
+                    ? ui.text('Try again in {seconds}s', { seconds: remaining })
+                    : busy
+                      ? 'Please wait…'
+                      : reset
+                        ? 'Reset Password'
+                        : register
+                          ? 'Register'
+                          : 'Login'}
+            </AccountSubmit>
+        </form>
     )
 }

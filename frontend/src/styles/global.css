@@ -28,7 +28,7 @@ body {
 }
 
 :focus-visible {
-    outline: 3px solid var(--ui-brand-blush);
+    outline: 3px solid var(--ui-brand);
     outline-offset: 2px;
 }
 

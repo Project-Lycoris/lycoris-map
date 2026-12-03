@@ -486,7 +486,7 @@ struct MapScreen: View {
           cancelVoiceSearch()
         }
         guard !store.isPreview else { return }
-        contribution.setActive(phase == .active)
+        contribution.setActive(phase != .background)
         if phase == .active {
           mapCoordinates.resolveIfNeeded(retryPending: true)
           location.refreshAuthorization()

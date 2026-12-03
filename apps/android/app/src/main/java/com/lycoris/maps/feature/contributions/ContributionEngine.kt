@@ -47,7 +47,7 @@ class ContributionEngine(
                 currentCoroutineContext().ensureActive()
                 val marker = transport.create(identity, draft.frozenRequest!!, draft.fields.language)
                 if (!marker.hasValidLocation || marker.userPublicId != draft.owner || marker.clientRequestId != draft.creationRequestId ||
-                    marker.lat != draft.latitude || marker.lng != draft.longitude) throw ApiFailure.InvalidResponse()
+                    kotlin.math.abs(marker.lat - draft.latitude) > 1e-6 || kotlin.math.abs(marker.lng - draft.longitude) > 1e-6) throw ApiFailure.InvalidResponse()
                 // Save the receipt before any image request. Never recreate a point because its photo failed.
                 draft = store.update(draft, draft.copy(
                     markerId = marker.id, phase = if (draft.photo == null) DraftPhase.COMPLETE else DraftPhase.UPLOADING,
@@ -164,8 +164,14 @@ class ContributionEngine(
             store.update(draft, draft.copy(photo = next, queuedPhotos = draft.queuedPhotos.drop(1), upload = null,
                 uploadedPhotoCount = draft.uploadedPhotoCount + 1, paused = false, attempts = 0, problem = null))
             draft.photo?.let(photos::delete)
-        } else store.update(draft, draft.copy(phase = DraftPhase.COMPLETE, paused = false, attempts = 0, problem = null))
-        // Keep the encoded file until the user discards this local record. A COMPLETE checkpoint remains valid.
+        } else {
+            store.update(draft, draft.copy(
+                phase = DraftPhase.COMPLETE, photo = null, upload = null,
+                uploadedPhotoCount = draft.uploadedPhotoCount + if (draft.photo != null) 1 else 0,
+                paused = false, attempts = 0, problem = null,
+            ))
+            draft.photo?.let(photos::delete)
+        }
         return ContributionRunResult.DONE
     }
 

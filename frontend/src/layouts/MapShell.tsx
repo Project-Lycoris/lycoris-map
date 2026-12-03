@@ -420,7 +420,9 @@ export function MapShell({
                                   position: browse.location.position,
                                   focus: browse.focus,
                                   onView: browse.onView,
-                                  onSelect: picking ? (place) => selectPoint(place) : selectPlace,
+                                  onSelect: picking
+                                      ? (place) => selectPoint({ lat: place.lat, lng: place.lng })
+                                      : selectPlace,
                                   onCluster: (ids) => {
                                       if (picking) return
                                       browse.showCluster(ids)

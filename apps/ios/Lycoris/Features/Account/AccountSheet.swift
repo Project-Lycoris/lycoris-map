@@ -291,7 +291,7 @@ struct AccountPlacesView: View {
       }
       if let message = store.libraryMessage {
         Text(message)
-        Button("Retry") { store.reloadLibrary() }
+        Button("Try again") { store.reloadLibrary() }
       } else if !store.libraryLoading && places.isEmpty {
         Text(created ? "No places yet." : "No bookmarks yet.").foregroundStyle(.secondary)
       }

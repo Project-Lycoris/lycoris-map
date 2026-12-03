@@ -24,8 +24,12 @@ struct Marker: Codable, Equatable, Sendable {
   var categories: [PlaceCategory]? = nil
   var openingHoursNote: String? = nil
   var photos: [MarkerPhoto]? = nil
+  /// True when the server returned a category value unknown to this app version.
+  var hasUnknownCategory: Bool? = nil
   var facilityCategories: [PlaceCategory] {
-    categories.flatMap { $0.isEmpty ? nil : $0 } ?? [category]
+    let raw = categories.flatMap { $0.isEmpty ? nil : $0 } ?? [category]
+    var seen = Set<PlaceCategory>()
+    return raw.filter { seen.insert($0).inserted }
   }
 
   var point: GeoPoint? { GeoPoint(latitude: lat, longitude: lng) }
@@ -34,6 +38,54 @@ struct Marker: Codable, Equatable, Sendable {
   var venue: PlaceVenue? {
     guard facilityCategories.contains(.toilet) else { return nil }
     return venueType.flatMap(PlaceVenue.init(rawValue:))
+  }
+}
+
+extension Marker {
+  private enum CodingKeys: String, CodingKey {
+    case id, version, lat, lng, category, title, description
+    case openTimeStart, openTimeEnd, markImage, contentLanguage
+    case isPublic, reviewStatus, venueType, hoursTimezone
+    case categories, openingHoursNote, photos, hasUnknownCategory
+  }
+
+  init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(Int64.self, forKey: .id)
+    version = try container.decode(Int64.self, forKey: .version)
+    lat = try container.decode(Double.self, forKey: .lat)
+    lng = try container.decode(Double.self, forKey: .lng)
+    let rawCategory = try container.decode(String.self, forKey: .category)
+    let parsedCategory = PlaceCategory(rawValue: rawCategory)
+    category = parsedCategory ?? .other
+    var unknown = parsedCategory == nil
+    title = try container.decode(String.self, forKey: .title)
+    description = try container.decodeIfPresent(String.self, forKey: .description)
+    openTimeStart = try container.decodeIfPresent(String.self, forKey: .openTimeStart)
+    openTimeEnd = try container.decodeIfPresent(String.self, forKey: .openTimeEnd)
+    markImage = try container.decodeIfPresent(String.self, forKey: .markImage)
+    contentLanguage = try container.decode(String.self, forKey: .contentLanguage)
+    isPublic = try container.decodeIfPresent(Bool.self, forKey: .isPublic)
+    reviewStatus = try container.decodeIfPresent(String.self, forKey: .reviewStatus)
+    venueType = try container.decodeIfPresent(String.self, forKey: .venueType)
+    hoursTimezone = try container.decodeIfPresent(String.self, forKey: .hoursTimezone)
+    if let rawCategories = try container.decodeIfPresent([String].self, forKey: .categories) {
+      var seen = Set<PlaceCategory>()
+      var mapped: [PlaceCategory] = []
+      for item in rawCategories {
+        let parsed = PlaceCategory(rawValue: item)
+        if parsed == nil { unknown = true }
+        let value = parsed ?? .other
+        if seen.insert(value).inserted { mapped.append(value) }
+      }
+      categories = mapped
+    } else {
+      categories = nil
+    }
+    openingHoursNote = try container.decodeIfPresent(String.self, forKey: .openingHoursNote)
+    photos = try container.decodeIfPresent([MarkerPhoto].self, forKey: .photos)
+    let storedUnknown = try container.decodeIfPresent(Bool.self, forKey: .hasUnknownCategory)
+    hasUnknownCategory = (storedUnknown == true || unknown) ? true : nil
   }
 }
 
@@ -48,6 +100,11 @@ enum PlaceCategory: String, Codable, CaseIterable, Sendable {
   case nursing = "baby_room"
   case medical = "friendly_clinic"
   case other = "self_definition"
+
+  init(from decoder: any Decoder) throws {
+    let raw = try decoder.singleValueContainer().decode(String.self)
+    self = PlaceCategory(rawValue: raw) ?? .other
+  }
 
   var title: String {
     switch self {
@@ -213,9 +270,10 @@ struct MarkerAPI: MarkerServing {
     guard let baseURL else { throw PlaceFailure.unconfigured }
     var components = URLComponents(
       url: baseURL.appendingPathComponent("api/markers/\(path)"), resolvingAgainstBaseURL: false)!
-    components.queryItems = query.sorted { $0.key < $1.key }.map {
-      URLQueryItem(name: $0.key, value: $0.value)
+    guard let encoded = URLQueryEncoding.encodedItems(query) else {
+      throw PlaceFailure.invalidResponse
     }
+    components.percentEncodedQueryItems = encoded
     guard let url = components.url else { throw PlaceFailure.invalidResponse }
     var request = URLRequest(url: url)
     request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -242,5 +300,25 @@ struct MarkerAPI: MarkerServing {
     do { return try JSONDecoder().decode(Value.self, from: data) } catch {
       throw failure(.invalidResponse)
     }
+  }
+}
+
+enum URLQueryEncoding {
+  private static let allowed: CharacterSet = {
+    var set = CharacterSet.urlQueryAllowed
+    set.remove(charactersIn: "+&=#")
+    return set
+  }()
+
+  static func encodedItems(_ query: [String: String]) -> [URLQueryItem]? {
+    var items: [URLQueryItem] = []
+    items.reserveCapacity(query.count)
+    for (key, value) in query.sorted(by: { $0.key < $1.key }) {
+      guard let encodedKey = key.addingPercentEncoding(withAllowedCharacters: allowed),
+        let encodedValue = value.addingPercentEncoding(withAllowedCharacters: allowed)
+      else { return nil }
+      items.append(URLQueryItem(name: encodedKey, value: encodedValue))
+    }
+    return items
   }
 }

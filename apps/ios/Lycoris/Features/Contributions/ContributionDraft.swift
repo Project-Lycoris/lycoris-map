@@ -189,12 +189,18 @@ struct ContributionDraft: Codable, Equatable, Identifiable {
   }
 
   func encodedRequest() throws -> Data {
+    let preservesUnknownCategory =
+      original?.hasUnknownCategory == true
+      && fields.selectedCategories == original?.facilityCategories
     var json: [String: Any] = [
       "title": fields.title, "description": fields.description,
-      "category": fields.selectedCategories[0].rawValue, "language": "zh",
+      "language": "zh",
       "openTimeStart": fields.openTimeStart, "openTimeEnd": fields.openTimeEnd,
     ]
-    if let categories = fields.categories { json["categories"] = categories.map(\.rawValue) }
+    if !preservesUnknownCategory {
+      json["category"] = fields.selectedCategories[0].rawValue
+      if let categories = fields.categories { json["categories"] = categories.map(\.rawValue) }
+    }
     if let note = fields.openingHoursNote { json["openingHoursNote"] = note }
     // A supplementary toilet can carry a venue even when another type is primary.
     if fields.selectedCategories.contains(.toilet), let venue = fields.venueType {

@@ -17,8 +17,10 @@ use crate::multipart::{avatar_file_field_response, avatar_media_error_response, 
 use crate::users::{self, UserRow};
 use crate::web;
 
-/// 头像成功响应缓存 10 分钟（与 Java `CacheControl.maxAge(10, MINUTES).cachePublic()` 一致）。
-const AVATAR_CACHE_CONTROL: &str = "public, max-age=600";
+/// 当前登录用户个人头像仅允许私有缓存，避免共享代理在 `.cn` 直连路径跨用户串号。
+const ME_AVATAR_CACHE_CONTROL: &str = "private, max-age=600";
+/// 匿名公开头像可公开缓存 10 分钟（按 `public_id` 寻址）。
+const PUBLIC_AVATAR_CACHE_CONTROL: &str = "public, max-age=600";
 
 /// GET /api/me/avatar
 pub async fn me_avatar(State(state): State<AppState>, user: CurrentUser) -> Response {
@@ -27,7 +29,7 @@ pub async fn me_avatar(State(state): State<AppState>, user: CurrentUser) -> Resp
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return web::unavailable(),
     };
-    open_avatar(&state, &url).await
+    open_avatar(&state, &url, ME_AVATAR_CACHE_CONTROL).await
 }
 
 /// GET /api/users/{publicId}/avatar（匿名）
@@ -37,7 +39,7 @@ pub async fn user_avatar(State(state): State<AppState>, Path(public_id): Path<St
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return web::unavailable(),
     };
-    open_avatar(&state, &url).await
+    open_avatar(&state, &url, PUBLIC_AVATAR_CACHE_CONTROL).await
 }
 
 /// POST /api/me/avatar
@@ -96,7 +98,7 @@ async fn updated_user_response(
 }
 
 /// 打开并流式发送头像文件；非法引用/缺失/非普通文件一律 404。
-async fn open_avatar(state: &AppState, url: &str) -> Response {
+async fn open_avatar(state: &AppState, url: &str, cache_control: &'static str) -> Response {
     let Some((MediaDirectory::Avatars, filename)) = crate::media::parse_media_url(url) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -105,7 +107,7 @@ async fn open_avatar(state: &AppState, url: &str) -> Response {
         .open(MediaDirectory::Avatars.as_str(), filename)
         .await
     {
-        Ok(opened) => web::stream_image(opened, AVATAR_CACHE_CONTROL),
+        Ok(opened) => web::stream_image(opened, cache_control),
         Err(MediaError::InvalidDirectory | MediaError::InvalidName | MediaError::NotFound) => {
             StatusCode::NOT_FOUND.into_response()
         }

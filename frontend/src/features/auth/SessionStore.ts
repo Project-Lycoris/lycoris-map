@@ -2,6 +2,7 @@ import type { QueryClient } from '@tanstack/react-query'
 import * as api from '@/shared/api/session'
 import type { User } from '@/shared/api/users'
 import { ApiError } from '@/shared/api/ApiError'
+import { combineSignals } from '@/shared/api/combineSignals'
 import { privateKeys, type PrivateScope } from '@/shared/query/keys'
 
 export type SessionSnapshot = {
@@ -204,9 +205,10 @@ export class SessionStore {
         this.assertCurrent(scope, parentSignal)
         const controller = new AbortController()
         this.reads.add(controller)
-        const signal = parentSignal
-            ? AbortSignal.any([controller.signal, parentSignal])
-            : controller.signal
+        const combined = parentSignal
+            ? combineSignals([controller.signal, parentSignal])
+            : { signal: controller.signal, cleanup: () => {} }
+        const signal = combined.signal
         try {
             return await withSessionLock(async () => {
                 if (this.snapshot.busy) throw aborted()
@@ -229,6 +231,7 @@ export class SessionStore {
             }
             throw error
         } finally {
+            combined.cleanup()
             this.reads.delete(controller)
         }
     }

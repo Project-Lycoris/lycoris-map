@@ -55,8 +55,10 @@ Old sessions are not carried over; users sign in again after the cutover.
    stopped. Retain the old database and images as historical recovery material.
 
 The snapshot helpers describe the one-time Korea-to-Shanghai migration. For later
-releases, back up the **active Shanghai database** and upload directory, explicitly
-run the new image's `--migrate`, then recreate only the app service with this stack's
+releases, back up the **active Shanghai database** and upload directory. If the
+release adds migrations, explicitly run the new image's `--migrate`; otherwise
+normal startup validates the existing schema without changing it. Recreate only
+the changed services with this stack's
 `compose.yml` and `/opt/lycoris/private/deploy.env`. Do not deploy against the retired
 Korea stack or copy its historical database over new Shanghai writes.
 
@@ -72,11 +74,21 @@ precede Leaflet in the existing attribution control. They wrap on narrow screens
 and move with the mobile sheet; no separate fixed-height filing bar is reserved.
 Administration retains the same links in a normal footer.
 
-The supplied certificate covers both `.cn` hostnames and expires on
-**2026-12-22 00:59:59 Asia/Shanghai**. It is stored under
-`/opt/lycoris/private/tls/lycoris-map.cn/`; automatic renewal is not configured.
-Replace the certificate/key together, verify their match, and recreate Caddy and
-nginx because individual bind mounts can retain the old file inode.
+Caddy manages certificates for both `.cn` hostnames through ACME and renews them
+automatically. Keep DNS pointed at Shanghai, public TCP 80/443 reachable, and
+`/opt/lycoris/data/caddy` writable and persistent. Back up that directory and
+`/opt/lycoris/data/caddy-config` privately: they contain certificate private keys
+and ACME account material. Do not add manual `tls <cert> <key>` directives to the
+normal release configuration, as those disable automatic certificate management.
+
+For a first transition from a still-valid manual certificate, temporarily add the
+global `auto_https ignore_loaded_certs` option while retaining the manual `tls`
+directives. Validate and gracefully reload Caddy, wait for both certificates to
+be issued into persistent storage, then remove the temporary option and manual
+directives. Validate and reload again; verify both live hostnames with normal TLS
+verification and `/health/ready`. Keep the old certificate and gateway config as
+private rollback material. When updating an individually bind-mounted config,
+preserve its inode or recreate the container so it reads the new file.
 
 Only TCP 80/443 are public Web ports. Caddy accepts a forwarded client address
 only from a Cloudflare address that also presents `X-Lycoris-Edge-Secret`. Any

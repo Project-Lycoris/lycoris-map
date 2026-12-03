@@ -243,8 +243,10 @@ impl Config {
             "MEDIA_MAX_CONCURRENCY",
             parse_or("MEDIA_MAX_CONCURRENCY", DEFAULT_MEDIA_CONCURRENCY)?,
         )? as usize;
-        let cors_allowed_origins =
-            parse_origins(&optional("CORS_ALLOWED_ORIGINS").unwrap_or_default())?;
+        let cors_allowed_origins = parse_origins(
+            "CORS_ALLOWED_ORIGINS",
+            &optional("CORS_ALLOWED_ORIGINS").unwrap_or_default(),
+        )?;
         let availability_zone = match optional("APP_AVAILABILITY_ZONE") {
             Some(value) => Tz::from_str(value.trim())
                 .map_err(|_| ConfigError::Invalid("APP_AVAILABILITY_ZONE"))?,
@@ -252,9 +254,25 @@ impl Config {
         };
         // 写请求来源白名单独立配置；未配置时回落到 CORS 白名单（两者语义不同，见 auth-design）。
         let write_allowed_origins = match optional("WRITE_ALLOWED_ORIGINS") {
-            Some(raw) => parse_origins(&raw)?,
+            Some(raw) => parse_origins("WRITE_ALLOWED_ORIGINS", &raw)?,
             None => cors_allowed_origins.clone(),
         };
+        let session_cookie_secure = parse_bool("SESSION_COOKIE_SECURE", false)?;
+        let session_cookie_same_site = parse_same_site(&optional("SESSION_COOKIE_SAME_SITE"))?;
+        if session_cookie_same_site == SameSitePolicy::None && !session_cookie_secure {
+            return Err(ConfigError::Invalid("SESSION_COOKIE_SAME_SITE"));
+        }
+        let bcrypt_cost = parse_or("BCRYPT_COST", DEFAULT_BCRYPT_COST)?;
+        if !(4..=31).contains(&bcrypt_cost) {
+            return Err(ConfigError::Invalid("BCRYPT_COST"));
+        }
+        let admin_default_user_password = optional("ADMIN_DEFAULT_USER_PASSWORD");
+        if let Some(password) = admin_default_user_password.as_deref()
+            && (crate::password::utf16_len(password) < crate::password::MIN_PASSWORD_UTF16_UNITS
+                || !crate::password::within_bcrypt_limit(password))
+        {
+            return Err(ConfigError::Invalid("ADMIN_DEFAULT_USER_PASSWORD"));
+        }
 
         Ok(Self {
             smtp,
@@ -294,11 +312,11 @@ impl Config {
                 &optional("SESSION_COOKIE_NAME")
                     .unwrap_or_else(|| DEFAULT_SESSION_COOKIE_NAME.to_string()),
             )?,
-            session_cookie_secure: parse_bool("SESSION_COOKIE_SECURE", false)?,
+            session_cookie_secure,
             session_cookie_domain: optional("SESSION_COOKIE_DOMAIN")
                 .map(|value| validated_cookie_domain(&value))
                 .transpose()?,
-            session_cookie_same_site: parse_same_site(&optional("SESSION_COOKIE_SAME_SITE"))?,
+            session_cookie_same_site,
             session_cookie_max_age: bounded_seconds(
                 "SESSION_COOKIE_MAX_AGE_SECONDS",
                 30 * 24 * 60 * 60,
@@ -345,8 +363,8 @@ impl Config {
             )?,
             login_rate_limit_window: seconds("LOGIN_RATE_LIMIT_WINDOW_SECONDS", 900)?,
             password_max_concurrency: parse_password_max_concurrency("PASSWORD_MAX_CONCURRENCY")?,
-            bcrypt_cost: non_zero("BCRYPT_COST", parse_or("BCRYPT_COST", DEFAULT_BCRYPT_COST)?)?,
-            admin_default_user_password: optional("ADMIN_DEFAULT_USER_PASSWORD"),
+            bcrypt_cost,
+            admin_default_user_password,
         })
     }
 }
@@ -521,8 +539,7 @@ fn is_cookie_token_byte(byte: u8) -> bool {
 /// 每项必须是 `http`/`https` 源，且不含路径、查询、片段或用户名密码；
 /// 拒绝 `*` 与 `null`。空白名单表示不放行任何跨域来源（明确行为，不是默认放开）。
 /// 校验通过后规范化为 `scheme://authority`，与浏览器发送的 `Origin` 对齐。
-fn parse_origins(raw: &str) -> Result<Vec<HeaderValue>, ConfigError> {
-    let key = "CORS_ALLOWED_ORIGINS";
+fn parse_origins(key: &'static str, raw: &str) -> Result<Vec<HeaderValue>, ConfigError> {
     let mut origins = Vec::new();
     for part in raw.split(',') {
         let part = part.trim();
@@ -571,16 +588,17 @@ fn parse_bool(key: &'static str, default: bool) -> Result<bool, ConfigError> {
     }
 }
 
-/// `SameSite` 大小写不敏感；非法值回落 `Lax`（与 Java `SessionCookieConfig` 一致）。
+/// `SameSite` 大小写不敏感；非法值立即报错，避免拼写错误被静默降级。
 fn parse_same_site(raw: &Option<String>) -> Result<SameSitePolicy, ConfigError> {
     let Some(value) = raw else {
         return Ok(SameSitePolicy::Lax);
     };
-    Ok(match value.trim().to_ascii_lowercase().as_str() {
-        "strict" => SameSitePolicy::Strict,
-        "none" => SameSitePolicy::None,
-        _ => SameSitePolicy::Lax,
-    })
+    match value.trim().to_ascii_lowercase().as_str() {
+        "lax" => Ok(SameSitePolicy::Lax),
+        "strict" => Ok(SameSitePolicy::Strict),
+        "none" => Ok(SameSitePolicy::None),
+        _ => Err(ConfigError::Invalid("SESSION_COOKIE_SAME_SITE")),
+    }
 }
 
 /// 逗号分隔的 IP 列表；每项必须是合法 `IpAddr`，拒绝主机名（避免把不可信来源当代理）。
@@ -619,7 +637,11 @@ mod tests {
 
     #[test]
     fn origins_accept_http_and_normalize() {
-        let origins = parse_origins("https://app.example.com, http://localhost:3000/").unwrap();
+        let origins = parse_origins(
+            "CORS_ALLOWED_ORIGINS",
+            "https://app.example.com, http://localhost:3000/",
+        )
+        .unwrap();
         assert_eq!(origins.len(), 2);
         assert_eq!(origins[0].to_str().unwrap(), "https://app.example.com");
         assert_eq!(origins[1].to_str().unwrap(), "http://localhost:3000");
@@ -638,10 +660,21 @@ mod tests {
             "https://user:pass@app.example.com",
             "https://app.example.com#fragment",
         ] {
-            assert!(parse_origins(bad).is_err(), "{bad} 应被拒绝");
+            assert!(
+                parse_origins("WRITE_ALLOWED_ORIGINS", bad).is_err(),
+                "{bad} 应被拒绝"
+            );
         }
-        assert!(parse_origins("").unwrap().is_empty());
-        assert!(parse_origins("  ,  ").unwrap().is_empty());
+        assert!(
+            parse_origins("CORS_ALLOWED_ORIGINS", "")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_origins("CORS_ALLOWED_ORIGINS", "  ,  ")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

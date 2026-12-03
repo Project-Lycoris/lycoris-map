@@ -57,7 +57,7 @@ pub fn code_error(error: CodeError) -> Response {
             "Please wait before requesting another code.",
             Some(seconds),
         ),
-        CodeError::Unavailable => (
+        CodeError::Unavailable | CodeError::TimedOut => (
             StatusCode::SERVICE_UNAVAILABLE,
             50321,
             "Email verification is temporarily unavailable. Try again later.",
@@ -144,7 +144,20 @@ pub async fn reset_password(
             retry_after_seconds,
         } => {
             let seconds = u32::try_from(retry_after_seconds.max(1)).unwrap_or(u32::MAX);
-            return code_error(CodeError::Limited(seconds));
+            let mut response = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(ApiResponse {
+                    code: 42932,
+                    message: "Too many password reset attempts. Try again later.".into(),
+                    data: json!({"retryAfterSeconds": seconds}),
+                }),
+            )
+                .into_response();
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_str(&seconds.to_string()).expect("integer header"),
+            );
+            return response;
         }
         RateLimitOutcome::Unavailable => return code_error(CodeError::Unavailable),
     }

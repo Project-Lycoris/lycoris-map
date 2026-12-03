@@ -56,13 +56,13 @@ export function comparisonRows(
         },
         {
             key: 'openStart',
-            label: 'Opening time',
+            label: 'Opening Time',
             current: current?.openTimeStart || EMPTY,
             proposed: edit.openTimeStart || EMPTY,
         },
         {
             key: 'openEnd',
-            label: 'Closing time',
+            label: 'Closing Time',
             current: current?.openTimeEnd || EMPTY,
             proposed: edit.openTimeEnd || EMPTY,
         },

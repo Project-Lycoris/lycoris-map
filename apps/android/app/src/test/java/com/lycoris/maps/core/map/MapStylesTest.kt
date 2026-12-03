@@ -35,4 +35,13 @@ class MapStylesTest {
 
     @Test(expected = IllegalArgumentException::class)
     fun unconfiguredTiandituCannotGenerateAnonymousRequests() { MapStyles.tianditu("") }
+
+    @Test fun englishTiandituUsesEvaAnnotationLayerAndEnglishAttribution() {
+        val style = Json.parseToJsonElement(MapStyles.tianditu("0".repeat(32), chinese = false)).jsonObject
+        val labels = style.getValue("sources").jsonObject.getValue("tianditu-labels").jsonObject
+        val url = labels.getValue("tiles").jsonArray.single().jsonPrimitive.content
+        assertTrue(url.contains("/eva_w/wmts"))
+        assertTrue(url.contains("LAYER=eva"))
+        assertEquals("© Tianditu", labels.getValue("attribution").jsonPrimitive.content)
+    }
 }

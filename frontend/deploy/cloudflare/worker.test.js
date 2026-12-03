@@ -393,3 +393,39 @@ test('internal content cache cannot be read directly', async () => {
     )
     assert.equal(response.status, 404)
 })
+
+test('OSM tile proxy blocks cross-site hotlinking and sends nosniff header', async (t) => {
+    let upstreamCalled = false
+    t.mock.method(globalThis, 'fetch', async () => {
+        upstreamCalled = true
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+            status: 200,
+            headers: { 'content-type': 'image/png' },
+        })
+    })
+    const hotlinkReferer = await worker.fetch(
+        new Request('https://lycoris-map.com/tiles/osm/12/3429/1673.png', {
+            headers: { Referer: 'https://evil.example/map' },
+        }),
+        {},
+    )
+    assert.equal(hotlinkReferer.status, 403)
+    assert.equal(hotlinkReferer.headers.get('X-Content-Type-Options'), 'nosniff')
+    const crossSiteFetch = await worker.fetch(
+        new Request('https://lycoris-map.com/tiles/osm/12/3429/1673.png', {
+            headers: { 'Sec-Fetch-Site': 'cross-site' },
+        }),
+        {},
+    )
+    assert.equal(crossSiteFetch.status, 403)
+    assert.equal(upstreamCalled, false)
+    const allowed = await worker.fetch(
+        new Request('https://lycoris-map.com/tiles/osm/12/3429/1673.png', {
+            headers: { Referer: 'https://lycoris-map.com/maps', 'Sec-Fetch-Site': 'same-origin' },
+        }),
+        {},
+    )
+    assert.equal(allowed.status, 200)
+    assert.equal(allowed.headers.get('X-Content-Type-Options'), 'nosniff')
+    assert.equal(upstreamCalled, true)
+})

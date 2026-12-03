@@ -1,4 +1,5 @@
 import { PlaceHours } from '@/features/places/PlaceHours'
+import { rangeLabel } from '@/features/preferences/PreferencesProvider'
 import { useUi } from '@/shared/i18n/ui'
 import { useRef, useState } from 'react'
 import type { Marker } from '@/shared/api/markers'
@@ -98,7 +99,12 @@ function ResultList({
             <h2 className="results-heading">{ui.message(heading)}</h2>
             {browse.mode === 'nearby' && (
                 <p className="nearby-reference">
-                    Within 1km of {browse.nearby?.located ? 'your location' : 'the map center'}
+                    {ui.text(
+                        browse.nearby?.located
+                            ? 'Within {range} of your location'
+                            : 'Within {range} of the map center',
+                        { range: rangeLabel(browse.nearby?.radius ?? 1000) },
+                    )}
                 </p>
             )}
             <ReadMessage state={state} empty={results.length === 0} />

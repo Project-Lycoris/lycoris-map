@@ -2,7 +2,8 @@
     position: fixed;
     inset: 0;
     z-index: 30;
-    background: transparent;
+    /* Dim the map and its notices so the dialog reads as the one active surface. */
+    background: rgb(29 27 32 / 0.32);
 }
 .account-dialog {
     position: fixed;
@@ -20,7 +21,15 @@
     height: min(758px, calc(var(--map-viewport-height, 100dvh) - 32px));
     border-radius: 25px;
     background: #e8def8;
-    box-shadow: 0 4px 4px #fcddec;
+    /* Elevation instead of a frame; forced-colors mode draws the system border below. */
+    box-shadow:
+        0 16px 48px rgb(70 31 58 / 0.22),
+        0 2px 6px rgb(70 31 58 / 0.12);
+}
+@media (forced-colors: active) {
+    .account-desktop {
+        border: 1px solid CanvasText;
+    }
 }
 .account-dialog-scroll {
     height: 100%;
@@ -36,79 +45,91 @@
     min-height: 758px;
     padding: 33px 11px 22px;
 }
-.account-desktop.account-login {
+/* Sign-in, registration and recovery size to their content. */
+.account-desktop:is(.account-login, .account-register, .account-reset) {
     display: flex;
     flex-direction: column;
     height: auto;
     max-height: calc(var(--map-viewport-height, 100dvh) - 32px);
-    border: 3px solid var(--ui-brand);
-    box-shadow: 4px 4px 4px #e6cbff42;
 }
-.account-desktop.account-login .account-dialog-scroll {
+.account-desktop:is(.account-login, .account-register, .account-reset) .account-dialog-scroll {
     flex: 1 1 auto;
     height: auto;
     min-height: 0;
 }
-.account-desktop.account-login .account-dialog-inner {
+.account-desktop:is(.account-login, .account-register, .account-reset) .account-dialog-inner {
     min-height: 0;
+    padding: 32px 28px 28px;
 }
 .account-dialog h2 {
     margin: 0;
     outline: none;
-    font: 500 32px/32px var(--ui-font-logo);
+    /* Fredoka has no CJK glyphs; the heading stack renders both languages alike. */
+    font: 600 26px/32px var(--ui-font-heading);
     letter-spacing: 0.1px;
-    color: black;
+    color: var(--ui-brand-deep);
 }
 .account-close {
     position: absolute;
-    right: 11px;
-    top: 17px;
-    width: 24px;
-    height: 24px;
+    right: 12px;
+    top: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
     z-index: 2;
+}
+@media (hover: hover) {
+    .account-close:hover {
+        background: rgb(90 56 80 / 0.08);
+    }
 }
 .auth-form {
     width: 100%;
-    margin-top: 33px;
+    margin-top: 28px;
 }
 .account-fields {
     display: flex;
     flex-direction: column;
-    gap: 22px;
+    gap: 16px;
 }
 .account-field {
     display: flex;
     flex-direction: column;
-    gap: 11px;
+    gap: 6px;
     min-width: 0;
     color: var(--ui-brand);
-    font: 500 20px/20px var(--ui-font-nav);
+    font: 500 15px/20px var(--ui-font-nav);
     letter-spacing: 0.1px;
 }
 .account-field input,
 .account-field textarea {
     width: 100%;
-    height: 44px;
-    border: 1px solid white;
-    border-radius: 22px;
-    padding: 11px;
-    background: #fafcf9;
-    box-shadow: 0 4px 32px #0000000a;
+    height: 48px;
+    /* 3:1 against both the field and the dialog, without reading as a black frame. */
+    border: 1px solid #8e7a93;
+    border-radius: 14px;
+    padding: 12px 14px;
+    background: white;
     outline: none;
-    font: 400 17px/20px var(--ui-font-body);
+    font: 400 17px/22px var(--ui-font-body);
     color: #1d1b20;
 }
 .account-field input:focus,
 .account-field textarea:focus {
-    outline: 3px solid var(--ui-brand-blush);
-    outline-offset: 0;
+    border-color: var(--ui-brand);
+    outline: 2px solid var(--ui-brand);
+    outline-offset: -1px;
 }
 .account-field input::placeholder {
-    color: #88898b;
-    font-size: 14px;
+    color: #6f6a73;
+    font-size: 15px;
 }
 .account-field input:disabled {
     opacity: 1;
+    background: #f6f2f9;
 }
 .verification-field {
     margin-top: 11px;
@@ -117,95 +138,58 @@
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    column-gap: 3px;
-    margin: 22px 0 0;
-    min-height: 22px;
-    font: 500 12px/20px var(--ui-font-nav);
+    column-gap: 4px;
+    margin: 12px 0 0;
+    font: 500 14px/20px var(--ui-font-nav);
     letter-spacing: 0.1px;
+    color: #49454f;
 }
 .auth-switch button {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 4px;
     font: inherit;
-    text-decoration: none;
+    color: var(--ui-brand);
+    text-decoration: underline;
+    text-underline-offset: 3px;
 }
-.account-dialog .account-submit {
+/* The primary action carries the brand colour; it is the only filled control. */
+:is(.account-dialog, .admin-gate) .account-submit {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
-    width: 208px;
-    height: 44px;
-    margin: 12px auto 0;
-    border: 1px solid var(--ui-brand);
-    border-radius: 71px;
-    background: var(--ui-brand-blush);
-    font: 500 20px/20px var(--ui-font-logo);
+    gap: 8px;
+    width: 100%;
+    height: 48px;
+    margin: 16px 0 0;
+    border: 0;
+    border-radius: 24px;
+    background: var(--ui-brand);
+    font: 600 17px/22px var(--ui-font-nav);
     letter-spacing: 0.1px;
-    color: var(--ui-brand);
+    color: var(--ui-on-brand);
+}
+@media (hover: hover) {
+    :is(.account-dialog, .admin-gate) .account-submit:not(:disabled):hover {
+        background: var(--ui-brand-deep);
+    }
+}
+:is(.account-dialog, .admin-gate) .account-submit:focus-visible {
+    outline: 3px solid var(--ui-brand);
+    outline-offset: 3px;
 }
 .account-submit img {
-    width: 24px;
-    height: 24px;
+    width: 22px;
+    height: 22px;
     flex: none;
+    /* The exported icon is plum; render it white on the filled button. */
+    filter: brightness(0) invert(1);
 }
-.account-register .account-submit {
-    margin-top: 1px;
-}
-.account-desktop .auth-form .account-submit {
-    transform: translateX(-6.5px);
-}
-.auth-social {
-    margin-top: auto;
-    padding-top: 0;
-    width: 100%;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-}
-.auth-social h3 {
-    margin: 0 0 22px;
-    font: 500 32px/32px var(--ui-font-logo);
-    letter-spacing: 0.1px;
-    color: black;
-}
-.account-desktop.account-login .auth-social {
-    margin-top: 22px;
-}
-.account-desktop.account-register .auth-social {
-    margin-top: -1px;
-}
-.auth-social-buttons {
-    display: flex;
-    flex-direction: column;
-    gap: 11px;
-}
-.auth-social-buttons button {
-    width: 264px;
-    max-width: 100%;
-    height: 54px;
-    display: flex;
-    justify-content: flex-start;
-    align-items: center;
-    gap: 15px;
-    padding: 15px;
-    border-radius: 24px;
-    font: 500 20px/20px var(--ui-font-nav);
-    letter-spacing: 0.1px;
-}
-.auth-social-buttons img {
-    width: 24px;
-    height: 24px;
-    flex: none;
-}
-.auth-social-buttons .auth-apple {
-    background: black;
-    color: white;
-}
-.auth-social-buttons .auth-google {
-    background: white;
-    color: #0000008a;
-    box-shadow:
-        0 0 1.5px #00000014,
-        0 2px 1.5px #0000002b;
+@media (forced-colors: active) {
+    .account-submit img {
+        filter: none;
+    }
 }
 .account-status {
     margin: 11px 0;
@@ -222,9 +206,10 @@
     bottom: auto;
     left: 0;
     right: 0;
-    border-radius: 10px 10px 0 0;
-    background: var(--ui-nav-surface);
-    box-shadow: 0 0 6px #00000021;
+    border-radius: 16px 16px 0 0;
+    /* Opaque: a translucent sheet let map controls and notices show through the form. */
+    background: #faf2fe;
+    box-shadow: 0 -4px 24px rgb(70 31 58 / 0.16);
 }
 body:has(.account-mobile) .mobile-sheet {
     visibility: hidden;
@@ -236,18 +221,16 @@ body:has(.account-mobile) .mobile-sheet {
 .account-mobile .account-dialog-inner {
     align-items: stretch;
     min-height: 0;
-    padding: 5px 11px calc(27px + env(safe-area-inset-bottom, 0px));
+    padding: 5px 20px calc(27px + env(safe-area-inset-bottom, 0px));
 }
 .account-mobile .account-close {
-    top: 17px;
-    right: 1px;
-    width: 44px;
-    height: 44px;
+    top: 14px;
+    right: 8px;
 }
 .account-mobile h2 {
     padding-right: 44px;
-    font-size: 28px;
-    line-height: 20px;
+    font-size: 24px;
+    line-height: 30px;
 }
 .account-sheet-handle {
     position: absolute;
@@ -267,41 +250,7 @@ body:has(.account-mobile) .mobile-sheet {
     background: #bebfc0;
 }
 .account-mobile .auth-form {
-    margin-top: 27px;
-}
-.account-mobile.account-login .account-submit {
-    width: 100%;
-}
-.account-mobile.account-register .auth-form {
-    margin-top: 23px;
-}
-.account-mobile .auth-social {
-    margin-top: 23px;
-    align-items: flex-start;
-}
-.account-mobile .auth-social h3 {
-    font: 500 16px/20px var(--ui-font-nav);
-    color: var(--ui-brand);
-    margin: 0 0 12px;
-}
-.account-mobile .auth-social-buttons {
-    width: 100%;
-}
-.account-mobile .auth-social-buttons button {
-    display: grid;
-    grid-template-columns: 24px minmax(0, 1fr) 24px;
-    gap: 8px;
-    width: 100%;
-}
-.account-mobile .auth-social-buttons span {
-    min-width: 0;
-    text-align: center;
-}
-.account-mobile.account-register .auth-social {
-    margin-top: 20px;
-}
-.account-mobile.account-register .auth-social h3 {
-    margin-bottom: 21px;
+    margin-top: 24px;
 }
 @media (max-height: 480px) {
     .account-mobile {
@@ -419,8 +368,8 @@ body:has(.account-mobile) .mobile-sheet {
     height: 44px;
     flex: none;
     border-radius: 50%;
-    background: #c7c7cb;
-    color: #f7f7f6;
+    background: var(--ui-brand);
+    color: var(--ui-on-brand);
     overflow: hidden;
 }
 .profile-identity {
@@ -437,7 +386,7 @@ body:has(.account-mobile) .mobile-sheet {
 .profile-identity p {
     margin: 0;
     font: 400 15px/20px var(--ui-font-body);
-    color: #3c3c4399;
+    color: #55555e;
 }
 .profile-options {
     display: grid;
@@ -536,16 +485,17 @@ body:has(.account-mobile) .mobile-sheet {
     align-items: end;
     gap: 11px;
 }
+/* Secondary action: outlined, so the filled submit stays the single primary. */
 .design-button.verification-send {
-    min-height: 44px;
+    min-height: 48px;
     max-width: 155px;
     white-space: normal;
-    padding: 8px 11px;
+    padding: 8px 14px;
     border: 1px solid var(--ui-brand);
-    border-radius: 22px;
-    background: var(--ui-brand-blush);
+    border-radius: 14px;
+    background: white;
     color: var(--ui-brand);
-    font: 500 14px/20px var(--ui-font-body);
+    font: 600 14px/20px var(--ui-font-body);
     text-align: center;
 }
 .verification-send:disabled {
@@ -553,15 +503,4 @@ body:has(.account-mobile) .mobile-sheet {
 }
 .auth-switch .auth-forgot {
     margin-left: auto;
-}
-.account-desktop.account-reset {
-    height: auto;
-    max-height: calc(var(--map-viewport-height, 100dvh) - 32px);
-    border: 3px solid var(--ui-brand);
-}
-.account-reset .account-dialog-inner {
-    min-height: 0;
-}
-.account-reset .account-dialog-scroll {
-    height: auto;
 }
