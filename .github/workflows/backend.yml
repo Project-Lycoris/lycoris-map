@@ -26,6 +26,18 @@ jobs:
     env:
       SQLX_OFFLINE: 'true'
       CARGO_TERM_COLOR: always
+      TEST_REDIS_URL: redis://127.0.0.1:56379
+    services:
+      # Library tests exercise email-code concurrency against a real synthetic Redis.
+      redis:
+        image: redis:8.10.1@sha256:298e5b3bc566bade82f46ad5511777a4a07a294097ce16ada2f6a42be5239df5
+        ports:
+          - '127.0.0.1:56379:6379'
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
