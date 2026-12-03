@@ -14,15 +14,18 @@ struct PlacePhoto: View {
     Group {
       if let asset = place.photoAsset {
         Image(asset).resizable().aspectRatio(353.0 / 198, contentMode: .fit)
+          .accessibilityLabel("Place photo")
       } else if let loadedImage = authenticated && loadPrivatePhoto == nil
         ? data.flatMap(UIImage.init(data:)) : loadedImage
       {
         Rectangle().fill(.clear).aspectRatio(353.0 / 198, contentMode: .fit)
           .overlay { Image(uiImage: loadedImage).resizable().scaledToFill() }.clipped()
+          .accessibilityLabel("Place photo")
       } else if place.imageURL != nil {
         Rectangle().fill(.quaternary).aspectRatio(353.0 / 198, contentMode: .fit)
           .overlay {
-            if failed || photoFailed || (authenticated && data != nil) {
+            if failed || (loadPrivatePhoto == nil && (photoFailed || (authenticated && data != nil)))
+            {
               Text("Photo unavailable").font(.subheadline).foregroundStyle(.secondary)
             } else {
               ProgressView()
@@ -31,7 +34,6 @@ struct PlacePhoto: View {
       }
     }
     .clipShape(RoundedRectangle(cornerRadius: 16))
-    .accessibilityLabel("Place photo")
     .task(id: PhotoRequest(url: place.imageURL, authenticated: authenticated)) {
       loadedImage = nil
       failed = false

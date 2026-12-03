@@ -22,10 +22,12 @@ final class ContributionStore {
   private var account: AccountStore?
   private var boundEpoch: UUID?
   private var task: Task<Void, Never>?
+  private var retryTask: Task<Void, Never>?
   private var generation = UUID()
   private var active = true
   private var attempts = 0
   private var paused = false
+  private var createAttemptWasInitial = false
   private var monitor: NWPathMonitor?
 
   init(journal: ContributionJournal = ContributionJournal()) { self.journal = journal }
@@ -57,14 +59,17 @@ final class ContributionStore {
     }
     do {
       let library = try journal.readLibrary(owner: owner, origin: origin)
-      var restored = library.drafts.first
+      var recoveredDrafts = library.drafts
+      for index in recoveredDrafts.indices where recoveredDrafts[index].phase == .editing {
+        recoveredDrafts[index].phase = .uncertainEdit
+        try journal.save(recoveredDrafts[index])
+      }
+      var restored =
+        recoveredDrafts.first(where: { [.creating, .uploading].contains($0.phase) && !$0.photoRejected })
+        ?? recoveredDrafts.first
       var preview: Data?
       var recoveryMessage: String?
       if var saved = restored {
-        if saved.phase == .editing {
-          saved.phase = .uncertainEdit
-          try journal.save(saved)
-        }
         if saved.photoID != nil {
           preview = try? journal.photo(saved)
           if preview == nil && saved.phase == .draft {
@@ -78,7 +83,7 @@ final class ContributionStore {
       }
       // Publish only after every recovery checkpoint succeeds. A failed
       // restore must not expose private drafts without a bound account epoch.
-      drafts = library.drafts
+      drafts = recoveredDrafts
       if let restored, let index = drafts.firstIndex(where: { $0.id == restored.id }) {
         drafts[index] = restored
       }
@@ -416,8 +421,11 @@ final class ContributionStore {
       draft = value
       try? journal.save(value)
     }
+    retryTask?.cancel()
+    retryTask = nil
     task?.cancel()
     task = nil
+    createAttemptWasInitial = false
     generation = UUID()
     isWorking = false
   }
@@ -426,6 +434,9 @@ final class ContributionStore {
     guard active, task == nil, draft != nil, let account,
       boundEpoch == account.epoch, account.user?.publicId == draft?.owner
     else { return }
+    retryTask?.cancel()
+    retryTask = nil
+    createAttemptWasInitial = false
     let token = generation
     isWorking = true
     message = nil
@@ -440,15 +451,19 @@ final class ContributionStore {
         shouldRetry = self.handle(error)
       }
       guard token == self.generation else { return }
+      self.createAttemptWasInitial = false
       self.isWorking = false
+      self.task = nil
       if shouldRetry && self.active {
         self.attempts += 1
         let delay = min(60, pow(2, Double(min(self.attempts, 6))))
-        do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+        self.retryTask = Task { [weak self] in
+          do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+          guard let self, token == self.generation else { return }
+          self.retryTask = nil
+          self.resume()
+        }
       }
-      guard token == self.generation else { return }
-      self.task = nil
-      if shouldRetry { self.resume() }
     }
   }
 
@@ -481,12 +496,10 @@ final class ContributionStore {
     if value.phase == .draft || value.phase == .creating {
       guard value.canSubmit else { throw ContributionFailure.invalidFields }
       if value.requestBody == nil { value.requestBody = try value.encodedRequest() }
-      if value.original == nil {
-        value.phase = .creating
-        try checkpoint(value)
-      }
       if value.original == nil || value.hasChanges {
         let editing = value.original != nil
+        let wasAlreadyCreating = (value.phase == .creating)
+        createAttemptWasInitial = !editing && !wasAlreadyCreating
         let data = try await request(
           AccountRequest(
             path: editing ? "api/markers/\(value.original!.id)" : "api/markers",
@@ -496,8 +509,12 @@ final class ContributionStore {
             if editing {
               value.phase = .editing
               try self.checkpoint(value)
+            } else if value.phase != .creating {
+              value.phase = .creating
+              try self.checkpoint(value)
             }
           })
+        createAttemptWasInitial = false
         try check(token)
         let marker = try JSONDecoder().decode(Marker.self, from: data)
         guard marker.id > 0, marker.point != nil,
@@ -594,6 +611,18 @@ final class ContributionStore {
         ? (error as? AccountFailure)?.message
         : String(
           appLocalized: "The edit could not be confirmed. It may already be awaiting review.")
+      return false
+    }
+    if value.phase == .creating, createAttemptWasInitial,
+      let status, (400..<500).contains(status), ![401, 408, 429].contains(status)
+    {
+      // First create attempt was deterministically rejected by the server before creation.
+      value.phase = .draft
+      value.requestBody = nil
+      if (try? checkpoint(value)) != nil {
+        draft = value
+      }
+      message = (error as? AccountFailure)?.message
       return false
     }
     if error as? ContributionFailure == .accountBusy {

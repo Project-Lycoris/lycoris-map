@@ -52,6 +52,7 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
     val draftId = saved.getStateFlow<String?>("draftId", null)
     private var viewportJob: Job? = null
     private var creatingDraft = false
+    private var lastSessionRetryElapsedMs = Long.MIN_VALUE
     private var navigationGeneration = 0L
     private var pendingEditLookup: Job? = null
 
@@ -114,7 +115,18 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
         }
     }
     fun mapGesture() { saved["allowInitialCenter"] = false }
-    fun retryViewport() { viewportPolicy.invalidate(); bounds?.let { cameraIdle(camera, it) } }
+    fun retryUnverifiedSession() {
+        if (!accounts.hasUnverifiedSession()) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (lastSessionRetryElapsedMs != Long.MIN_VALUE && now - lastSessionRetryElapsedMs < 3_000L) return
+        lastSessionRetryElapsedMs = now
+        viewModelScope.launch { accounts.restore() }
+    }
+    fun retryViewport() {
+        retryUnverifiedSession()
+        viewportPolicy.invalidate()
+        bounds?.let { cameraIdle(camera, it) }
+    }
     private fun beginNavigation(): Long {
         pendingEditLookup?.cancel()
         pendingEditLookup = null
@@ -151,8 +163,12 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
         saved["nearby"] = category; saved["page"] = SecondaryPage.NEARBY
         places.loadNearby(lat, lng, preferences.value.radiusMeters, category, preferences.value.language)
     }
-    fun detail(id: Long) { beginNavigation(); leaveAccountForNavigation(); saved["pickingLocation"] = false; saved["allowInitialCenter"] = false; saved["page"] = SecondaryPage.DETAIL; saved["markerId"] = id; places.loadDetail(id, preferences.value.language) }
+    fun detail(id: Long) {
+        retryUnverifiedSession()
+        beginNavigation(); leaveAccountForNavigation(); saved["pickingLocation"] = false; saved["allowInitialCenter"] = false; saved["page"] = SecondaryPage.DETAIL; saved["markerId"] = id; places.loadDetail(id, preferences.value.language)
+    }
     fun account() {
+        retryUnverifiedSession()
         beginNavigation(); saved["pickingLocation"] = false
         if (page.value != SecondaryPage.ACCOUNT) saved["returnPage"] = page.value
         saved["page"] = SecondaryPage.ACCOUNT

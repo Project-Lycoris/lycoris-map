@@ -252,6 +252,14 @@ impl LoginRateLimiter {
     }
 }
 
+/// 将 IPv4-mapped IPv6（`::ffff:127.0.0.1`）还原为 IPv4，确保双栈监听时与 `TRUSTED_PROXIES` 匹配。
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+    }
+}
+
 /// 解析用于限流的客户端 IP。
 ///
 /// 默认使用实际连接 IP；仅当连接来自显式配置的可信代理时才读取
@@ -261,8 +269,15 @@ pub fn resolve_client_ip(
     headers: &axum::http::HeaderMap,
     trusted_proxies: &[IpAddr],
 ) -> IpAddr {
-    let fallback = connect_ip.unwrap_or(IpAddr::from([0, 0, 0, 0]));
-    let trusted = connect_ip.is_some_and(|ip| trusted_proxies.contains(&ip));
+    let fallback = connect_ip
+        .map(canonical_ip)
+        .unwrap_or(IpAddr::from([0, 0, 0, 0]));
+    let trusted = connect_ip.is_some_and(|ip| {
+        let normalized = canonical_ip(ip);
+        trusted_proxies
+            .iter()
+            .any(|proxy| canonical_ip(*proxy) == normalized)
+    });
     if !trusted {
         return fallback;
     }
@@ -277,6 +292,7 @@ pub fn resolve_client_ip(
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .and_then(|part| part.parse::<IpAddr>().ok())
+        .map(canonical_ip)
         .unwrap_or(fallback)
 }
 

@@ -471,6 +471,20 @@ import Testing
     recovered.setActive(false)
   }
 
+  @Test func initialDeterministicCreateRejectionReturnsToEditableDraft() async throws {
+    let api = ContributionFixture()
+    await api.rejectCreate(400)
+    let (_, store, journal) = await setup(api)
+    defer { try? journal.clear() }
+    try fill(store)
+    store.submit()
+    try await settle { store.message != nil }
+    #expect(store.draft?.phase == .draft)
+    #expect(store.draft?.editable == true)
+    #expect(store.draft?.requestBody == nil)
+    store.setActive(false)
+  }
+
   @Test func delayedEditReadCannotOverwriteANewerDraft() async throws {
     let api = ContributionFixture()
     let (_, store, journal) = await setup(api)

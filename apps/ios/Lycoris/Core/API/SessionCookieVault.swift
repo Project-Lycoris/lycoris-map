@@ -6,7 +6,9 @@ import Synchronization
 /// Snapshot only this service's persistent cookies synchronously in the device-only Keychain.
 struct SessionCookieVault: Sendable {
   let origin: URL
-  private static let restoredOrigins = Mutex<Set<String>>([])
+  private static let service = "com.lycoris.maps.session-cookies"
+  private static let installSentinelKey = "com.lycoris.maps.session-cookies.installed"
+  private static let vaultLock = Mutex<Void>(())
   // Use a canonical root path when asking Foundation for origin cookies.
   var cookieURL: URL {
     var components = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
@@ -16,15 +18,39 @@ struct SessionCookieVault: Sendable {
   private var key: [String: Any] {
     [
       kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: "com.lycoris.maps.session-cookies",
+      kSecAttrService as String: Self.service,
       kSecAttrAccount as String: origin.absoluteString,
     ]
   }
 
   func restore(into storage: HTTPCookieStorage) {
-    Self.restoredOrigins.withLock { origins in
-      guard origins.insert(origin.absoluteString).inserted else { return }
+    Self.vaultLock.withLock { _ in
+      // Legacy shared cookies live inside the app container and vanish on uninstall, so
+      // their presence when the sentinel is absent proves an in-place upgrade rather than
+      // a fresh reinstall.
+      let hadLegacyCookies = !(HTTPCookieStorage.shared.cookies(for: cookieURL) ?? []).isEmpty
+      purgeLegacySharedCookies()
+      if !UserDefaults.standard.bool(forKey: Self.installSentinelKey) {
+        UserDefaults.standard.set(true, forKey: Self.installSentinelKey)
+        if !hadLegacyCookies {
+          // Keychain items survive app uninstall on iOS; wipe stale sessions on fresh install.
+          let serviceQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.service,
+          ]
+          SecItemDelete(serviceQuery as CFDictionary)
+          for cookie in storage.cookies(for: cookieURL) ?? [] { storage.deleteCookie(cookie) }
+          return
+        }
+      }
       restoreSnapshot(into: storage)
+    }
+  }
+
+  private func purgeLegacySharedCookies() {
+    let shared = HTTPCookieStorage.shared
+    for cookie in shared.cookies(for: cookieURL) ?? [] {
+      shared.deleteCookie(cookie)
     }
   }
 
@@ -37,7 +63,7 @@ struct SessionCookieVault: Sendable {
     guard readStatus == errSecSuccess,
       let data = value as? Data, let cookies = try? Self.decode(data)
     else { return }
-    // The snapshot also records an empty jar after logout, overriding a delayed old disk write.
+    // The snapshot also records an empty jar after logout, overriding any stale cookies.
     for cookie in storage.cookies(for: cookieURL) ?? [] { storage.deleteCookie(cookie) }
     for cookie in cookies {
       storage.setCookie(cookie)
@@ -45,19 +71,33 @@ struct SessionCookieVault: Sendable {
   }
 
   func save(from storage: HTTPCookieStorage) throws {
-    let data = try Self.encode(storage.cookies(for: cookieURL) ?? [])
-    let attributes: [String: Any] = [
-      kSecValueData as String: data,
-      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-    ]
-    let status = SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
-    if status == errSecItemNotFound {
-      var item = key
-      item.merge(attributes) { _, new in new }
-      let added = SecItemAdd(item as CFDictionary, nil)
-      guard added == errSecSuccess else { throw SessionStorageFailure(status: added) }
-    } else if status != errSecSuccess {
-      throw SessionStorageFailure(status: status)
+    try Self.vaultLock.withLock { _ in
+      let data = try Self.encode(storage.cookies(for: cookieURL) ?? [])
+      let attributes: [String: Any] = [
+        kSecValueData as String: data,
+        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+      ]
+      let status = SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
+      if status == errSecItemNotFound {
+        var item = key
+        item.merge(attributes) { _, new in new }
+        let added = SecItemAdd(item as CFDictionary, nil)
+        guard added == errSecSuccess else { throw SessionStorageFailure(status: added) }
+      } else if status != errSecSuccess {
+        throw SessionStorageFailure(status: status)
+      }
+    }
+  }
+
+  func clear(from storage: HTTPCookieStorage? = nil) {
+    Self.vaultLock.withLock { _ in
+      purgeLegacySharedCookies()
+      if let storage {
+        for cookie in storage.cookies(for: cookieURL) ?? [] {
+          storage.deleteCookie(cookie)
+        }
+      }
+      SecItemDelete(key as CFDictionary)
     }
   }
 

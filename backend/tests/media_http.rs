@@ -611,7 +611,7 @@ async fn avatar_upload_and_read_full_chain() {
     assert_eq!(me.header(header::CONTENT_TYPE), Some("image/png"));
     assert_eq!(
         me.header(header::CACHE_CONTROL),
-        Some("public, max-age=600")
+        Some("private, max-age=600")
     );
     assert_eq!(me.header(header::X_CONTENT_TYPE_OPTIONS), Some("nosniff"));
     let expected_len = stored.len().to_string();
@@ -621,7 +621,7 @@ async fn avatar_upload_and_read_full_chain() {
     );
     assert_eq!(me.body, stored);
 
-    // 公共 ID 头像：匿名可读，同样字节。
+    // 公共 ID 头像：匿名可读，同样字节，保持 public 缓存。
     let public = send(
         &env.router,
         Call::new(Method::GET, &format!("/api/users/{public_id}/avatar")),
@@ -629,6 +629,10 @@ async fn avatar_upload_and_read_full_chain() {
     .await;
     assert_eq!(public.status, StatusCode::OK);
     assert_eq!(public.header(header::CONTENT_TYPE), Some("image/png"));
+    assert_eq!(
+        public.header(header::CACHE_CONTROL),
+        Some("public, max-age=600")
+    );
     assert_eq!(public.body, stored);
 
     // /uploads/avatars 匿名可读，no-store + nosniff。

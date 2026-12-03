@@ -120,7 +120,7 @@ fun ContributionPanel(
             if (draft.safelyResumable && draft.problem != null && draft.problem !in setOf(DraftProblem.INACCESSIBLE, DraftProblem.PHOTO_EXPIRED, DraftProblem.PHOTO_REJECTED, DraftProblem.MISSING_PHOTO)) {
                 TextButton({ command { coordinator.retry(draft.id) } }) { Text(if (zh) "重试" else "Retry") }
             }
-            if (draft.editable || draft.phase == DraftPhase.COMPLETE) TextButton({ confirmDiscard = true }) { Text(if (zh) "移除本机草稿" else "Remove local draft") }
+            if (draft.editable || draft.paused || draft.phase in setOf(DraftPhase.COMPLETE, DraftPhase.UNCERTAIN_EDIT)) TextButton({ confirmDiscard = true }) { Text(if (zh) "移除本机草稿" else "Remove local draft") }
         }
         if (confirmDiscard) AlertDialog(onDismissRequest = { confirmDiscard = false },
             text = { Text(if (zh) "移除这份本机草稿？已经提交的内容不受影响。" else "Remove this local draft? Submitted content will remain unchanged.") },

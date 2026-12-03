@@ -324,6 +324,7 @@ it('does not submit when the durable checkpoint fails, and reports storage failu
     store.setPoint({ lat: 30, lng: 120 })
     await store.submit(scope)
     expect(api.createMarker).not.toHaveBeenCalled()
+    expect(store.getSnapshot().phase).toBe('draft')
     expect(store.getSnapshot().persistenceError).toContain('Could not save')
     expect(store.getSnapshot().draft.title).toBe('Keep my work')
 })

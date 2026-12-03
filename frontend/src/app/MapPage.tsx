@@ -8,6 +8,7 @@ import { isValidLatitude, isValidLongitude } from '@/features/map/coords'
 import '@/features/places/places.css'
 import { useSession } from '@/features/auth/SessionProvider'
 import { useAccountFlow } from '@/features/auth/AccountFlow'
+import { AppErrorBoundary } from './ErrorBoundary'
 const AccountDialog = lazy(() =>
     import('@/features/auth/AccountDialog').then((module) => ({ default: module.AccountDialog })),
 )
@@ -53,7 +54,13 @@ export function MapPage() {
     const lat = params.get('lat'),
         lng = params.get('lng')
     useEffect(() => {
-        if (!rawId && lat && lng && isValidLatitude(Number(lat)) && isValidLongitude(Number(lng)))
+        if (
+            !rawId &&
+            lat?.trim() &&
+            lng?.trim() &&
+            isValidLatitude(Number(lat)) &&
+            isValidLongitude(Number(lng))
+        )
             focusPoint({ lat: Number(lat), lng: Number(lng) })
     }, [rawId, lat, lng, focusPoint])
     useEffect(() => {
@@ -75,27 +82,29 @@ export function MapPage() {
         <UiLanguage language={language}>
             <MapShell browse={browse} sharedTarget={sharedTarget} />
             {accountFlow?.view && (
-                <Suspense fallback={null}>
-                    <AccountDialog
-                        browse={browse}
-                        onSelect={(place, focusId) => {
-                            accountFlow?.close()
-                            const next = new URLSearchParams(route.search)
-                            next.set('panel', 'details')
-                            next.set('markerId', String(place.id))
-                            for (const field of ['lat', 'lng', 'title']) next.delete(field)
-                            void navigate(
-                                {
-                                    pathname: route.pathname,
-                                    search: next.toString(),
-                                    hash: route.hash,
-                                },
-                                { state: { focusId } },
-                            )
-                            browse.focusPoint(place)
-                        }}
-                    />
-                </Suspense>
+                <AppErrorBoundary>
+                    <Suspense fallback={null}>
+                        <AccountDialog
+                            browse={browse}
+                            onSelect={(place, focusId) => {
+                                accountFlow?.close()
+                                const next = new URLSearchParams(route.search)
+                                next.set('panel', 'details')
+                                next.set('markerId', String(place.id))
+                                for (const field of ['lat', 'lng', 'title']) next.delete(field)
+                                void navigate(
+                                    {
+                                        pathname: route.pathname,
+                                        search: next.toString(),
+                                        hash: route.hash,
+                                    },
+                                    { state: { focusId } },
+                                )
+                                browse.focusPoint(place)
+                            }}
+                        />
+                    </Suspense>
+                </AppErrorBoundary>
             )}
         </UiLanguage>
     )

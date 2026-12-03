@@ -54,8 +54,9 @@
     font: 400 17px/20px var(--ui-font-body);
 }
 .desktop-panel .contribution-input:focus {
-    border-color: var(--ui-brand-blush);
-    outline: none;
+    border-color: var(--ui-brand);
+    outline: 2px solid var(--ui-brand);
+    outline-offset: -1px;
 }
 .contribution-title,
 .contribution-description {
@@ -209,7 +210,7 @@
     letter-spacing: -0.5px;
 }
 .contribution-title::placeholder {
-    color: #88898b;
+    color: #63636a;
     opacity: 1;
 }
 .contribution-form-mobile .contribution-categories {

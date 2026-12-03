@@ -103,8 +103,8 @@ fun HomeScreen(
     searchType: SearchType = SearchType.ALL,
 ) {
     var reload by remember { mutableIntStateOf(0) }
-    val rasterStyle = remember(mapSource) {
-        if (mapSource == MapSource.TIANDITU) MapStyles.tianditu(BuildConfig.TIANDITU_MAPS_API_KEY) else MapStyles.osm
+    val rasterStyle = remember(mapSource, chinese) {
+        if (mapSource == MapSource.TIANDITU) MapStyles.tianditu(BuildConfig.TIANDITU_MAPS_API_KEY, chinese = chinese) else MapStyles.osm
     }
     var mapLoad by remember(mapSource, reload) { mutableStateOf(MapLoad.LOADING) }
     var dismissMapFailure by remember(mapSource, reload) { mutableStateOf(false) }
@@ -129,7 +129,8 @@ fun HomeScreen(
     var stopPageKey by rememberSaveable { mutableStateOf(pageKey) }
     LaunchedEffect(pageKey) {
         if (stopPageKey != pageKey) {
-            stop = PanelStop.MIDDLE
+            // Account forms open at full height so their primary action is not below the fold.
+            stop = if (pageKey.startsWith("account:")) PanelStop.EXPANDED else PanelStop.MIDDLE
             stopPageKey = pageKey
         }
     }
@@ -193,7 +194,7 @@ fun HomeScreen(
         if (mapSource in setOf(MapSource.OSM, MapSource.TIANDITU) && maxHeight - bottom - visibleDp > topInset + 70.dp) {
             Box(Modifier.align(Alignment.BottomStart).padding(start = 8.dp, bottom = bottom + visibleDp)
                 .widthIn(max = (maxWidth - 82.dp).coerceAtLeast(1.dp)).heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onAttribution), contentAlignment = Alignment.BottomStart) {
-                Text(if (mapSource == MapSource.TIANDITU) "© 天地图" else "© OpenStreetMap contributors", Modifier.background(Color.White.copy(alpha = 0.86f)).padding(horizontal = 4.dp, vertical = 2.dp),
+                Text(if (mapSource == MapSource.TIANDITU) { if (chinese) "© 天地图" else "© Tianditu" } else "© OpenStreetMap contributors", Modifier.background(Color.White.copy(alpha = 0.86f)).padding(horizontal = 4.dp, vertical = 2.dp),
                     style = LycorisTextStyles.Attribution, color = Color(0xFF005EA8))
             }
         }

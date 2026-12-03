@@ -1727,3 +1727,106 @@ async fn upgrade_backfills_only_current_proposals_and_retains_manual_english() {
     ));
     pool.close().await;
 }
+
+#[tokio::test]
+async fn metadata_only_edit_preserves_english_source_language_and_blocks_rejected_markers() {
+    let (_temp, pool) = TempDatabase::create_migrated().await;
+    let write = write_service(
+        pool.clone(),
+        connect_redis().await,
+        &unique_cache_namespace(),
+    );
+    let marker = seed_marker(
+        &pool,
+        Seed {
+            source_language: "en".to_string(),
+            title: "Central Station Restroom".to_string(),
+            review_status: "APPROVED".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // Plain approve of metadata-only proposal preserves source_language = "en".
+    write
+        .create_edit_proposal(
+            &owner(),
+            "zh",
+            marker,
+            MarkerUpdateRequest {
+                open_time_start: Some("08:00".to_string()),
+                open_time_end: Some("22:00".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let p1 = write
+        .pending_edit_proposals(&admin())
+        .await
+        .unwrap()
+        .remove(0);
+    let approved1 = write.approve_edit_proposal(&admin(), p1.id).await.unwrap();
+    assert_eq!(approved1.source_language, "en");
+    assert_eq!(approved1.title, "Central Station Restroom");
+
+    // Approve-with-changes (metadata only) also preserves source_language = "en".
+    write
+        .create_edit_proposal(
+            &owner(),
+            "zh",
+            marker,
+            MarkerUpdateRequest {
+                open_time_start: Some("07:00".to_string()),
+                open_time_end: Some("23:00".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let p2 = write
+        .pending_edit_proposals(&admin())
+        .await
+        .unwrap()
+        .remove(0);
+    let approved2 = write
+        .approve_edit_proposal_with_changes(
+            &admin(),
+            p2.id,
+            Some(MarkerUpdateRequest {
+                is_active: Some(true),
+                ..Default::default()
+            }),
+            "zh",
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved2.source_language, "en");
+    assert_eq!(approved2.title, "Central Station Restroom");
+
+    // Approving an edit proposal on a REJECTED marker is rejected with Conflict.
+    write
+        .create_edit_proposal(
+            &owner(),
+            "zh",
+            marker,
+            MarkerUpdateRequest {
+                title: Some("Should not resurrect".to_string()),
+                description: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let p3 = write
+        .pending_edit_proposals(&admin())
+        .await
+        .unwrap()
+        .remove(0);
+    write.reject_marker(&admin(), marker).await.unwrap();
+    assert!(matches!(
+        write.approve_edit_proposal(&admin(), p3.id).await,
+        Err(WriteError::Conflict(_))
+    ));
+    pool.close().await;
+}

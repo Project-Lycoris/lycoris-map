@@ -90,9 +90,18 @@ export function ReviewQueue() {
         })),
     })
     const staleKeys = new Set<string>()
+    const blockedApproveKeys = new Set<string>()
     editBaselines.forEach((item, index) => {
-        const version = baselineQueries[index]?.data?.version
-        if (version != null && version !== item.edit.baseMarkerVersion) staleKeys.add(item.key)
+        const baseline = baselineQueries[index]
+        if (!baseline || baseline.isPending || baseline.isError) {
+            blockedApproveKeys.add(item.key)
+            return
+        }
+        const version = baseline.data?.version
+        if (version != null && version !== item.edit.baseMarkerVersion) {
+            staleKeys.add(item.key)
+            blockedApproveKeys.add(item.key)
+        }
     })
     const queue = useMemo(() => all.filter((item) => !removed.has(item.key)), [all, removed])
     const counts = useMemo(() => {
@@ -194,7 +203,7 @@ export function ReviewQueue() {
     }
 
     const approve = (item: ReviewItem) => {
-        if (staleKeys.has(item.key)) return
+        if (blockedApproveKeys.has(item.key)) return
         removeAndSelectNext([item])
         undo.schedule({ items: [item], decision: 'approve' })
     }
@@ -221,7 +230,7 @@ export function ReviewQueue() {
         if (!selectedItems.length) return
         const items =
             decision === 'approve'
-                ? selectedItems.filter((item) => !staleKeys.has(item.key))
+                ? selectedItems.filter((item) => !blockedApproveKeys.has(item.key))
                 : selectedItems
         const skipped = selectedItems.length - items.length
         if (items.length) {
@@ -267,7 +276,14 @@ export function ReviewQueue() {
                 return
             }
             if (key === 'Escape') {
-                setHelp(false)
+                if (help) setHelp(false)
+                if (batchReject) setBatchReject(false)
+                return
+            }
+            if (help || batchReject) return
+            if (key === 'z' || key === 'Z') {
+                event.preventDefault()
+                if (!event.repeat) undo.undoLatest()
                 return
             }
             if (key === 'j' || key === 'J' || key === 'ArrowDown') {
@@ -293,7 +309,7 @@ export function ReviewQueue() {
             }
             if (key === 'a' || key === 'A') {
                 event.preventDefault()
-                if (!staleKeys.has(selectedItem.key)) approve(selectedItem)
+                if (!blockedApproveKeys.has(selectedItem.key)) approve(selectedItem)
                 return
             }
             if (key === 'r' || key === 'R') {
@@ -302,7 +318,8 @@ export function ReviewQueue() {
                 return
             }
             if (key === 'e' || key === 'E') {
-                if (selectedItem.kind === 'image' || staleKeys.has(selectedItem.key)) return
+                if (selectedItem.kind === 'image' || blockedApproveKeys.has(selectedItem.key))
+                    return
                 event.preventDefault()
                 setEditRequest((value) => value + 1)
                 return
@@ -310,11 +327,6 @@ export function ReviewQueue() {
             if (key === 'x' || key === 'X') {
                 event.preventDefault()
                 toggleChecked(selectedItem.key)
-                return
-            }
-            if (key === 'z' || key === 'Z') {
-                event.preventDefault()
-                undo.undoLatest()
             }
         }
         window.addEventListener('keydown', keydown)

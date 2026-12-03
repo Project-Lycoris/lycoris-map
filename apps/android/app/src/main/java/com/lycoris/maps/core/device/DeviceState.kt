@@ -35,9 +35,16 @@ internal object LocationFixPolicy {
             fix.elapsedRealtimeNanos > 0 && fix.elapsedRealtimeNanos <= nowElapsedNanos &&
             fix.ageMillis(nowElapsedNanos) <= MAX_AGE_MILLIS
 
-    fun shouldReplace(current: DeviceLocation?, next: DeviceLocation): Boolean =
-        current == null || next.elapsedRealtimeNanos > current.elapsedRealtimeNanos ||
-            (next.elapsedRealtimeNanos == current.elapsedRealtimeNanos && next.accuracyMeters < current.accuracyMeters)
+    fun shouldReplace(current: DeviceLocation?, next: DeviceLocation): Boolean {
+        if (current == null) return true
+        val timeDeltaNanos = next.elapsedRealtimeNanos - current.elapsedRealtimeNanos
+        if (timeDeltaNanos < 0L) return false
+        if (timeDeltaNanos == 0L) return next.accuracyMeters < current.accuracyMeters
+        // Prevent a coarse cell/network jump from immediately clobbering a fresh precise GPS fix.
+        val significantlyWorse = !current.approximate && next.accuracyMeters - current.accuracyMeters > 200f
+        if (significantlyWorse && timeDeltaNanos < 15_000_000_000L) return false
+        return true
+    }
 }
 
 enum class HeadingStatus { STOPPED, UNAVAILABLE, CALIBRATING, READY }

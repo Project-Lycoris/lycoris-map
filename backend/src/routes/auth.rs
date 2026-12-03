@@ -203,6 +203,9 @@ pub async fn register(
     if username.contains('@') {
         return web::api_error(StatusCode::BAD_REQUEST, 4005, "Username cannot contain @.");
     }
+    if username.contains('\0') || nickname.contains('\0') {
+        return register_rejected();
+    }
     // 按真实 schema 约束在应用层返回 400，避免落到 PG 变成 500。
     if !fits(&username, users::USERNAME_MAX)
         || !fits(&email, 255)
@@ -333,6 +336,18 @@ pub async fn update_me(
     let pronouns = normalize_optional(request.pronouns, current.pronouns.clone());
     let signature = normalize_optional(request.signature, current.signature.clone());
 
+    if nickname
+        .as_deref()
+        .is_some_and(|value| value.contains('\0'))
+        || pronouns
+            .as_deref()
+            .is_some_and(|value| value.contains('\0'))
+        || signature
+            .as_deref()
+            .is_some_and(|value| value.contains('\0'))
+    {
+        return web::api_error(StatusCode::BAD_REQUEST, 400, "资料字段包含非法字符");
+    }
     if nickname.as_deref().is_some_and(|value| !fits(value, 255))
         || pronouns.as_deref().is_some_and(|value| !fits(value, 64))
         || signature.as_deref().is_some_and(|value| !fits(value, 200))

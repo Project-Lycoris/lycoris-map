@@ -162,7 +162,7 @@ export class ContributionStore {
     }
     setPoint = (point: LatLng) => {
         if (this.snapshot.phase === 'draft' && !this.snapshot.base)
-            this.publish({ point: { ...point }, error: null })
+            this.publish({ point: { lat: point.lat, lng: point.lng }, error: null })
     }
     photo = async (file: File | null) => {
         if (file) await this.setPhotos([file])
@@ -340,7 +340,12 @@ export class ContributionStore {
                 if (initial.base) this.frozen = text
                 else {
                     checkPoint(initial.point)
-                    this.frozen = { ...text, ...initial.point, clientRequestId: initial.requestId }
+                    this.frozen = {
+                        ...text,
+                        lat: initial.point!.lat,
+                        lng: initial.point!.lng,
+                        clientRequestId: initial.requestId,
+                    }
                 }
             } catch (error) {
                 this.publish({ error: errorMessage(error) })
@@ -361,7 +366,20 @@ export class ContributionStore {
                     this.publish({ phase: 'draft', error: 'There are no changes to submit.' })
                     return
                 }
-                await this.checkpoint()
+                // Persist the idempotent request before touching the network. If local
+                // storage fails here, no HTTP write occurred: stay in `draft` rather than
+                // entering `save-uncertain`.
+                try {
+                    await this.checkpoint()
+                } catch {
+                    if (!this.current(round, scope)) return
+                    this.frozen = null
+                    this.publish({
+                        phase: 'draft',
+                        error: 'Could not save the draft on this device.',
+                    })
+                    return
+                }
                 if (!this.current(round, scope)) return
                 const saved = textUnchanged
                     ? initial.base!
@@ -398,7 +416,16 @@ export class ContributionStore {
             this.publish({ phase: 'photo-saving' })
             this.uploadController = new AbortController()
             try {
-                await this.checkpoint()
+                try {
+                    await this.checkpoint()
+                } catch {
+                    if (!this.current(round, scope)) return
+                    this.publish({
+                        phase: 'photo-paused',
+                        error: 'The place step is saved. Photo upload paused: Could not save the draft on this device.',
+                    })
+                    return
+                }
                 if (!this.current(round, scope)) return
                 await this.upload(
                     saved!.id,

@@ -87,6 +87,10 @@ class AccountRepository(
         current.user?.let { SessionIdentity(cookies.origin.toString(), it.publicId, current.epoch) }
     }
 
+    fun hasUnverifiedSession(): Boolean = state.value.let { current ->
+        current.initialized && !current.busy && current.user == null && cookies.hasCookies()
+    }
+
     /** A retained cookie after a failed restore is an unknown session, not proven anonymity. */
     internal suspend fun awaitReadyState(): AccountState {
         val ready = state.first { it.initialized && !it.busy }
@@ -167,29 +171,32 @@ class AccountRepository(
         }
     }
 
-    suspend fun logout() = withContext(io) {
-        gate.withLock {
-            val identity = identity()
-            if (identity == null) {
-                transition(clearCookies = true)
-                return@withLock
-            }
-            mutable.update { it.copy(busy = true, failure = null) }
-            try {
-                apiCall { apiForEpoch(identity.epoch).logout().requireEnvelope() }
-                transition(clearCookies = true)
-            } catch (failure: ApiFailure) {
-                if (failure is ApiFailure.Http && failure.status == 401) {
-                    expire(identity.epoch)
-                } else {
-                    // A 503 is not proof of logout: preserve the identity and explain the error.
-                    mutable.update { if (it.epoch == identity.epoch) it.copy(failure = failure) else it }
-                    throw failure
+    suspend fun logout() {
+        // Run on the repository scope so dismissing the account panel cannot cancel an in-flight logout.
+        scope.async(io) {
+            gate.withLock {
+                val identity = identity()
+                if (identity == null) {
+                    transition(clearCookies = true)
+                    return@withLock
                 }
-            } finally {
-                mutable.update { it.copy(busy = false) }
+                mutable.update { it.copy(busy = true, failure = null) }
+                try {
+                    apiCall { apiForEpoch(identity.epoch).logout().requireEnvelope() }
+                    transition(clearCookies = true)
+                } catch (failure: ApiFailure) {
+                    if (failure is ApiFailure.Http && failure.status == 401) {
+                        expire(identity.epoch)
+                    } else {
+                        // A 503 is not proof of logout: preserve the identity and explain the error.
+                        mutable.update { if (it.epoch == identity.epoch) it.copy(failure = failure) else it }
+                        throw failure
+                    }
+                } finally {
+                    mutable.update { it.copy(busy = false) }
+                }
             }
-        }
+        }.await()
     }
 
     /** Explicit local lock, distinct from successful server logout. */
@@ -484,8 +491,14 @@ private fun String.scalarCount(): Int = codePointCount(0, length)
 private fun validatePassword(password: String) {
     if (password.length < 4 || password.toByteArray(Charsets.UTF_8).size > 72) throw ApiFailure.InvalidInput("password")
 }
+/**
+ * Registration only. Sign-in matches a username or an email, so a new username shaped like an
+ * address could shadow someone's email; existing usernames containing `@` still sign in.
+ */
+fun isRegistrableUsername(username: String): Boolean = '@' !in username
 private fun validateRegistration(username: String, nickname: String, email: String, password: String) {
     if (username.isBlank() || username.trim().scalarCount() > 255) throw ApiFailure.InvalidInput("username")
+    if (!isRegistrableUsername(username)) throw ApiFailure.InvalidInput("usernameAt")
     if (nickname.trim().scalarCount() > 255) throw ApiFailure.InvalidInput("nickname")
     if (email.isBlank() || email.trim().scalarCount() > 255) throw ApiFailure.InvalidInput("email")
     validatePassword(password)

@@ -24,6 +24,7 @@ struct AccountFailure: Error, Equatable, Sendable {
 
   var message: String {
     switch code {
+    case 4005: return String(appLocalized: "Usernames can't contain @.")
     case 40021: return String(appLocalized: "Verification code is invalid or expired.")
     case 40022: return String(appLocalized: "Enter a valid email address.")
     case 42931: return String(appLocalized: "Too many incorrect codes. Try again in one hour.")
@@ -62,19 +63,27 @@ struct AccountRequest: Sendable {
 protocol AccountServing: Sendable {
   var baseURL: URL? { get }
   func send(_ request: AccountRequest) async throws -> Data
+  func clearSession()
 }
 
-/// Only this session carries account cookies. Private responses never enter a URL cache.
+extension AccountServing {
+  func clearSession() {}
+}
+
+/// Only this session carries account cookies. Cookies live in an isolated ephemeral
+/// in-memory jar backed solely by the device-only Keychain, never unencrypted disk cookies.
 struct AccountAPI: AccountServing {
   let baseURL: URL?
   let session: URLSession
   private let cookieVault: SessionCookieVault?
+  private let cookieStorage: HTTPCookieStorage?
 
   init(baseURL: URL? = (try? AppConfiguration.bundled())?.apiBaseURL, session: URLSession? = nil) {
     self.baseURL = baseURL
     cookieVault = session == nil ? baseURL.map { SessionCookieVault(origin: $0) } : nil
-    let configuration = URLSessionConfiguration.default
-    configuration.httpCookieStorage = .shared
+    let configuration = URLSessionConfiguration.ephemeral
+    let ephemeralStorage = configuration.httpCookieStorage
+    configuration.httpCookieStorage = ephemeralStorage
     configuration.httpShouldSetCookies = true
     configuration.urlCredentialStorage = nil
     configuration.urlCache = nil
@@ -84,8 +93,13 @@ struct AccountAPI: AccountServing {
     // so an offline login cannot hold its nondismissable sheet through two waits.
     configuration.waitsForConnectivity = false
     configuration.timeoutIntervalForResource = 60
-    if let storage = configuration.httpCookieStorage { cookieVault?.restore(into: storage) }
+    if session == nil, let ephemeralStorage { cookieVault?.restore(into: ephemeralStorage) }
+    self.cookieStorage = session == nil ? ephemeralStorage : session?.configuration.httpCookieStorage
     self.session = session ?? URLSession(configuration: configuration)
+  }
+
+  func clearSession() {
+    cookieVault?.clear(from: cookieStorage)
   }
 
   func send(_ input: AccountRequest) async throws -> Data {
@@ -96,21 +110,24 @@ struct AccountAPI: AccountServing {
     var url = URLComponents(
       url: baseURL.appendingPathComponent(input.path), resolvingAgainstBaseURL: false)!
     if !input.query.isEmpty {
-      url.queryItems = input.query.sorted { $0.key < $1.key }.map {
-        URLQueryItem(name: $0.key, value: $0.value)
+      guard let encoded = URLQueryEncoding.encodedItems(input.query) else {
+        throw AccountFailure(status: 400)
       }
+      url.percentEncodedQueryItems = encoded
     }
     var request = URLRequest(url: url.url!)
     request.httpMethod = input.method
     request.httpBody = input.body
-    request.setValue(input.contentType, forHTTPHeaderField: "Content-Type")
+    if input.body != nil {
+      request.setValue(input.contentType, forHTTPHeaderField: "Content-Type")
+    }
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
     request.setValue(AppLanguage.current().rawValue, forHTTPHeaderField: "X-App-Language")
     let (data, response) = try await session.data(for: request)
     guard let response = response as? HTTPURLResponse else { throw AccountFailure(status: 0) }
     if response.value(forHTTPHeaderField: "Set-Cookie") != nil,
-      let storage = session.configuration.httpCookieStorage
+      let storage = cookieStorage
     {
       try cookieVault?.save(from: storage)
     }
@@ -153,6 +170,9 @@ extension AccountServing {
 
 enum AccountValidation {
   static func password(_ value: String) -> Bool { value.utf16.count >= 4 && value.utf8.count <= 72 }
+  /// Registration only. Sign-in matches a username or an email, so a new username
+  /// shaped like an address could shadow someone's email; existing ones still sign in.
+  static func newUsername(_ value: String) -> Bool { !value.contains("@") }
   static func profile(nickname: String, pronouns: String, signature: String) -> Bool {
     nickname.unicodeScalars.count <= 255 && pronouns.unicodeScalars.count <= 64
       && signature.unicodeScalars.count <= 200
