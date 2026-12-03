@@ -1,36 +1,22 @@
 import { useUi } from '@/shared/i18n/ui'
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useId, useState, type FormEvent } from 'react'
 import { DesignButton } from '@/shared/ui/design-primitives'
 import { ApiError } from '@/shared/api/ApiError'
 import { sendEmailCode } from '@/shared/api/session'
 import { useAccountFlow } from './AccountFlow'
 import { useSession } from './SessionProvider'
-import { AccountField, AccountSubmit, accountError, passwordError } from './accountFields'
-
-function retryDelay(error: unknown): number {
-    if (!(error instanceof ApiError) || error.status !== 429) return 0
-    try {
-        const body: unknown = JSON.parse(error.body ?? '{}')
-        if (
-            body &&
-            typeof body === 'object' &&
-            'data' in body &&
-            body.data &&
-            typeof body.data === 'object' &&
-            'retryAfterSeconds' in body.data
-        ) {
-            const seconds = body.data.retryAfterSeconds
-            if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0)
-                return Math.min(86400, seconds)
-        }
-    } catch {
-        /* A malformed response must not hide the original error. */
-    }
-    return error.code === 42931 ? 3600 : 60
-}
+import {
+    AccountField,
+    AccountSubmit,
+    accountError,
+    passwordError,
+    retryDelaySeconds,
+    usernameRuleError,
+} from './accountFields'
 
 export function AuthForm({ register, reset = false }: { register: boolean; reset?: boolean }) {
     const ui = useUi(),
+        usernameRuleId = useId(),
         session = useSession(),
         flow = useAccountFlow()!
     const [identity, setIdentity] = useState(''),
@@ -47,16 +33,22 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
     const verification = register || reset,
         busy = session.busy || sending
     useEffect(() => {
-        if (Math.max(sendUntil, lockUntil) <= Date.now()) return
-        const timer = window.setInterval(() => setNow(Date.now()), 1000)
+        const target = Math.max(sendUntil, lockUntil)
+        if (target <= Date.now()) return
+        const timer = window.setInterval(() => {
+            const current = Date.now()
+            setNow(current)
+            if (current >= target) window.clearInterval(timer)
+        }, 1000)
         return () => window.clearInterval(timer)
     }, [sendUntil, lockUntil])
     const remaining = Math.max(0, Math.ceil((Math.max(sendUntil, lockUntil) - now) / 1000))
     const locked = lockUntil > now
+    const usernameRejected = register && usernameRuleError(identity) !== null
     const failed = (error: unknown) => {
         if (!flow.isCurrent(flow.round)) return
         setError(accountError(error))
-        const delay = retryDelay(error)
+        const delay = retryDelaySeconds(error)
         if (delay) {
             const time = Date.now()
             setNow(time)
@@ -96,6 +88,11 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
         if (!session.store || busy || locked) return
         if ((!reset && !identity.trim()) || !password || (verification && !email.trim())) {
             setError('Please fill in all required fields.')
+            return
+        }
+        const usernameError = register ? usernameRuleError(identity) : null
+        if (usernameError) {
+            setError(usernameError)
             return
         }
         const invalid = verification ? passwordError(password) : null
@@ -173,18 +170,27 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
                     />
                 )}
                 {!reset && (
-                    <AccountField
-                        label={register ? 'Username' : 'Email or Username'}
-                        name="username"
-                        autoComplete="username"
-                        required
-                        maxLength={register ? 255 : undefined}
-                        value={identity}
-                        onChange={(event) => setIdentity(event.target.value)}
-                        disabled={busy}
-                        autoCapitalize="none"
-                        spellCheck={false}
-                    />
+                    <>
+                        <AccountField
+                            label={register ? 'Username' : 'Email or Username'}
+                            name="username"
+                            autoComplete="username"
+                            required
+                            maxLength={register ? 255 : undefined}
+                            value={identity}
+                            onChange={(event) => setIdentity(event.target.value)}
+                            disabled={busy}
+                            aria-invalid={usernameRejected || undefined}
+                            aria-describedby={usernameRejected ? usernameRuleId : undefined}
+                            autoCapitalize="none"
+                            spellCheck={false}
+                        />
+                        {usernameRejected && (
+                            <p id={usernameRuleId} className="account-status" role="alert">
+                                {ui.text("Usernames can't contain @.")}
+                            </p>
+                        )}
+                    </>
                 )}
                 <AccountField
                     label={reset ? 'New Password' : 'Password'}
@@ -288,7 +294,7 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
                     {ui.message(notice)}
                 </p>
             )}
-            <AccountSubmit disabled={busy || locked} aria-busy={busy}>
+            <AccountSubmit disabled={busy || locked || usernameRejected} aria-busy={busy}>
                 {locked
                     ? ui.text('Try again in {seconds}s', { seconds: remaining })
                     : busy

@@ -193,7 +193,7 @@
     font: 400 17px/20px var(--ui-font-body);
 }
 .settings-popover[data-panel='range'] .preference-form input:focus-visible {
-    outline: 3px solid var(--ui-brand-blush);
+    outline: 3px solid var(--ui-brand);
     outline-offset: 0;
 }
 .settings-popover[data-panel='range'] .preference-form .design-button {

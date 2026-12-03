@@ -368,8 +368,8 @@ body:has(.account-mobile) .mobile-sheet {
     height: 44px;
     flex: none;
     border-radius: 50%;
-    background: #c7c7cb;
-    color: #f7f7f6;
+    background: var(--ui-brand);
+    color: var(--ui-on-brand);
     overflow: hidden;
 }
 .profile-identity {
@@ -386,7 +386,7 @@ body:has(.account-mobile) .mobile-sheet {
 .profile-identity p {
     margin: 0;
     font: 400 15px/20px var(--ui-font-body);
-    color: #3c3c4399;
+    color: #55555e;
 }
 .profile-options {
     display: grid;

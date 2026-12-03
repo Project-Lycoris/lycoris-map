@@ -365,3 +365,46 @@ it('finishes password recovery then returns to login without signing in', async 
     expect(screen.getByRole('button', { name: /^Login$/ })).toBeInTheDocument()
     expect(api.login).not.toHaveBeenCalled()
 })
+
+it('blocks registration usernames containing @ before submitting', async () => {
+    const registerSpy = vi.spyOn(api, 'register').mockResolvedValue(account('A'))
+    setup()
+    await openAccount()
+    fireEvent.click(screen.getByRole('button', { name: 'Register Here.' }))
+    fireEvent.change(screen.getByLabelText('Username', { exact: true }), {
+        target: { value: 'alice@example.test' },
+    })
+    fireEvent.change(screen.getByLabelText('Email', { exact: true }), {
+        target: { value: 'alice@example.test' },
+    })
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), {
+        target: { value: 'secret123' },
+    })
+    fireEvent.change(screen.getByLabelText('Verification Code'), { target: { value: '123456' } })
+    expect(screen.getByText("Usernames can't contain @.")).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Register' })).toBeDisabled()
+    expect(registerSpy).not.toHaveBeenCalled()
+})
+
+it('shows localized feedback when password change hits code 42934', async () => {
+    server = account('A')
+    vi.spyOn(api, 'changePassword').mockRejectedValue(
+        new ApiError(429, 'Too many password changes', {
+            code: 42934,
+            requestId: 'req-42934',
+            body: JSON.stringify({ code: 42934, data: { retryAfterSeconds: 120 } }),
+        }),
+    )
+    setup()
+    await openAccount()
+    fireEvent.click(await screen.findByRole('button', { name: 'Change Password' }))
+    fireEvent.change(screen.getByLabelText('Current Password'), { target: { value: 'old-secret' } })
+    fireEvent.change(screen.getByLabelText('New Password'), { target: { value: 'new-secret' } })
+    fireEvent.change(screen.getByLabelText('Confirm Password'), {
+        target: { value: 'new-secret' },
+    })
+    fireEvent.submit(screen.getByLabelText('Current Password').closest('form')!)
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Too many password change attempts. Try again later.',
+    )
+})

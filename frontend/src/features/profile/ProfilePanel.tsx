@@ -2,7 +2,7 @@ import { DraftList } from '@/features/contributions/DraftList'
 import { MySubmissions } from './MySubmissions'
 import { AdminEntry } from '@/features/admin/AdminEntry'
 import { useUi } from '@/shared/i18n/ui'
-import { useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSession } from '@/features/auth/SessionProvider'
 import { useAccountFlow } from '@/features/auth/AccountFlow'
@@ -12,6 +12,7 @@ import {
     AccountSubmit,
     accountError,
     passwordError,
+    retryDelaySeconds,
 } from '@/features/auth/accountFields'
 import { DesignButton } from '@/shared/ui/design-primitives'
 import { FigmaIcon } from '@/shared/ui/figma-icon'
@@ -233,10 +234,23 @@ function PasswordForm() {
     const [oldPassword, setOld] = useState(''),
         [newPassword, setNew] = useState(''),
         [confirm, setConfirm] = useState(''),
-        [message, setMessage] = useState<string | null>(null)
+        [message, setMessage] = useState<string | null>(null),
+        [lockUntil, setLockUntil] = useState(0),
+        [now, setNow] = useState(Date.now)
+    useEffect(() => {
+        if (lockUntil <= Date.now()) return
+        const timer = window.setInterval(() => {
+            const current = Date.now()
+            setNow(current)
+            if (current >= lockUntil) window.clearInterval(timer)
+        }, 1000)
+        return () => window.clearInterval(timer)
+    }, [lockUntil])
+    const remaining = Math.max(0, Math.ceil((lockUntil - now) / 1000))
+    const locked = lockUntil > now
     const submit = async (event: FormEvent) => {
         event.preventDefault()
-        if (!session.store || session.busy) return
+        if (!session.store || session.busy || locked) return
         const invalid = passwordError(newPassword)
         if (invalid || newPassword !== confirm) {
             setMessage(invalid ?? 'The new passwords do not match.')
@@ -255,7 +269,15 @@ function PasswordForm() {
             setOld('')
             setNew('')
             setConfirm('')
-            if (flow.isCurrent(flow.round)) flow.notify(accountError(error))
+            if (flow.isCurrent(flow.round)) {
+                flow.notify(accountError(error))
+                const delay = retryDelaySeconds(error)
+                if (delay) {
+                    const time = Date.now()
+                    setNow(time)
+                    setLockUntil(time + delay * 1000)
+                }
+            }
         }
     }
     return (
@@ -294,8 +316,12 @@ function PasswordForm() {
                     {ui.message(message ?? flow.message)}
                 </p>
             )}
-            <AccountSubmit disabled={session.busy}>
-                {session.busy ? 'Saving…' : 'Save'}
+            <AccountSubmit disabled={session.busy || locked}>
+                {locked
+                    ? ui.text('Try again in {seconds}s', { seconds: remaining })
+                    : session.busy
+                      ? 'Saving…'
+                      : 'Save'}
             </AccountSubmit>
         </form>
     )

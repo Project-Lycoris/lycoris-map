@@ -132,7 +132,7 @@
 .account-handle {
     font: 400 15px/18px var(--ui-font-body);
     letter-spacing: -0.23px;
-    color: rgba(60, 60, 67, 0.6);
+    color: rgba(60, 60, 67, 0.78);
     margin-top: 3px;
 }
 .account-more {
@@ -196,11 +196,11 @@
     letter-spacing: -0.5px;
 }
 .design-search:focus-within {
-    outline: 3px solid var(--ui-brand-blush);
+    outline: 3px solid var(--ui-brand);
     outline-offset: 2px;
 }
 .design-search input::placeholder {
-    color: #88898b;
+    color: #63636a;
     opacity: 1;
 }
 .design-search .design-button {
@@ -210,8 +210,8 @@
 }
 /* Voice state is announced inline without widening the fixed search control. */
 .design-search.is-listening {
-    border-color: var(--ui-brand-blush);
-    box-shadow: 0 0 0 3px var(--ui-brand-blush);
+    border-color: var(--ui-danger);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-danger) 28%, transparent);
 }
 /* A discrete voice body that occupies the panel's content position instead of
    floating over the cards. Containers place it via the rules below. */
@@ -430,7 +430,7 @@
 }
 .setting-value {
     margin-left: auto;
-    color: rgba(60, 60, 67, 0.6);
+    color: rgba(60, 60, 67, 0.78);
 }
 .chevron-slot {
     width: 8px;
@@ -501,7 +501,7 @@
     gap: 16px;
     font: 400 15px/20px var(--ui-font-body);
     letter-spacing: -0.23px;
-    color: rgba(60, 60, 67, 0.6);
+    color: rgba(60, 60, 67, 0.78);
     white-space: nowrap;
 }
 .panel-details h1 {
@@ -557,7 +557,7 @@
     overflow: hidden;
     font: 400 15px/20px var(--ui-font-body);
     letter-spacing: -0.23px;
-    color: rgba(60, 60, 67, 0.6);
+    color: rgba(60, 60, 67, 0.78);
 }
 .share-button,
 .navigate-button {
@@ -757,8 +757,8 @@
     width: 44px;
     height: 44px;
     border-radius: 50%;
-    background: #c7c7cb;
-    color: #f7f7f6;
+    background: var(--ui-brand);
+    color: var(--ui-on-brand);
     font: 400 14px/17px var(--ui-font-body);
 }
 .mobile-nearby-heading {
@@ -906,7 +906,7 @@
     font: 400 15px/20px var(--ui-font-body);
     letter-spacing: -0.23px;
     white-space: pre-wrap;
-    color: rgba(60, 60, 67, 0.6);
+    color: rgba(60, 60, 67, 0.78);
     overflow: hidden;
 }
 .mobile-photo {
