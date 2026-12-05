@@ -580,7 +580,7 @@
     flex-wrap: nowrap;
     overflow-x: auto;
     pointer-events: auto;
-    touch-action: pan-x;
+    touch-action: pan-x pan-y;
     scrollbar-width: thin;
 }
 .map-filter-chip {
@@ -909,17 +909,6 @@
     background: var(--ui-brand);
     color: var(--ui-on-brand);
 }
-.navigate-button .figma-icon {
-    filter: brightness(0) invert(1);
-}
-:root[data-theme='dark'] .navigate-button .figma-icon {
-    filter: brightness(0);
-}
-@media (prefers-color-scheme: dark) {
-    :root:not([data-theme='light']) .navigate-button .figma-icon {
-        filter: brightness(0);
-    }
-}
 @media (hover: hover) {
     .navigate-button:not([aria-disabled='true']):hover {
         background: var(--ui-brand-hover);
@@ -1020,9 +1009,18 @@
     position: absolute;
     inset: 24px 0 0;
     padding-bottom: env(safe-area-inset-bottom, 0px);
+    scroll-padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
     overflow-y: auto;
     overscroll-behavior: contain;
     scrollbar-width: none;
+}
+/* Reserve clearance for bottom-anchored notices so focused/last controls stay unobscured (WCAG 2.4.11). */
+.map-shell[data-mobile='true'][data-snap='full'] .sheet-scroll,
+.map-shell[data-mobile='true'][data-panel='contribute-form'] .sheet-scroll {
+    padding-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--map-notices-clearance, 96px));
+    scroll-padding-bottom: calc(
+        env(safe-area-inset-bottom, 0px) + var(--map-notices-clearance, 96px) + 16px
+    );
 }
 .sheet-scroll::-webkit-scrollbar {
     display: none;

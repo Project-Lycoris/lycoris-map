@@ -185,7 +185,7 @@
 .map-notices {
     position: absolute;
     z-index: var(--z-notices);
-    top: 68px;
+    top: calc(16px + var(--map-filter-bar-height, 52px) + 10px);
     left: calc(var(--shell-nav-w) + 16px);
     right: 84px;
     max-width: 460px;
@@ -243,7 +243,7 @@
     }
 }
 .map-shell[data-mobile='true'] .map-notices {
-    top: 62px;
+    top: calc(10px + var(--map-filter-bar-height, 52px) + 8px);
     left: 12px;
     right: 68px;
     max-width: none;

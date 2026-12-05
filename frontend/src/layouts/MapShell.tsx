@@ -439,6 +439,73 @@ export function MapShell({
         event.preventDefault()
         document.getElementById('map-source')?.focus()
     }
+    const filterBarRef = useRef<HTMLDivElement>(null)
+    const noticesRef = useRef<HTMLDivElement>(null)
+    const [overlayMetrics, setOverlayMetrics] = useState<{
+        filterHeight: number | null
+        noticesClearance: string | null
+    }>({ filterHeight: null, noticesClearance: '0px' })
+    useLayoutEffect(() => {
+        const sync = () => {
+            const filterEl = filterBarRef.current
+            const noticesEl = noticesRef.current
+            const measuredFilter = filterEl ? Math.ceil(filterEl.getBoundingClientRect().height) : 0
+            const filterHeight = measuredFilter > 0 ? measuredFilter : filterEl ? null : 0
+            const measuredNotices = noticesEl
+                ? Math.ceil(noticesEl.getBoundingClientRect().height)
+                : 0
+            const hasVisibleNotice = Boolean(noticesEl?.firstElementChild)
+            const noticesClearance =
+                measuredNotices > 0 ? `${measuredNotices + 28}px` : hasVisibleNotice ? null : '0px'
+            setOverlayMetrics((previous) =>
+                previous.filterHeight === filterHeight &&
+                previous.noticesClearance === noticesClearance
+                    ? previous
+                    : { filterHeight, noticesClearance },
+            )
+        }
+        sync()
+        const cleanups: (() => void)[] = []
+        if (typeof ResizeObserver !== 'undefined') {
+            const resizeObserver = new ResizeObserver(sync)
+            if (filterBarRef.current) resizeObserver.observe(filterBarRef.current)
+            if (noticesRef.current) resizeObserver.observe(noticesRef.current)
+            cleanups.push(() => resizeObserver.disconnect())
+        }
+        if (typeof MutationObserver !== 'undefined' && noticesRef.current) {
+            const mutationObserver = new MutationObserver(sync)
+            mutationObserver.observe(noticesRef.current, { childList: true, subtree: true })
+            cleanups.push(() => mutationObserver.disconnect())
+        }
+        return () => {
+            for (const stop of cleanups) stop()
+        }
+    }, [
+        showFilterBar,
+        mobile,
+        hasDesktopPanel,
+        snap,
+        panel,
+        browse?.hasActiveFilters,
+        browse?.canSearchNearbyHere,
+        sessionNotice,
+        editNotice,
+        sourceFailure,
+        browse?.location.error,
+        browse?.location.pending,
+        browse?.state.loading,
+        browse?.state.error,
+        browse?.detailState.error,
+    ])
+    const shellStyle = {
+        ...(mobile ? { '--sheet-height': `${sheetHeight}px` } : {}),
+        ...(overlayMetrics.filterHeight !== null
+            ? { '--map-filter-bar-height': `${overlayMetrics.filterHeight}px` }
+            : {}),
+        ...(overlayMetrics.noticesClearance !== null
+            ? { '--map-notices-clearance': overlayMetrics.noticesClearance }
+            : {}),
+    } as CSSProperties
     return (
         <main
             lang={ui.language}
@@ -449,7 +516,7 @@ export function MapShell({
             data-has-panel={hasDesktopPanel}
             data-mobile={mobile}
             data-snap={snap}
-            style={mobile ? ({ '--sheet-height': `${sheetHeight}px` } as CSSProperties) : undefined}
+            style={Object.keys(shellStyle).length ? shellStyle : undefined}
         >
             <div className="skip-links">
                 <a
@@ -644,6 +711,7 @@ export function MapShell({
             )}
             {showFilterBar && browse && (
                 <div
+                    ref={filterBarRef}
                     className="map-filter-bar"
                     role="toolbar"
                     aria-label={ui.text('Filter map places')}
@@ -849,7 +917,7 @@ export function MapShell({
                     </div>
                 </div>
             )}
-            <div className="map-notices">
+            <div ref={noticesRef} className="map-notices">
                 {sessionNotice && (
                     <MapNotice
                         key={`session:${sessionNotice}`}

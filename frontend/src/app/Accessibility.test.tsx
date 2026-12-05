@@ -418,3 +418,46 @@ it('shows and dismisses the session-expired notice when /api/me transitions to 4
         ).not.toBeInTheDocument(),
     )
 })
+
+it('tracks wrapped filter bar height and mobile notice clearance to avoid obscured focus', async () => {
+    let filterHeight = 112
+    let noticeHeight = 68
+    const observers: ResizeObserverCallback[] = []
+    vi.stubGlobal(
+        'ResizeObserver',
+        class {
+            constructor(cb: ResizeObserverCallback) {
+                observers.push(cb)
+            }
+            observe() {}
+            disconnect() {}
+        },
+    )
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+        this: HTMLElement,
+    ) {
+        if (this.classList?.contains('map-filter-bar')) return new DOMRect(0, 0, 320, filterHeight)
+        if (this.classList?.contains('map-notices')) return new DOMRect(0, 0, 320, noticeHeight)
+        return new DOMRect(0, 0, 100, 40)
+    })
+
+    // Desktop wrapped filter bar sets --map-filter-bar-height so .map-notices sits below row 2+.
+    mountMapPage('/?lang=en', false)
+    const shell = document.getElementById('map-shell')!
+    expect(shell.style.getPropertyValue('--map-filter-bar-height')).toBe('112px')
+
+    // Mobile full sheet reserves --map-notices-clearance while a notice is visible, and clears on dismiss.
+    cleanup()
+    noticeHeight = 68
+    mountMapPage('/?lang=en&snap=full', true)
+    const mobileShell = document.getElementById('map-shell')!
+    expect(mobileShell.style.getPropertyValue('--map-notices-clearance')).toBe('96px')
+
+    noticeHeight = 0
+    act(() => {
+        for (const cb of observers) cb([], {} as ResizeObserver)
+    })
+    await waitFor(() =>
+        expect(mobileShell.style.getPropertyValue('--map-notices-clearance')).toBe('0px'),
+    )
+})
