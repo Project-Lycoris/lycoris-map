@@ -1,6 +1,7 @@
 import { useUi } from '@/shared/i18n/ui'
 import { useEffect, useRef } from 'react'
-import { IconButton } from '@/shared/ui/design-primitives'
+import { DesignButton } from '@/shared/ui/design-primitives'
+import { EditIcon } from '@/shared/ui/icons'
 import { useOpeningStatus, hoursStatusLabel } from './openingStatus'
 import { VenueTag } from './VenueTag'
 import { distanceLabel, openingHours } from './model'
@@ -10,6 +11,21 @@ import { PlaceActions } from './PlaceActions'
 import { BookmarkButton } from '@/features/bookmarks/BookmarkButton'
 import { PlaceGallery } from './PlaceGallery'
 import { FacilityTags } from './FacilityTags'
+
+function formatUpdatedDate(raw: string | null | undefined, language: 'zh' | 'en'): string | null {
+    if (!raw) return null
+    const parsed = new Date(raw)
+    if (Number.isNaN(parsed.getTime())) return null
+    try {
+        return new Intl.DateTimeFormat(language === 'zh' ? 'zh-CN' : 'en', {
+            year: 'numeric',
+            month: 'short',
+            day: 'numeric',
+        }).format(parsed)
+    } catch {
+        return raw.slice(0, 10)
+    }
+}
 
 export function PlaceDetails({
     browse,
@@ -28,6 +44,7 @@ export function PlaceDetails({
         heading.current?.focus({ preventScroll: true })
     }, [place?.id])
     const distance = place ? distanceLabel(place, browse.location.position) : null
+    const updatedDate = formatUpdatedDate(place?.updatedAt ?? place?.createdAt, browse.language)
     return (
         <div
             className={
@@ -40,28 +57,32 @@ export function PlaceDetails({
                 <ReadMessage state={detailState} />
             ) : (
                 <>
-                    {mobile ? (
-                        <h1 ref={heading} tabIndex={-1} lang={place.contentLanguage}>
-                            {place.title}
-                        </h1>
-                    ) : (
-                        <h2 ref={heading} tabIndex={-1} lang={place.contentLanguage}>
-                            {place.title}
-                        </h2>
-                    )}
-                    {!mobile ? (
-                        <BookmarkButton place={place} language={browse.language} />
-                    ) : (
-                        <IconButton
-                            className={mobile ? 'mobile-place-edit' : 'details-bookmark'}
-                            id="mobile-place-edit"
-                            icon={mobile ? 'mobileEdit' : 'navBookmarks'}
-                            size={mobile ? 20 : 24}
-                            label={mobile ? 'Edit place' : 'Bookmark place'}
-                            available={!!onEdit}
-                            onClick={onEdit}
-                        />
-                    )}
+                    <div className="place-detail-header">
+                        {mobile ? (
+                            <h1 ref={heading} tabIndex={-1} lang={place.contentLanguage}>
+                                {place.title}
+                            </h1>
+                        ) : (
+                            <h2 ref={heading} tabIndex={-1} lang={place.contentLanguage}>
+                                {place.title}
+                            </h2>
+                        )}
+                        <div className="place-detail-header-actions">
+                            {!mobile ? (
+                                <BookmarkButton place={place} language={browse.language} />
+                            ) : (
+                                <DesignButton
+                                    className="mobile-place-edit"
+                                    id="mobile-place-edit"
+                                    aria-label={ui.text('Edit place')}
+                                    available={!!onEdit}
+                                    onClick={onEdit}
+                                >
+                                    <EditIcon size={20} />
+                                </DesignButton>
+                            )}
+                        </div>
+                    </div>
                     <div className="place-tags">
                         <FacilityTags place={place} />
                         <VenueTag place={place} />
@@ -71,7 +92,7 @@ export function PlaceDetails({
                             </span>
                         )}
                     </div>
-                    <span className="place-meta">
+                    <div className="place-meta">
                         {distance && (
                             <span title={ui.text('Straight-line distance from your location')}>
                                 {distance}
@@ -85,18 +106,21 @@ export function PlaceDetails({
                                 ? ui.text('See opening hours note')
                                 : openingHours(place, browse.language)}
                         </span>
-                    </span>
-                    {mobile && place.description && (
-                        <p className="mobile-description" lang={place.contentLanguage}>
-                            {place.description}
+                    </div>
+                    {updatedDate && (
+                        <p className="place-updated">
+                            {ui.text('Last updated {date}', { date: updatedDate })}
                         </p>
                     )}
                     {place.openingHoursNote && (
                         <p className="place-hours-note">{place.openingHoursNote}</p>
                     )}
                     <PlaceGallery key={place.id} place={place} mobile={mobile} />
-                    {!mobile && place.description && (
-                        <p className="place-description" lang={place.contentLanguage}>
+                    {place.description && (
+                        <p
+                            className={mobile ? 'mobile-description' : 'place-description'}
+                            lang={place.contentLanguage}
+                        >
                             {place.description}
                         </p>
                     )}

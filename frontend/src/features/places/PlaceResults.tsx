@@ -8,17 +8,33 @@ import { FigmaIcon } from '@/shared/ui/figma-icon'
 import { categoryBadges, categoryLabels, distanceLabel } from './model'
 import type { PlaceBrowse, PlaceReadState } from './usePlaceBrowse'
 
-export function ReadMessage({ state, empty = false }: { state: PlaceReadState; empty?: boolean }) {
+export function ReadMessage({
+    state,
+    empty = false,
+    emptyMessage = 'No places found.',
+    onReset,
+    resetLabel,
+}: {
+    state: PlaceReadState
+    empty?: boolean
+    emptyMessage?: string
+    onReset?: (() => void) | undefined
+    resetLabel?: string | undefined
+}) {
     const ui = useUi()
     return (
         <div className="place-read-message" role="status" aria-live="polite">
             {ui.message(
-                state.error ??
-                    (state.pending ? 'Loading places…' : empty ? 'No places found.' : ''),
+                state.error ?? (state.pending ? 'Loading places…' : empty ? emptyMessage : ''),
             )}
             {state.error && state.retryable !== false && (
                 <DesignButton className="read-retry" onClick={state.retry}>
                     {ui.text('Try again')}
+                </DesignButton>
+            )}
+            {!state.error && !state.pending && empty && onReset && resetLabel && (
+                <DesignButton className="read-retry" onClick={onReset}>
+                    {ui.message(resetLabel)}
                 </DesignButton>
             )}
         </div>
@@ -107,7 +123,17 @@ function ResultList({
                     )}
                 </p>
             )}
-            <ReadMessage state={state} empty={results.length === 0} />
+            <ReadMessage
+                state={state}
+                empty={results.length === 0}
+                emptyMessage={
+                    browse.hasActiveFilters
+                        ? 'No places match the current filters.'
+                        : 'No places found.'
+                }
+                onReset={browse.hasActiveFilters ? browse.clearFilters : undefined}
+                resetLabel={browse.hasActiveFilters ? 'Clear filters' : undefined}
+            />
             {results.length > 0 && (
                 <div
                     ref={(element) => {

@@ -8,7 +8,10 @@ import { clusterPlaces } from './clusters'
 import { mapView, type MapFocus, type MapPadding, type MapView } from './viewport'
 import type { LatLng } from './coords'
 import { useDeviceHeading } from './useDeviceHeading'
-import { locationTargetIcon, placeIcons } from './placeIcons'
+import { locationTargetIcon, placeIcons, selectedPlaceIcons } from './placeIcons'
+import { categoryLabels } from '@/features/places/model'
+import { hoursStatusLabel, openingStatus, useOpeningClock } from '@/features/places/openingStatus'
+import { useUi } from '@/shared/i18n/ui'
 import './map-places.css'
 
 const locationIcon = L.divIcon({
@@ -57,6 +60,8 @@ export function MapPlaces({
     onCluster,
 }: MapPlacesProps) {
     const map = useMap()
+    const ui = useUi()
+    const clockNow = useOpeningClock()
     const registry = useRef(new Map<string, L.Marker>())
     const heading = useDeviceHeading(!!position)
     const { left, right, top, bottom } = padding
@@ -129,6 +134,7 @@ export function MapPlaces({
                 title: string,
                 action: (() => void) | null,
                 zIndex: number,
+                ariaLabel: string = title,
             ) => {
                 desired.add(key)
                 let item = registry.current.get(key)
@@ -136,7 +142,7 @@ export function MapPlaces({
                     item = L.marker(worldPoint(point), {
                         icon,
                         title,
-                        alt: title,
+                        alt: ariaLabel,
                         keyboard: !!action,
                         autoPanOnFocus: false,
                         zIndexOffset: zIndex,
@@ -151,11 +157,22 @@ export function MapPlaces({
                 if (element) {
                     element.id = `map-${key}`
                     element.title = title
-                    element.setAttribute('aria-label', title)
-                    if (element instanceof HTMLImageElement) element.alt = title
+                    element.setAttribute('aria-label', ariaLabel)
+                    if (!action && !(element instanceof HTMLImageElement))
+                        element.setAttribute('role', 'img')
+                    if (element instanceof HTMLImageElement) element.alt = ariaLabel
                 }
                 item.off('click')
                 if (action) item.on('click', action)
+            }
+            const markerLabel = (marker: Marker, isSelected: boolean) => {
+                const status = hoursStatusLabel(openingStatus(marker, clockNow))
+                const category = ui.message(categoryLabels[marker.category])
+                const parts = [marker.title]
+                if (category) parts.push(category)
+                if (status) parts.push(ui.message(status))
+                if (isSelected) parts.push(ui.text('Selected'))
+                return parts.join(', ')
             }
             for (const feature of features) {
                 const point = {
@@ -171,14 +188,16 @@ export function MapPlaces({
                     const icon = L.divIcon({
                         html: count,
                         className: 'map-cluster-marker',
-                        iconSize: [36, 36],
-                        iconAnchor: [18, 18],
+                        iconSize: [40, 40],
+                        iconAnchor: [20, 20],
                     })
                     upsert(
                         key,
                         point,
                         icon,
-                        `${props.point_count} places`,
+                        ui.text('{count} places, activate to zoom in', {
+                            count: props.point_count,
+                        }),
                         () => {
                             const zoom = index.getClusterExpansionZoom(props.cluster_id)
                             if (zoom > 18)
@@ -204,6 +223,7 @@ export function MapPlaces({
                             // on category. Keep an explicitly classified place above
                             // an "other" pin without changing either record's color.
                             marker.category === 'self_definition' ? 0 : 10,
+                            markerLabel(marker, false),
                         )
                 }
             }
@@ -211,10 +231,11 @@ export function MapPlaces({
                 upsert(
                     `place-${selected.id}`,
                     selected,
-                    placeIcons[selected.category],
+                    selectedPlaceIcons[selected.category],
                     selected.title,
                     () => onSelect?.(selected, `map-place-${selected.id}`),
                     1000,
+                    markerLabel(selected, true),
                 )
             if (sharedTarget) {
                 upsert(
@@ -239,7 +260,14 @@ export function MapPlaces({
                     })
             }
             if (position)
-                upsert('your-location', position, locationIcon, 'Your location', null, 1100)
+                upsert(
+                    'your-location',
+                    position,
+                    locationIcon,
+                    ui.text('Your location'),
+                    null,
+                    1100,
+                )
             for (const [key, item] of registry.current)
                 if (!desired.has(key)) {
                     item.remove()
@@ -251,7 +279,7 @@ export function MapPlaces({
         return () => {
             map.off('moveend zoomend', render)
         }
-    }, [map, markers, index, selected, position, sharedTarget, onSelect, onCluster])
+    }, [map, markers, index, selected, position, sharedTarget, onSelect, onCluster, ui, clockNow])
     useEffect(() => {
         const dot = registry.current.get('your-location')?.getElement()
         if (!dot) return

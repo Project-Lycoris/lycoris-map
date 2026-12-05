@@ -2,7 +2,8 @@ import { readAccountPlace } from '@/shared/api/privatePlaces'
 import { mapSourceNames } from '@/features/map/mapSources'
 import { usePreferences } from '@/features/preferences/PreferencesProvider'
 import { isSettingsPanel, settingsTitles, SettingsContent } from '@/features/preferences/Settings'
-import { useUi } from '@/shared/i18n/ui'
+import { useOptionalLanguage } from '@/shared/i18n/LanguageProvider'
+import { useUi, type UiKey } from '@/shared/i18n/ui'
 import {
     useCallback,
     useEffect,
@@ -20,6 +21,17 @@ import { MapSurface } from '@/features/map/MapSurface'
 import { HeadingPermission } from '@/features/map/HeadingPermission'
 import { MapSourcePicker } from '@/features/map/MapSourcePicker'
 import { FigmaIcon, type FigmaIconName } from '@/shared/ui/figma-icon'
+import {
+    ClockIcon,
+    ContrastIcon,
+    CrosshairIcon,
+    GlobeIcon,
+    MedicalCrossIcon,
+    MinusIcon,
+    NursingIcon,
+    PlusIcon,
+    WheelchairIcon,
+} from '@/shared/ui/icons'
 import { DesignButton, IconButton } from './primitives'
 import type { VoiceSearchState } from '@/shared/ui/design-primitives'
 import { DesktopPanel } from './DesktopPanel'
@@ -39,23 +51,56 @@ import { useAccountFlow } from '@/features/auth/AccountFlow'
 import { useContributions } from '@/features/contributions/ContributionsProvider'
 import { contributionBusy } from '@/features/contributions/ContributionStore'
 import { checkPoint, draftText } from '@/features/contributions/draft'
+
 const navigation: { panel: Panel; label: string; icon: FigmaIconName }[] = [
     { panel: 'search', label: 'Search', icon: 'navSearch' },
     { panel: 'bookmarks', label: 'Bookmarks', icon: 'navBookmarks' },
     { panel: 'contribute', label: 'Contribute', icon: 'navContribute' },
     { panel: 'settings', label: 'Settings', icon: 'navSettings' },
 ]
+
+const mapFilterCategories: readonly {
+    category: MarkerCategory
+    label: UiKey
+    ariaLabel: UiKey
+    badge: 'toilet' | 'nursing' | 'medical'
+}[] = [
+    {
+        category: 'accessible_toilet',
+        label: 'Accessible Toilets',
+        ariaLabel: 'Filter: Accessible Toilets',
+        badge: 'toilet',
+    },
+    {
+        category: 'baby_room',
+        label: 'Nursing Rooms',
+        ariaLabel: 'Filter: Nursing Rooms',
+        badge: 'nursing',
+    },
+    {
+        category: 'friendly_clinic',
+        label: 'Medical Institutions',
+        ariaLabel: 'Filter: Medical Institutions',
+        badge: 'medical',
+    },
+]
+
 export function MapShell({
     sample,
     browse,
     sharedTarget,
+    sessionNotice,
+    onDismissSessionNotice,
 }: {
     sample?: DesignSample
     browse?: PlaceBrowse
     sharedTarget?: SharedTarget | undefined
+    sessionNotice?: string | null | undefined
+    onDismissSessionNotice?: (() => void) | undefined
 }) {
     const ui = useUi()
-    const { sourceFailure, retrySource, preferences } = usePreferences()
+    const languageContext = useOptionalLanguage()
+    const { sourceFailure, retrySource, preferences, update: updatePreferences } = usePreferences()
     const mobile = useMobileLayout()
     const session = useSession()
     const showBookmarks = Boolean(sample) || session.status === 'authenticated'
@@ -91,6 +136,7 @@ export function MapShell({
         panel === 'contribute' &&
         !contributionState?.base &&
         (!contributionState || contributionState.phase === 'draft')
+    const hasDesktopPanel = !mobile && panel !== 'initial' && panel !== 'contribute'
     const activeRoute = useRef(location.key)
     activeRoute.current = location.key
     const loginRoute = useRef<string | null>(null)
@@ -150,17 +196,7 @@ export function MapShell({
             : snap === 'half'
               ? halfSheetHeight
               : Math.min(158, viewportHeight - 46)
-    // Top edge of the sheet in the shell's own (layout-origin) coordinates. The
-    // shell is anchored at the layout origin and is `bottom` tall, so the sheet
-    // top is `viewport.bottom - sheetHeight`; the tool controls are placed at
-    // shell-relative offsets (54px / 152px) and must be compared in the same
-    // frame, not in visual-window coordinates where the keyboard pan is dropped.
     const sheetTop = viewport.bottom - sheetHeight
-    // Publish the shared snapshot on the document root for every map layout, so
-    // the shell and portalled overlays (the account dialog) read the same numbers
-    // on phones, landscape and tablets alike. Desktop values are unchanged
-    // because a normal desktop visual viewport equals innerHeight. Non-map pages
-    // never set these and fall back to 100dvh.
     useLayoutEffect(() => {
         const root = document.documentElement
         root.style.setProperty('--map-viewport-height', `${viewportHeight}px`)
@@ -177,6 +213,19 @@ export function MapShell({
             { pathname: location.pathname, search: nextParams.toString(), hash: location.hash },
             { replace: true, state: location.state },
         )
+    }
+    const toggleLanguage = () => {
+        const next = ui.language === 'zh' ? 'en' : 'zh'
+        languageContext?.setPreference(next)
+        const nextParams = new URLSearchParams(location.search)
+        nextParams.set('lang', next)
+        void navigate(
+            { pathname: location.pathname, search: nextParams.toString(), hash: location.hash },
+            { replace: true, state: location.state },
+        )
+    }
+    const toggleHighContrast = () => {
+        updatePreferences({ highContrast: !preferences.highContrast })
     }
     const map = useRef<LeafletMap | null>(null)
     const onMap = useCallback((value: LeafletMap | null) => {
@@ -199,9 +248,6 @@ export function MapShell({
             if (mobile && (snap !== 'full' || panel !== 'search')) showMobileSearch('full')
         } else setSearch(value)
     }
-    // The mic click expands the menu to its maximum immediately, before any
-    // permission or recognition result. Keeping the SearchField mounted (only
-    // its props/state change) is what stops the recording from being cancelled.
     const onMic = () => {
         if (mobile && (snap !== 'full' || panel !== 'search')) showMobileSearch('full')
     }
@@ -344,6 +390,35 @@ export function MapShell({
                 browse?.focusPoint(saved)
             }
         },
+        onOpenDrafts:
+            !sample && session.user && accountFlow ? () => accountFlow.open('created') : undefined,
+    }
+    const showFilterBar =
+        !sample &&
+        !!browse &&
+        !picking &&
+        !(mobile && (snap === 'full' || panel === 'details' || contributionOpen))
+    const hideMobileNotices = mobile && (snap === 'full' || contributionOpen)
+    const skipToSearch = (event: React.MouseEvent<HTMLAnchorElement>) => {
+        event.preventDefault()
+        if (mobile) {
+            if (snap === 'collapsed') setSnap('half')
+            requestAnimationFrame(() => document.getElementById('mobile-search-input')?.focus())
+            return
+        }
+        if (panel === 'initial') {
+            open('search', 'nav-search')
+            requestAnimationFrame(() => document.getElementById('desktop-search-input')?.focus())
+        } else {
+            const panelEl = document.querySelector<HTMLElement>('.desktop-panel')
+            const target =
+                panelEl?.querySelector<HTMLElement>('input, button, [tabindex="-1"]') ?? panelEl
+            target?.focus()
+        }
+    }
+    const skipToControls = (event: React.MouseEvent<HTMLAnchorElement>) => {
+        event.preventDefault()
+        document.getElementById('map-source')?.focus()
     }
     return (
         <main
@@ -352,10 +427,23 @@ export function MapShell({
             tabIndex={-1}
             className="map-shell"
             data-panel={panel}
+            data-has-panel={hasDesktopPanel}
             data-mobile={mobile}
             data-snap={snap}
             style={mobile ? ({ '--sheet-height': `${sheetHeight}px` } as CSSProperties) : undefined}
         >
+            <div className="skip-links">
+                <a
+                    className="skip-link"
+                    href={mobile ? '#mobile-search-input' : '#desktop-search-input'}
+                    onClick={skipToSearch}
+                >
+                    {ui.text('Skip to search and places')}
+                </a>
+                <a className="skip-link" href="#map-source" onClick={skipToControls}>
+                    {ui.text('Skip to map controls')}
+                </a>
+            </div>
             {sample ? (
                 <div
                     className="design-map"
@@ -413,7 +501,7 @@ export function MapShell({
                                       contributionOpen && contributionState?.point
                                           ? {
                                                 ...contributionState.point,
-                                                title: 'Contribution location',
+                                                title: ui.text('Contribution location'),
                                                 showLabel: false,
                                             }
                                           : sharedTarget,
@@ -430,14 +518,10 @@ export function MapShell({
                                       else open('search', 'nav-search')
                                   },
                                   padding: {
-                                      left: mobile
-                                          ? 16
-                                          : panel === 'initial' || panel === 'contribute'
-                                            ? 256
-                                            : 576,
+                                      left: mobile ? 16 : hasDesktopPanel ? 596 : 256,
                                       right: mobile ? 64 : 80,
-                                      top: mobile ? 54 : 64,
-                                      bottom: mobile ? sheetHeight + 16 : 40,
+                                      top: mobile ? 56 : 76,
+                                      bottom: mobile ? sheetHeight + 16 : 44,
                                   },
                               }
                             : undefined
@@ -446,57 +530,83 @@ export function MapShell({
             )}
             {!mobile && (
                 <aside className="desktop-nav" aria-label={ui.text('Main navigation')}>
-                    <div className="desktop-logo">{ui.text('Lycoris Maps')}</div>
+                    <div className="desktop-nav-header">
+                        <div className="desktop-logo">{ui.text('Lycoris Maps')}</div>
+                        <p className="desktop-tagline">{ui.text('Accessible places map')}</p>
+                        {!sample && (
+                            <div className="quick-utilities">
+                                <DesignButton
+                                    className="quick-utility-pill"
+                                    aria-label={`${ui.text('Switch language')}: ${ui.language === 'zh' ? 'EN' : '中文'}`}
+                                    onClick={toggleLanguage}
+                                >
+                                    <GlobeIcon size={16} />
+                                    <span>{ui.language === 'zh' ? 'EN' : '中文'}</span>
+                                </DesignButton>
+                                <DesignButton
+                                    className="quick-utility-pill"
+                                    aria-label={ui.text('High contrast mode')}
+                                    aria-pressed={preferences.highContrast}
+                                    onClick={toggleHighContrast}
+                                >
+                                    <ContrastIcon size={16} />
+                                    <span>{ui.text('High contrast')}</span>
+                                </DesignButton>
+                            </div>
+                        )}
+                    </div>
                     <nav>
                         {navigation
                             .filter((item) => item.panel !== 'bookmarks' || showBookmarks)
-                            .map((item) => (
-                                <DesignButton
-                                    key={item.panel}
-                                    id={`nav-${item.panel}`}
-                                    className={`nav-row ${panel === item.panel || (panel === 'nearby' && item.panel === 'search') || (panel === 'contribute-form' && item.panel === 'contribute') ? 'selected' : ''}`}
-                                    aria-current={
-                                        panel === item.panel ||
-                                        (panel === 'nearby' && item.panel === 'search') ||
-                                        (panel === 'contribute-form' && item.panel === 'contribute')
-                                            ? 'page'
-                                            : undefined
-                                    }
-                                    onClick={() => {
-                                        if (item.panel === 'contribute') {
-                                            startContribution(false)
-                                            return
-                                        }
-                                        if (item.panel === 'search') browse?.clearResults()
-                                        open(item.panel, `nav-${item.panel}`)
-                                    }}
-                                >
-                                    <FigmaIcon name={item.icon} />
-                                    <span>
-                                        {panel === 'settings' && item.panel === 'bookmarks'
-                                            ? ui.text('Bookmarks')
-                                            : ui.message(item.label)}
-                                    </span>
-                                </DesignButton>
-                            ))}
+                            .map((item) => {
+                                const isActive =
+                                    panel === item.panel ||
+                                    (panel === 'nearby' && item.panel === 'search') ||
+                                    (panel === 'contribute-form' && item.panel === 'contribute')
+                                return (
+                                    <DesignButton
+                                        key={item.panel}
+                                        id={`nav-${item.panel}`}
+                                        className={`nav-row ${isActive ? 'selected' : ''}`}
+                                        aria-current={isActive ? 'page' : undefined}
+                                        onClick={() => {
+                                            if (item.panel === 'contribute') {
+                                                startContribution(false)
+                                                return
+                                            }
+                                            if (item.panel === 'search') browse?.clearResults()
+                                            open(item.panel, `nav-${item.panel}`)
+                                        }}
+                                    >
+                                        <FigmaIcon name={item.icon} />
+                                        <span>
+                                            {panel === 'settings' && item.panel === 'bookmarks'
+                                                ? ui.text('Bookmarks')
+                                                : ui.message(item.label)}
+                                        </span>
+                                    </DesignButton>
+                                )
+                            })}
                     </nav>
-                    {!sample ? (
-                        <AccountEntry />
-                    ) : (
-                        <div className="desktop-account">
-                            <span className="account-avatar" />
-                            <div>
-                                <div className="account-name">{sample.account.name}</div>
-                                <div className="account-handle">{sample.account.handle}</div>
+                    <div className="desktop-nav-footer">
+                        {!sample ? (
+                            <AccountEntry />
+                        ) : (
+                            <div className="desktop-account">
+                                <span className="account-avatar" />
+                                <div>
+                                    <div className="account-name">{sample.account.name}</div>
+                                    <div className="account-handle">{sample.account.handle}</div>
+                                </div>
+                                <IconButton
+                                    className="account-more"
+                                    icon="accountMore"
+                                    label="Account menu"
+                                    available={false}
+                                />
                             </div>
-                            <IconButton
-                                className="account-more"
-                                icon="accountMore"
-                                label="Account menu"
-                                available={false}
-                            />
-                        </div>
-                    )}
+                        )}
+                    </div>
                 </aside>
             )}
             {!mobile && (
@@ -519,6 +629,67 @@ export function MapShell({
                             : undefined
                     }
                 />
+            )}
+            {showFilterBar && browse && (
+                <div
+                    className="map-filter-bar"
+                    role="toolbar"
+                    aria-label={ui.text('Filter map places')}
+                >
+                    {mapFilterCategories.map(({ category, label, ariaLabel, badge }) => {
+                        const pressed = browse.categoryFilters.includes(category)
+                        return (
+                            <DesignButton
+                                key={category}
+                                className={`map-filter-chip chip-${badge}`}
+                                aria-label={ui.text(ariaLabel)}
+                                aria-pressed={pressed}
+                                onClick={() => browse.toggleCategoryFilter(category)}
+                            >
+                                {badge === 'toilet' ? (
+                                    <WheelchairIcon size={16} />
+                                ) : badge === 'nursing' ? (
+                                    <NursingIcon size={16} />
+                                ) : (
+                                    <MedicalCrossIcon size={16} />
+                                )}
+                                <span>{ui.text(label)}</span>
+                            </DesignButton>
+                        )
+                    })}
+                    <DesignButton
+                        className="map-filter-chip chip-open-now"
+                        aria-label={ui.text('Filter: Open now')}
+                        aria-pressed={browse.openNowOnly}
+                        onClick={browse.toggleOpenNow}
+                    >
+                        <ClockIcon size={16} />
+                        <span>{ui.text('Open now')}</span>
+                    </DesignButton>
+                    {browse.hasActiveFilters && (
+                        <DesignButton
+                            className="map-filter-chip chip-clear"
+                            onClick={browse.clearFilters}
+                        >
+                            <span>{ui.text('Clear filters')}</span>
+                        </DesignButton>
+                    )}
+                    {browse.canSearchNearbyHere && (
+                        <DesignButton
+                            className="map-filter-chip chip-search-area"
+                            onClick={browse.refreshNearbyHere}
+                        >
+                            <span>{ui.text('Search this area')}</span>
+                        </DesignButton>
+                    )}
+                    {browse.hasActiveFilters && (
+                        <span className="sr-only" role="status" aria-live="polite">
+                            {ui.text('Showing {count} matching places', {
+                                count: browse.markers.length,
+                            })}
+                        </span>
+                    )}
+                </div>
             )}
             {mobile && !picking && (
                 <MobileSheet
@@ -549,6 +720,9 @@ export function MapShell({
                             ? editPlace
                             : undefined
                     }
+                    onToggleLanguage={!sample ? toggleLanguage : undefined}
+                    highContrast={preferences.highContrast}
+                    onToggleHighContrast={!sample ? toggleHighContrast : undefined}
                     secondaryLabel={
                         isSettingsPanel(panel)
                             ? settingsTitles[panel]
@@ -610,83 +784,149 @@ export function MapShell({
                 </div>
             ) : (
                 <div className="map-tools zoom-tools">
-                    <IconButton
-                        icon="plus"
-                        label="Zoom in"
+                    <DesignButton
+                        aria-label={ui.text('Zoom in')}
                         onClick={() => map.current?.zoomIn()}
                         available={!sample}
-                    />
-                    <IconButton
-                        icon="minusButton"
-                        size={44}
-                        label="Zoom out"
+                    >
+                        <PlusIcon size={20} />
+                    </DesignButton>
+                    <DesignButton
+                        aria-label={ui.text('Zoom out')}
                         onClick={() => map.current?.zoomOut()}
                         available={!sample}
-                    />
+                    >
+                        <MinusIcon size={20} />
+                    </DesignButton>
                 </div>
             )}
             {picking && (
-                <div className="contribution-bar" role="status">
-                    <FigmaIcon name="info" />
-                    <span>{ui.text('Click on the map to add points.')}</span>
-                    <IconButton icon="close" label="Close contribution mode" onClick={close} />
+                <div className="contribution-bar" role="region" aria-label={ui.text('Contribute')}>
+                    <div className="contribution-bar-lead" role="status">
+                        <FigmaIcon name="info" size={20} />
+                        <span>{ui.text('Click on the map to add points.')}</span>
+                    </div>
+                    <div className="contribution-bar-actions">
+                        <DesignButton
+                            className="contribution-pick-center"
+                            onClick={() => {
+                                const center = map.current?.getCenter().wrap()
+                                selectPoint(center ? { lat: center.lat, lng: center.lng } : null)
+                            }}
+                        >
+                            <CrosshairIcon size={16} />
+                            <span>{ui.text('Choose map center')}</span>
+                        </DesignButton>
+                        {!sample && session.user && accountFlow && (
+                            <DesignButton
+                                className="contribution-open-drafts"
+                                onClick={() => accountFlow.open('created')}
+                            >
+                                <span>{ui.text('My drafts & submissions')}</span>
+                            </DesignButton>
+                        )}
+                        <IconButton
+                            className="contribution-bar-close"
+                            icon="close"
+                            size={18}
+                            label="Close contribution mode"
+                            onClick={close}
+                        />
+                    </div>
                 </div>
             )}
-            <div className="map-notices">
-                {editNotice && <MapNotice key={editNotice} message={editNotice} />}
-                {sourceFailure && (
-                    <MapNotice
-                        key={sourceFailure.id}
-                        message={
-                            sourceFailure.exhausted
-                                ? 'Map sources are unavailable. Check your connection and try again.'
-                                : ui.text('Map could not load. Switched to {source}.', {
-                                      source: mapSourceNames[preferences.source],
-                                  })
-                        }
-                        onRetry={sourceFailure.exhausted ? retrySource : undefined}
-                    />
-                )}
-                {!sample && <HeadingPermission />}
-                {browse && (browse.location.error || browse.location.pending) && (
-                    <MapNotice
-                        key={browse.location.pending ? 'locating' : browse.location.error}
-                        message={
-                            browse.location.pending
-                                ? 'Finding your location…'
-                                : browse.location.error!
-                        }
-                    />
-                )}
-                {browse?.state.loading && (
-                    <MapNotice key="places-loading" message="Loading places…" />
-                )}
-                {browse && (browse.state.error || browse.detailState.error) && (
-                    <MapNotice
-                        key={`places:${browse.detailState.error || browse.state.error}`}
-                        message={(browse.detailState.error || browse.state.error)!}
-                        onRetry={
-                            browse.detailState.error
-                                ? browse.detailState.retryable === false
-                                    ? undefined
-                                    : browse.detailState.retry
-                                : browse.state.retry
-                        }
-                    />
-                )}
-            </div>
+            {!hideMobileNotices && (
+                <div className="map-notices">
+                    {sessionNotice && (
+                        <MapNotice
+                            key={`session:${sessionNotice}`}
+                            message={sessionNotice}
+                            onDismiss={onDismissSessionNotice}
+                        />
+                    )}
+                    {editNotice && <MapNotice key={editNotice} message={editNotice} />}
+                    {sourceFailure && (
+                        <MapNotice
+                            key={sourceFailure.id}
+                            message={
+                                sourceFailure.exhausted
+                                    ? 'Map sources are unavailable. Check your connection and try again.'
+                                    : ui.text('Map could not load. Switched to {source}.', {
+                                          source: mapSourceNames[preferences.source],
+                                      })
+                            }
+                            onRetry={sourceFailure.exhausted ? retrySource : undefined}
+                        />
+                    )}
+                    {!sample && <HeadingPermission />}
+                    {browse && (browse.location.error || browse.location.pending) && (
+                        <MapNotice
+                            key={browse.location.pending ? 'locating' : browse.location.error}
+                            message={
+                                browse.location.pending
+                                    ? 'Finding your location…'
+                                    : browse.location.error!
+                            }
+                            onRetry={
+                                !browse.location.pending && browse.location.error
+                                    ? () => browse.location.locate()
+                                    : undefined
+                            }
+                            autoDismissMs={
+                                !browse.location.pending && browse.location.automaticError
+                                    ? 6000
+                                    : undefined
+                            }
+                        />
+                    )}
+                    {browse?.state.loading && (
+                        <MapNotice key="places-loading" message="Loading places…" />
+                    )}
+                    {browse && (browse.state.error || browse.detailState.error) && (
+                        <MapNotice
+                            key={`places:${browse.detailState.error || browse.state.error}`}
+                            message={(browse.detailState.error || browse.state.error)!}
+                            onRetry={
+                                browse.detailState.error
+                                    ? browse.detailState.retryable === false
+                                        ? undefined
+                                        : browse.detailState.retry
+                                    : browse.state.retry
+                            }
+                        />
+                    )}
+                </div>
+            )}
         </main>
     )
 }
 
-function MapNotice({ message, onRetry }: { message: string; onRetry?: (() => void) | undefined }) {
+function MapNotice({
+    message,
+    onRetry,
+    autoDismissMs,
+    onDismiss,
+}: {
+    message: string
+    onRetry?: (() => void) | undefined
+    autoDismissMs?: number | undefined
+    onDismiss?: (() => void) | undefined
+}) {
     const ui = useUi()
     const [dismissed, setDismissed] = useState(false)
+    useEffect(() => {
+        if (!autoDismissMs) return
+        const timer = window.setTimeout(() => {
+            setDismissed(true)
+            onDismiss?.()
+        }, autoDismissMs)
+        return () => window.clearTimeout(timer)
+    }, [autoDismissMs, onDismiss])
     if (dismissed) return null
     return (
-        <div className="map-notice" role="status">
+        <div className="map-notice" role="status" aria-live="polite">
             <div className="map-notice-content">
-                {ui.message(message)}
+                <span>{ui.message(message)}</span>
                 {onRetry && (
                     <DesignButton className="map-notice-retry" onClick={onRetry}>
                         {ui.text('Try again')}
@@ -698,7 +938,10 @@ function MapNotice({ message, onRetry }: { message: string; onRetry?: (() => voi
                 icon="close"
                 size={16}
                 label="Dismiss notification"
-                onClick={() => setDismissed(true)}
+                onClick={() => {
+                    setDismissed(true)
+                    onDismiss?.()
+                }}
             />
         </div>
     )

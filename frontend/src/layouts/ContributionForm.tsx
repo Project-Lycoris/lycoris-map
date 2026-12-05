@@ -1,9 +1,10 @@
 import { venueLabels } from '@/features/places/venue'
 import type { VenueType } from '@/shared/api/markers'
 import { useUi } from '@/shared/i18n/ui'
-import { useEffect, useId, useRef } from 'react'
-import { CategoryBadge, DesignButton, IconButton } from './primitives'
+import { useEffect, useId, useMemo, useRef } from 'react'
+import { CategoryBadge, DesignButton } from './primitives'
 import { FigmaIcon } from '@/shared/ui/figma-icon'
+import { CheckIcon, CloseIcon } from '@/shared/ui/icons'
 import './contribution-form.css'
 import {
     draftCategories,
@@ -28,6 +29,30 @@ export type ContributionFormProps = {
     onPhotos?: ((files: File[]) => void) | undefined
     onRemovePhoto?: ((index: number) => void) | undefined
     onView?: (() => void) | undefined
+    onOpenDrafts?: (() => void) | undefined
+}
+
+function usePhotoPreviews(photos: readonly File[]) {
+    const entries = useMemo(
+        () =>
+            photos.map((file) => {
+                try {
+                    return typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+                        ? URL.createObjectURL(file)
+                        : null
+                } catch {
+                    return null
+                }
+            }),
+        [photos],
+    )
+    useEffect(
+        () => () => {
+            for (const url of entries) if (url) URL.revokeObjectURL(url)
+        },
+        [entries],
+    )
+    return entries
 }
 
 export function ContributionForm({
@@ -42,10 +67,12 @@ export function ContributionForm({
     onPhotos,
     onRemovePhoto,
     onView,
+    onOpenDrafts,
 }: ContributionFormProps) {
     const ui = useUi()
     const selected = draftCategories(draft),
         photos = draftPhotos(draft)
+    const previews = usePhotoPreviews(photos)
     const id = useId()
     const heading = useRef<HTMLHeadingElement>(null)
     const photoInput = useRef<HTMLInputElement>(null)
@@ -63,6 +90,14 @@ export function ContributionForm({
     const locked = !!state && state.phase !== 'draft'
     const busy = !!state && contributionBusy(state.phase)
     const unconfirmed = state?.phase === 'save-uncertain' && !!state.base
+    const is24h =
+        draft.openingHour === '00' &&
+        draft.openingMinute === '00' &&
+        draft.closingHour === '00' &&
+        draft.closingMinute === '00'
+    const hasHours = Boolean(
+        draft.openingHour || draft.openingMinute || draft.closingHour || draft.closingMinute,
+    )
     const action =
         state?.phase === 'complete'
             ? 'View place'
@@ -94,92 +129,125 @@ export function ContributionForm({
                 else onSubmit?.()
             }}
         >
-            <h1 ref={heading} tabIndex={-1}>
-                {ui.text(state?.base ? 'Edit place' : 'Contribute')}
-            </h1>
-            <IconButton
-                className="contribution-close"
-                icon="close"
-                label="Close contribution form"
-                onClick={close}
-            />
-            <label className="contribution-label title-label" htmlFor={`${id}-title`}>
-                {ui.text('Title')}
-            </label>
-            <input
-                id={`${id}-title`}
-                className="contribution-input contribution-title"
-                placeholder={mobile ? ui.text('Input title here') : undefined}
-                value={draft.title}
-                disabled={locked}
-                onChange={(event) => update('title', event.target.value)}
-                autoComplete="off"
-            />
-            <span id={`${id}-category`} className="contribution-label category-label">
-                {ui.text('Category')}
-            </span>
-            <div
-                className="contribution-categories"
-                role="group"
-                aria-labelledby={`${id}-category`}
-            >
-                {categories.map(([category, label]) => (
-                    <div key={category} className="contribution-type">
-                        <DesignButton
-                            role="checkbox"
-                            aria-label={ui.message(label)}
-                            aria-checked={selected.includes(category)}
-                            disabled={locked}
-                            onClick={() => {
-                                const next = selected.includes(category)
-                                    ? selected.filter((value) => value !== category)
-                                    : [...selected, category]
-                                onChange({
-                                    ...draft,
-                                    category: next[0] ?? null,
-                                    categories: next,
-                                    venueType: next.includes('toilet')
-                                        ? (draft.venueType ?? 'other')
-                                        : null,
-                                })
-                            }}
-                        >
-                            <CategoryBadge category={category} />
-                            {selected.includes(category) && (
-                                <span className="type-order">{selected.indexOf(category) + 1}</span>
-                            )}
-                        </DesignButton>
-                        {selected.length > 1 && selected.includes(category) && (
-                            <DesignButton
-                                className="primary-type"
-                                disabled={locked || selected[0] === category}
-                                onClick={() =>
-                                    onChange({
-                                        ...draft,
-                                        category,
-                                        categories: [
-                                            category,
-                                            ...selected.filter((value) => value !== category),
-                                        ],
-                                    })
-                                }
-                            >
-                                {ui.text(
-                                    selected[0] === category ? 'Primary type' : 'Make primary',
-                                )}
-                            </DesignButton>
-                        )}
-                    </div>
-                ))}
-                {draft.category === 'custom' && (
-                    <span className="contribution-custom-category">{ui.text('Custom')}</span>
-                )}
+            <header className="contribution-header">
+                <h1 ref={heading} tabIndex={-1}>
+                    {ui.text(state?.base ? 'Edit place' : 'Contribute')}
+                </h1>
+                <DesignButton
+                    className="contribution-close"
+                    aria-label={ui.text('Close contribution form')}
+                    onClick={close}
+                >
+                    <CloseIcon size={20} />
+                </DesignButton>
+            </header>
+            {onOpenDrafts && (
+                <DesignButton className="contribution-drafts-link" onClick={onOpenDrafts}>
+                    {ui.text('My drafts & submissions')}
+                </DesignButton>
+            )}
+            <div className="contribution-field-group">
+                <label className="contribution-label title-label" htmlFor={`${id}-title`}>
+                    {ui.text('Title')}{' '}
+                    <span className="contribution-required" aria-hidden="true">
+                        *
+                    </span>
+                </label>
+                <input
+                    id={`${id}-title`}
+                    className="contribution-input contribution-title"
+                    placeholder={ui.text('e.g. People’s Square Station B1')}
+                    aria-required="true"
+                    value={draft.title}
+                    disabled={locked}
+                    onChange={(event) => update('title', event.target.value)}
+                    autoComplete="off"
+                />
             </div>
-            <p className="contribution-help">
-                {ui.text('Select all facilities here. The first type sets the pin color.')}
-            </p>
+            <div className="contribution-field-group">
+                <span id={`${id}-category`} className="contribution-label category-label">
+                    {ui.text('Category')}{' '}
+                    <span className="contribution-required" aria-hidden="true">
+                        *
+                    </span>
+                </span>
+                <div
+                    className="contribution-categories"
+                    role="group"
+                    aria-labelledby={`${id}-category`}
+                >
+                    {categories.map(([category, label]) => {
+                        const checked = selected.includes(category)
+                        const order = selected.indexOf(category) + 1
+                        return (
+                            <div key={category} className="contribution-type">
+                                <DesignButton
+                                    className="contribution-type-toggle"
+                                    role="checkbox"
+                                    aria-label={ui.message(label)}
+                                    aria-checked={checked}
+                                    disabled={locked}
+                                    onClick={() => {
+                                        const next = checked
+                                            ? selected.filter((value) => value !== category)
+                                            : [...selected, category]
+                                        onChange({
+                                            ...draft,
+                                            category: next[0] ?? null,
+                                            categories: next,
+                                            venueType: next.includes('toilet')
+                                                ? (draft.venueType ?? 'other')
+                                                : null,
+                                        })
+                                    }}
+                                >
+                                    <CategoryBadge category={category} />
+                                    <span className="contribution-type-label">
+                                        {ui.message(label)}
+                                    </span>
+                                    {checked && (
+                                        <span className="type-order" aria-hidden="true">
+                                            {selected.length > 1 ? order : <CheckIcon size={16} />}
+                                        </span>
+                                    )}
+                                </DesignButton>
+                                {selected.length > 1 && checked && (
+                                    <DesignButton
+                                        className="primary-type"
+                                        disabled={locked || selected[0] === category}
+                                        onClick={() =>
+                                            onChange({
+                                                ...draft,
+                                                category,
+                                                categories: [
+                                                    category,
+                                                    ...selected.filter(
+                                                        (value) => value !== category,
+                                                    ),
+                                                ],
+                                            })
+                                        }
+                                    >
+                                        {ui.text(
+                                            selected[0] === category
+                                                ? 'Primary type'
+                                                : 'Make primary',
+                                        )}
+                                    </DesignButton>
+                                )}
+                            </div>
+                        )
+                    })}
+                    {draft.category === 'custom' && (
+                        <span className="contribution-custom-category">{ui.text('Custom')}</span>
+                    )}
+                </div>
+                <p className="contribution-help">
+                    {ui.text('Select all facilities here. The first type sets the pin color.')}
+                </p>
+            </div>
             {selected.includes('toilet') && (
-                <div className="contribution-venue">
+                <div className="contribution-field-group contribution-venue">
                     <label className="contribution-label" htmlFor={`${id}-venue`}>
                         {ui.text('Venue type')}
                     </label>
@@ -201,135 +269,213 @@ export function ContributionForm({
                     </select>
                 </div>
             )}
-            <label className="contribution-label description-label" htmlFor={`${id}-description`}>
-                {ui.text('Description')}
-            </label>
-            <textarea
-                id={`${id}-description`}
-                className="contribution-input contribution-description"
-                value={draft.description}
-                disabled={locked}
-                onChange={(event) => update('description', event.target.value)}
-            />
-            {(['opening', 'closing'] as const).map((kind) => {
-                const label = kind === 'opening' ? 'Opening Time' : 'Closing Time'
-                return (
-                    <div
-                        className={`contribution-time ${kind}-time`}
-                        key={kind}
-                        role="group"
-                        aria-labelledby={`${id}-${kind}`}
-                    >
-                        <span id={`${id}-${kind}`} className="contribution-label">
-                            {ui.message(label)}
-                        </span>
-                        <div className="time-inputs">
-                            {(['Hour', 'Minute'] as const).map((part, index) => (
-                                <span className="time-part" key={part}>
-                                    {index === 1 && (
-                                        <span aria-hidden="true" className="time-colon">
-                                            :
-                                        </span>
-                                    )}
-                                    <input
-                                        className="contribution-input"
-                                        aria-label={ui.message(`${label} ${part.toLowerCase()}`)}
-                                        inputMode="numeric"
-                                        autoComplete="off"
-                                        maxLength={2}
-                                        pattern={
-                                            part === 'Hour' ? '([01]?[0-9]|2[0-3])' : '[0-5]?[0-9]'
-                                        }
-                                        value={draft[`${kind}${part}`]}
-                                        disabled={locked}
-                                        onChange={(event) =>
-                                            update(
-                                                `${kind}${part}`,
-                                                event.target.value.replace(/\D/g, '').slice(0, 2),
-                                            )
-                                        }
-                                        onBlur={(event) => {
-                                            const value = event.currentTarget.value
-                                            if (value && event.currentTarget.validity.valid)
-                                                update(`${kind}${part}`, value.padStart(2, '0'))
-                                        }}
-                                    />
-                                </span>
-                            ))}
-                        </div>
-                    </div>
-                )
-            })}
-            <label className="contribution-label" htmlFor={`${id}-hours-note`}>
-                {ui.text('Opening hours note')}
-            </label>
-            <textarea
-                id={`${id}-hours-note`}
-                className="contribution-input contribution-hours-note"
-                rows={3}
-                maxLength={1000}
-                value={draft.openingHoursNote ?? ''}
-                disabled={locked}
-                onChange={(event) => update('openingHoursNote', event.target.value)}
-            />
-            <span className="contribution-label upload-label" id={`${id}-photo-label`}>
-                {ui.text('Upload Photo (Optional)')}
-            </span>
-            <input
-                ref={photoInput}
-                type="file"
-                multiple
-                accept="image/jpeg,image/png,image/gif,image/webp"
-                aria-labelledby={`${id}-photo-label`}
-                hidden
-                onChange={(event) => {
-                    const files = Array.from(event.target.files ?? [])
-                    if (files.length) {
-                        if (onPhotos) onPhotos(files)
-                        else if (onPhoto) onPhoto(files[0]!)
-                        else onChange({ ...draft, photo: files[0]!, photos: [...photos, ...files] })
+            <div className="contribution-field-group">
+                <label
+                    className="contribution-label description-label"
+                    htmlFor={`${id}-description`}
+                >
+                    {ui.text('Description')}
+                </label>
+                <textarea
+                    id={`${id}-description`}
+                    className="contribution-input contribution-description"
+                    placeholder={ui.text('Floor, entrance cues, grab bars, ramp, or lock notes…')}
+                    value={draft.description}
+                    disabled={locked}
+                    onChange={(event) => update('description', event.target.value)}
+                />
+            </div>
+            <div className="contribution-hours-presets">
+                <DesignButton
+                    className="hours-preset-button"
+                    aria-pressed={is24h}
+                    disabled={locked}
+                    onClick={() =>
+                        onChange({
+                            ...draft,
+                            openingHour: '00',
+                            openingMinute: '00',
+                            closingHour: '00',
+                            closingMinute: '00',
+                        })
                     }
-                    event.target.value = ''
-                }}
-            />
-            <DesignButton
-                className="contribution-action contribution-upload"
-                aria-label={
-                    draft.photo
-                        ? ui.text('Upload photo: {name} selected', { name: draft.photo.name })
-                        : ui.text('Upload photo')
-                }
-                disabled={!!state && !['draft', 'photo-error'].includes(state.phase)}
-                onClick={() => photoInput.current?.click()}
-            >
-                <span>{ui.text('Upload')}</span>
-                <FigmaIcon name="upload" />
-            </DesignButton>
+                >
+                    {ui.text('Open 24 hours')}
+                </DesignButton>
+                {hasHours && (
+                    <DesignButton
+                        className="hours-preset-button"
+                        disabled={locked}
+                        onClick={() =>
+                            onChange({
+                                ...draft,
+                                openingHour: '',
+                                openingMinute: '',
+                                closingHour: '',
+                                closingMinute: '',
+                            })
+                        }
+                    >
+                        {ui.text('Clear hours')}
+                    </DesignButton>
+                )}
+            </div>
+            <div className="contribution-times-grid">
+                {(['opening', 'closing'] as const).map((kind) => {
+                    const label = kind === 'opening' ? 'Opening Time' : 'Closing Time'
+                    return (
+                        <div
+                            className={`contribution-time ${kind}-time`}
+                            key={kind}
+                            role="group"
+                            aria-labelledby={`${id}-${kind}`}
+                        >
+                            <span id={`${id}-${kind}`} className="contribution-label">
+                                {ui.message(label)}
+                            </span>
+                            <div className="time-inputs">
+                                {(['Hour', 'Minute'] as const).map((part, index) => (
+                                    <span className="time-part" key={part}>
+                                        {index === 1 && (
+                                            <span aria-hidden="true" className="time-colon">
+                                                :
+                                            </span>
+                                        )}
+                                        <input
+                                            className="contribution-input"
+                                            aria-label={ui.message(
+                                                `${label} ${part.toLowerCase()}`,
+                                            )}
+                                            placeholder={part === 'Hour' ? 'HH' : 'MM'}
+                                            inputMode="numeric"
+                                            autoComplete="off"
+                                            maxLength={2}
+                                            pattern={
+                                                part === 'Hour'
+                                                    ? '([01]?[0-9]|2[0-3])'
+                                                    : '[0-5]?[0-9]'
+                                            }
+                                            value={draft[`${kind}${part}`]}
+                                            disabled={locked}
+                                            onChange={(event) =>
+                                                update(
+                                                    `${kind}${part}`,
+                                                    event.target.value
+                                                        .replace(/\D/g, '')
+                                                        .slice(0, 2),
+                                                )
+                                            }
+                                            onBlur={(event) => {
+                                                const value = event.currentTarget.value
+                                                if (value && event.currentTarget.validity.valid)
+                                                    update(`${kind}${part}`, value.padStart(2, '0'))
+                                            }}
+                                        />
+                                    </span>
+                                ))}
+                            </div>
+                        </div>
+                    )
+                })}
+            </div>
+            <div className="contribution-field-group">
+                <label className="contribution-label" htmlFor={`${id}-hours-note`}>
+                    {ui.text('Opening hours note')}
+                </label>
+                <textarea
+                    id={`${id}-hours-note`}
+                    className="contribution-input contribution-hours-note"
+                    rows={3}
+                    maxLength={1000}
+                    value={draft.openingHoursNote ?? ''}
+                    disabled={locked}
+                    onChange={(event) => update('openingHoursNote', event.target.value)}
+                />
+            </div>
+            <div className="contribution-field-group">
+                <span className="contribution-label upload-label" id={`${id}-photo-label`}>
+                    {ui.text('Upload Photo (Optional)')}
+                </span>
+                <input
+                    ref={photoInput}
+                    type="file"
+                    multiple
+                    accept="image/jpeg,image/png,image/gif,image/webp"
+                    aria-labelledby={`${id}-photo-label`}
+                    hidden
+                    onChange={(event) => {
+                        const files = Array.from(event.target.files ?? [])
+                        if (files.length) {
+                            if (onPhotos) onPhotos(files)
+                            else if (onPhoto) onPhoto(files[0]!)
+                            else
+                                onChange({
+                                    ...draft,
+                                    photo: files[0]!,
+                                    photos: [...photos, ...files],
+                                })
+                        }
+                        event.target.value = ''
+                    }}
+                />
+                <DesignButton
+                    className="contribution-action contribution-upload"
+                    aria-label={
+                        draft.photo
+                            ? ui.text('Upload photo: {name} selected', { name: draft.photo.name })
+                            : ui.text('Upload photo')
+                    }
+                    disabled={!!state && !['draft', 'photo-error'].includes(state.phase)}
+                    onClick={() => photoInput.current?.click()}
+                >
+                    <span>{ui.text('Upload')}</span>
+                    <FigmaIcon name="upload" />
+                </DesignButton>
+            </div>
             {state && (
                 <div className="contribution-feedback" ref={feedback}>
                     {state.base && (
-                        <p>{ui.text('Location is fixed. Changes are submitted for review.')}</p>
+                        <p className="contribution-hint">
+                            {ui.text('Location is fixed. Changes are submitted for review.')}
+                        </p>
                     )}
                     {photos.map((photo, index) => (
-                        <p className="contribution-photo-name" key={`${index}:${photo.name}`}>
-                            {index + 1}. {photo.name}
-                            {index < state.uploadedCount
-                                ? ' ✓'
-                                : ['draft', 'photo-error'].includes(state.phase) && (
-                                      <DesignButton
-                                          onClick={() =>
-                                              onRemovePhoto ? onRemovePhoto(index) : onPhoto?.(null)
-                                          }
-                                      >
-                                          {ui.text('Remove')}
-                                      </DesignButton>
-                                  )}
-                        </p>
+                        <div className="contribution-photo-name" key={`${index}:${photo.name}`}>
+                            {previews[index] && (
+                                <img
+                                    className="contribution-photo-thumb"
+                                    src={previews[index]!}
+                                    alt=""
+                                    width={44}
+                                    height={44}
+                                />
+                            )}
+                            <span className="contribution-photo-label">
+                                {index + 1}. {photo.name}
+                                {index < state.uploadedCount ? ' ✓' : ''}
+                            </span>
+                            {index >= state.uploadedCount &&
+                                ['draft', 'photo-error'].includes(state.phase) && (
+                                    <DesignButton
+                                        className="contribution-photo-remove"
+                                        onClick={() =>
+                                            onRemovePhoto ? onRemovePhoto(index) : onPhoto?.(null)
+                                        }
+                                    >
+                                        {ui.text('Remove')}
+                                    </DesignButton>
+                                )}
+                        </div>
                     ))}
                     {state.persistenceError && (
-                        <p role="alert">{ui.message(state.persistenceError)}</p>
+                        <p className="contribution-error" role="alert">
+                            {ui.message(state.persistenceError)}
+                        </p>
                     )}
-                    <p role={state.error ? 'alert' : 'status'}>
+                    <p
+                        className={state.error ? 'contribution-error' : 'contribution-status'}
+                        role={state.error ? 'alert' : 'status'}
+                    >
                         {ui.message(
                             state.error ??
                                 (state.phase === 'complete'

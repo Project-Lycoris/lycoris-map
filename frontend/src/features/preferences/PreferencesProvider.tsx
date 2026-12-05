@@ -15,15 +15,33 @@ import type { Language } from '@/shared/i18n'
 export const PREFERENCES_KEY = 'lycoris.map-preferences'
 export const searchCategories = ['accessible_toilet', 'baby_room', 'friendly_clinic'] as const
 export type SearchCategory = (typeof searchCategories)[number]
-export type Preferences = { radius: number; category: SearchCategory; source: MapSource }
+export type ThemePreference = 'system' | 'light' | 'dark'
+export type TextScalePreference = 'default' | 'large'
+export type Preferences = {
+    radius: number
+    category: SearchCategory
+    source: MapSource
+    theme: ThemePreference
+    highContrast: boolean
+    textScale: TextScalePreference
+}
 export const defaultPreferences: Preferences = {
     radius: 1000,
     category: 'accessible_toilet',
     source: 'osm',
+    theme: 'system',
+    highContrast: false,
+    textScale: 'default',
 }
 
 type StoredPreferences = Omit<Preferences, 'source'> & { source?: MapSource }
-const storedDefaults: StoredPreferences = { radius: 1000, category: 'accessible_toilet' }
+const storedDefaults: StoredPreferences = {
+    radius: 1000,
+    category: 'accessible_toilet',
+    theme: 'system',
+    highContrast: false,
+    textScale: 'default',
+}
 function parseStoredPreferences(raw: string | null): StoredPreferences {
     try {
         const value: unknown = JSON.parse(raw ?? '{}')
@@ -41,6 +59,20 @@ function parseStoredPreferences(raw: string | null): StoredPreferences {
                 'category' in value && searchCategories.some((c) => c === value.category)
                     ? (value.category as SearchCategory)
                     : 'accessible_toilet',
+            theme:
+                'theme' in value &&
+                (value.theme === 'system' || value.theme === 'light' || value.theme === 'dark')
+                    ? value.theme
+                    : 'system',
+            highContrast:
+                'highContrast' in value && typeof value.highContrast === 'boolean'
+                    ? value.highContrast
+                    : false,
+            textScale:
+                'textScale' in value &&
+                (value.textScale === 'default' || value.textScale === 'large')
+                    ? value.textScale
+                    : 'default',
             ...('source' in value &&
             (value.source === 'osm' || value.source === 'tianditu' || value.source === 'tencent') &&
             isMapSourceAvailable(value.source)
@@ -87,6 +119,21 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     const order = [requested, ...mapSourceOrder(language).filter((source) => source !== requested)]
     const available = order.find((source) => !failed.includes(source))
     const preferences: Preferences = { ...stored, source: available ?? failed.at(-1) ?? requested }
+    useEffect(() => {
+        if (typeof document === 'undefined') return
+        const root = document.documentElement
+        if (preferences.theme === 'system') root.removeAttribute('data-theme')
+        else root.setAttribute('data-theme', preferences.theme)
+        if (preferences.highContrast) root.setAttribute('data-contrast', 'high')
+        else root.removeAttribute('data-contrast')
+        if (preferences.textScale === 'large') root.setAttribute('data-text-scale', 'large')
+        else root.removeAttribute('data-text-scale')
+        return () => {
+            root.removeAttribute('data-theme')
+            root.removeAttribute('data-contrast')
+            root.removeAttribute('data-text-scale')
+        }
+    }, [preferences.theme, preferences.highContrast, preferences.textScale])
     const sourceFailure: SourceFailure = failed.length
         ? { exhausted: !available, id: `${sourceAttempt}/${failed.length}` }
         : null

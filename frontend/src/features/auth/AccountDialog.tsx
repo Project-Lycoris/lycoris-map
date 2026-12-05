@@ -3,8 +3,8 @@ import { Dialog } from 'radix-ui'
 import { useAccountFlow } from './AccountFlow'
 import { useMobileLayout } from '@/layouts/useMobileLayout'
 import { DesignButton } from '@/shared/ui/design-primitives'
+import { BackIcon, CloseIcon } from '@/shared/ui/icons'
 import { AuthForm } from './AuthForm'
-import closeIcon from '@/assets/figma/auth-close.svg'
 import './account.css'
 import { ProfilePanel, MyPlacesPanel } from '@/features/profile/ProfilePanel'
 import type { PlaceBrowse } from '@/features/places/usePlaceBrowse'
@@ -22,6 +22,7 @@ export function AccountDialog({
         mobile = useMobileLayout()
     if (!flow) return null
     const view = flow.view
+    const showBack = view === 'password' || view === 'created'
     const title =
         view === 'reset'
             ? 'Reset Password'
@@ -68,12 +69,24 @@ export function AccountDialog({
                             </DesignButton>
                         </Dialog.Close>
                     )}
+                    {showBack && (
+                        <DesignButton
+                            className="account-back"
+                            aria-label={ui.text('Back to account')}
+                            onClick={() => {
+                                flow.notify(null)
+                                flow.setView('profile')
+                            }}
+                        >
+                            <BackIcon size={22} />
+                        </DesignButton>
+                    )}
                     <Dialog.Close asChild>
                         <DesignButton
                             className="account-close"
                             aria-label={ui.text('Close account window')}
                         >
-                            <img src={closeIcon} alt="" width={24} height={24} />
+                            <CloseIcon size={22} />
                         </DesignButton>
                     </Dialog.Close>
                     <div className="account-dialog-scroll">

@@ -22,14 +22,75 @@ body:has(#map-shell) {
 body {
     margin: 0;
     font-family: var(--ui-font-body);
-    color: var(--ui-brand-deep);
-    background-color: var(--ui-panel-surface);
+    color: var(--ui-text-primary);
+    background-color: var(--ui-panel-opaque);
     -webkit-font-smoothing: antialiased;
 }
 
+/* Dual-ring high-visibility focus outline (WCAG 2.4.11 / 2.4.13) visible over
+   both light/dark panels and busy map tiles. */
 :focus-visible {
-    outline: 3px solid var(--ui-brand);
+    outline: 3px solid var(--ui-focus-ring);
     outline-offset: 2px;
+    box-shadow: 0 0 0 5px var(--ui-focus-halo);
+}
+
+/* Screen-reader-only utility that remains accessible to assistive technologies. */
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+/* Focus-visible skip links for keyboard and screen-reader users. */
+.skip-links {
+    position: fixed;
+    top: 8px;
+    left: 8px;
+    z-index: var(--z-lightbox);
+    display: flex;
+    gap: 8px;
+    pointer-events: none;
+}
+.skip-link {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+}
+.skip-link:focus-visible {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip: auto;
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 16px;
+    border-radius: var(--ui-control-radius);
+    background: var(--ui-brand);
+    color: var(--ui-on-brand);
+    font: 600 15px/20px var(--ui-font-body);
+    text-decoration: none;
+    box-shadow: var(--ui-shadow-md);
+}
+
+@media (forced-colors: active) {
+    :focus-visible {
+        outline: 3px solid Highlight;
+        outline-offset: 2px;
+        box-shadow: none;
+    }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -39,5 +100,6 @@ body {
         animation-duration: 0.01ms !important;
         animation-iteration-count: 1 !important;
         transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
     }
 }
