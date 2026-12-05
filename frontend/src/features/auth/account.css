@@ -329,17 +329,6 @@ body:has(.account-mobile) .mobile-sheet {
     color: var(--ui-on-brand);
     font: 600 0.9375rem/1.33 var(--ui-font-nav);
 }
-.desktop-guest-account .desktop-login-button .figma-icon {
-    filter: brightness(0) invert(1);
-}
-:root[data-theme='dark'] .desktop-guest-account .desktop-login-button .figma-icon {
-    filter: brightness(0);
-}
-@media (prefers-color-scheme: dark) {
-    :root:not([data-theme='light']) .desktop-guest-account .desktop-login-button .figma-icon {
-        filter: brightness(0);
-    }
-}
 @media (hover: hover) {
     .desktop-guest-account .desktop-login-button:hover {
         background: var(--ui-brand-hover);

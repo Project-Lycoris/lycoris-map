@@ -259,17 +259,6 @@
     background: var(--ui-brand);
     color: var(--ui-on-brand);
 }
-.contribution-submit .figma-icon {
-    filter: brightness(0) invert(1);
-}
-:root[data-theme='dark'] .contribution-submit .figma-icon {
-    filter: brightness(0);
-}
-@media (prefers-color-scheme: dark) {
-    :root:not([data-theme='light']) .contribution-submit .figma-icon {
-        filter: brightness(0);
-    }
-}
 @media (hover: hover) {
     .contribution-submit:not(:disabled):not([aria-disabled='true']):hover {
         background: var(--ui-brand-hover);

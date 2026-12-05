@@ -6,11 +6,7 @@ import { CategoryBadge, DesignButton } from './primitives'
 import { FigmaIcon } from '@/shared/ui/figma-icon'
 import { CheckIcon, CloseIcon } from '@/shared/ui/icons'
 import './contribution-form.css'
-import {
-    draftCategories,
-    draftPhotos,
-    type ContributionDraft,
-} from '@/features/contributions/draft'
+import { draftCategories, type ContributionDraft } from '@/features/contributions/draft'
 import {
     contributionBusy,
     type ContributionSnapshot,
@@ -33,26 +29,28 @@ export type ContributionFormProps = {
 }
 
 function usePhotoPreviews(photos: readonly File[]) {
-    const [urls, setUrls] = useState<(string | null)[]>([])
+    const [urls, setUrls] = useState<ReadonlyMap<File, string>>(() => new Map())
     useEffect(() => {
         if (
             !photos.length ||
             typeof URL === 'undefined' ||
             typeof URL.createObjectURL !== 'function'
         ) {
-            setUrls((prev) => (prev.length ? [] : prev))
+            setUrls((prev) => (prev.size ? new Map() : prev))
             return
         }
-        const created = photos.map((file) => {
+        const created = new Map<File, string>()
+        for (const file of photos) {
+            if (created.has(file)) continue
             try {
-                return URL.createObjectURL(file)
+                created.set(file, URL.createObjectURL(file))
             } catch {
-                return null
+                /* Skip unreadable files */
             }
-        })
+        }
         setUrls(created)
         return () => {
-            for (const url of created) if (url) URL.revokeObjectURL(url)
+            for (const url of created.values()) URL.revokeObjectURL(url)
         }
     }, [photos])
     return urls
@@ -74,7 +72,12 @@ export function ContributionForm({
 }: ContributionFormProps) {
     const ui = useUi()
     const selected = draftCategories(draft)
-    const photos = useMemo(() => draftPhotos(draft), [draft.photos, draft.photo])
+    const { photos: draftPhotoList, photo: draftSinglePhoto } = draft
+    const photos = useMemo(
+        () =>
+            draftPhotoList?.length ? draftPhotoList : draftSinglePhoto ? [draftSinglePhoto] : [],
+        [draftPhotoList, draftSinglePhoto],
+    )
     const previews = usePhotoPreviews(photos)
     const id = useId()
     const heading = useRef<HTMLHeadingElement>(null)
@@ -442,34 +445,39 @@ export function ContributionForm({
                             {ui.text('Location is fixed. Changes are submitted for review.')}
                         </p>
                     )}
-                    {photos.map((photo, index) => (
-                        <div className="contribution-photo-name" key={`${index}:${photo.name}`}>
-                            {previews[index] && (
-                                <img
-                                    className="contribution-photo-thumb"
-                                    src={previews[index]!}
-                                    alt=""
-                                    width={44}
-                                    height={44}
-                                />
-                            )}
-                            <span className="contribution-photo-label">
-                                {index + 1}. {photo.name}
-                                {index < state.uploadedCount ? ' ✓' : ''}
-                            </span>
-                            {index >= state.uploadedCount &&
-                                ['draft', 'photo-error'].includes(state.phase) && (
-                                    <DesignButton
-                                        className="contribution-photo-remove"
-                                        onClick={() =>
-                                            onRemovePhoto ? onRemovePhoto(index) : onPhoto?.(null)
-                                        }
-                                    >
-                                        {ui.text('Remove')}
-                                    </DesignButton>
+                    {photos.map((photo, index) => {
+                        const previewUrl = previews.get(photo)
+                        return (
+                            <div className="contribution-photo-name" key={`${index}:${photo.name}`}>
+                                {previewUrl && (
+                                    <img
+                                        className="contribution-photo-thumb"
+                                        src={previewUrl}
+                                        alt=""
+                                        width={44}
+                                        height={44}
+                                    />
                                 )}
-                        </div>
-                    ))}
+                                <span className="contribution-photo-label">
+                                    {index + 1}. {photo.name}
+                                    {index < state.uploadedCount ? ' ✓' : ''}
+                                </span>
+                                {index >= state.uploadedCount &&
+                                    ['draft', 'photo-error'].includes(state.phase) && (
+                                        <DesignButton
+                                            className="contribution-photo-remove"
+                                            onClick={() =>
+                                                onRemovePhoto
+                                                    ? onRemovePhoto(index)
+                                                    : onPhoto?.(null)
+                                            }
+                                        >
+                                            {ui.text('Remove')}
+                                        </DesignButton>
+                                    )}
+                            </div>
+                        )
+                    })}
                     {state.persistenceError && (
                         <p className="contribution-error" role="alert">
                             {ui.message(state.persistenceError)}
