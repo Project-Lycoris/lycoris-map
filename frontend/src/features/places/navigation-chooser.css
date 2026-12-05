@@ -11,7 +11,7 @@
     backdrop-filter: var(--ui-backdrop-blur);
     box-shadow: var(--ui-shadow-md);
     color: var(--ui-text-primary);
-    font: 400 15px/20px var(--ui-font-body);
+    font: 400 0.9375rem/1.33 var(--ui-font-body);
     outline: none;
     transform-origin: var(--radix-popover-content-transform-origin);
     animation: settings-popover-in 120ms ease-out;
@@ -23,7 +23,7 @@
     padding: 10px 14px;
     border-radius: 10px;
     color: var(--ui-text-primary);
-    font: 500 15px/22px var(--ui-font-body);
+    font: 500 0.9375rem/1.47 var(--ui-font-body);
     text-decoration: none;
     overflow-wrap: anywhere;
 }

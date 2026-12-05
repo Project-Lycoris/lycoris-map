@@ -231,16 +231,19 @@ export function MapShell({
     const onMap = useCallback((value: LeafletMap | null) => {
         map.current = value
     }, [])
-    const showMobileSearch = (nextSnap: Snap) => {
-        const next = new URLSearchParams(location.search)
-        next.set('panel', 'search')
-        next.set('snap', nextSnap)
-        for (const field of ['markerId', 'lat', 'lng', 'title']) next.delete(field)
-        void navigate(
-            { pathname: location.pathname, search: next.toString(), hash: location.hash },
-            { replace: true, state: null },
-        )
-    }
+    const showMobileSearch = useCallback(
+        (nextSnap: Snap) => {
+            const next = new URLSearchParams(location.search)
+            next.set('panel', 'search')
+            next.set('snap', nextSnap)
+            for (const field of ['markerId', 'lat', 'lng', 'title']) next.delete(field)
+            void navigate(
+                { pathname: location.pathname, search: next.toString(), hash: location.hash },
+                { replace: true, state: null },
+            )
+        },
+        [location.hash, location.pathname, location.search, navigate],
+    )
     const [search, setSearch] = useState('')
     const updateSearch = (value: string) => {
         if (browse) {
@@ -393,12 +396,28 @@ export function MapShell({
         onOpenDrafts:
             !sample && session.user && accountFlow ? () => accountFlow.open('created') : undefined,
     }
+    const handlePlaceSelect = useCallback(
+        (place: Marker, focusId: string) => {
+            if (picking) selectPoint({ lat: place.lat, lng: place.lng })
+            else selectPlace(place, focusId)
+        },
+        [picking, selectPoint, selectPlace],
+    )
+    const showCluster = browse?.showCluster
+    const handleClusterSelect = useCallback(
+        (ids: number[]) => {
+            if (picking) return
+            showCluster?.(ids)
+            if (mobile) showMobileSearch('full')
+            else open('search', 'nav-search')
+        },
+        [picking, showCluster, mobile, showMobileSearch, open],
+    )
     const showFilterBar =
         !sample &&
         !!browse &&
         !picking &&
         !(mobile && (snap === 'full' || panel === 'details' || contributionOpen))
-    const hideMobileNotices = mobile && (snap === 'full' || contributionOpen)
     const skipToSearch = (event: React.MouseEvent<HTMLAnchorElement>) => {
         event.preventDefault()
         if (mobile) {
@@ -508,15 +527,8 @@ export function MapShell({
                                   position: browse.location.position,
                                   focus: browse.focus,
                                   onView: browse.onView,
-                                  onSelect: picking
-                                      ? (place) => selectPoint({ lat: place.lat, lng: place.lng })
-                                      : selectPlace,
-                                  onCluster: (ids) => {
-                                      if (picking) return
-                                      browse.showCluster(ids)
-                                      if (mobile) showMobileSearch('full')
-                                      else open('search', 'nav-search')
-                                  },
+                                  onSelect: handlePlaceSelect,
+                                  onCluster: handleClusterSelect,
                                   padding: {
                                       left: mobile ? 16 : hasDesktopPanel ? 596 : 256,
                                       right: mobile ? 64 : 80,
@@ -682,13 +694,15 @@ export function MapShell({
                             <span>{ui.text('Search this area')}</span>
                         </DesignButton>
                     )}
-                    {browse.hasActiveFilters && (
-                        <span className="sr-only" role="status" aria-live="polite">
-                            {ui.text('Showing {count} matching places', {
-                                count: browse.markers.length,
-                            })}
-                        </span>
-                    )}
+                </div>
+            )}
+            {!sample && browse && (
+                <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+                    {browse.hasActiveFilters
+                        ? ui.text('Showing {count} matching places', {
+                              count: browse.markers.length,
+                          })
+                        : ''}
                 </div>
             )}
             {mobile && !picking && (
@@ -835,68 +849,70 @@ export function MapShell({
                     </div>
                 </div>
             )}
-            {!hideMobileNotices && (
-                <div className="map-notices">
-                    {sessionNotice && (
-                        <MapNotice
-                            key={`session:${sessionNotice}`}
-                            message={sessionNotice}
-                            onDismiss={onDismissSessionNotice}
-                        />
-                    )}
-                    {editNotice && <MapNotice key={editNotice} message={editNotice} />}
-                    {sourceFailure && (
-                        <MapNotice
-                            key={sourceFailure.id}
-                            message={
-                                sourceFailure.exhausted
-                                    ? 'Map sources are unavailable. Check your connection and try again.'
-                                    : ui.text('Map could not load. Switched to {source}.', {
-                                          source: mapSourceNames[preferences.source],
-                                      })
-                            }
-                            onRetry={sourceFailure.exhausted ? retrySource : undefined}
-                        />
-                    )}
-                    {!sample && <HeadingPermission />}
-                    {browse && (browse.location.error || browse.location.pending) && (
-                        <MapNotice
-                            key={browse.location.pending ? 'locating' : browse.location.error}
-                            message={
-                                browse.location.pending
-                                    ? 'Finding your location…'
-                                    : browse.location.error!
-                            }
-                            onRetry={
-                                !browse.location.pending && browse.location.error
-                                    ? () => browse.location.locate()
-                                    : undefined
-                            }
-                            autoDismissMs={
-                                !browse.location.pending && browse.location.automaticError
-                                    ? 6000
-                                    : undefined
-                            }
-                        />
-                    )}
-                    {browse?.state.loading && (
-                        <MapNotice key="places-loading" message="Loading places…" />
-                    )}
-                    {browse && (browse.state.error || browse.detailState.error) && (
-                        <MapNotice
-                            key={`places:${browse.detailState.error || browse.state.error}`}
-                            message={(browse.detailState.error || browse.state.error)!}
-                            onRetry={
-                                browse.detailState.error
-                                    ? browse.detailState.retryable === false
-                                        ? undefined
-                                        : browse.detailState.retry
-                                    : browse.state.retry
-                            }
-                        />
-                    )}
-                </div>
-            )}
+            <div className="map-notices">
+                {sessionNotice && (
+                    <MapNotice
+                        key={`session:${sessionNotice}`}
+                        message={sessionNotice}
+                        onDismiss={onDismissSessionNotice}
+                    />
+                )}
+                {editNotice && <MapNotice key={editNotice} message={editNotice} />}
+                {sourceFailure && (
+                    <MapNotice
+                        key={sourceFailure.id}
+                        message={
+                            sourceFailure.exhausted
+                                ? 'Map sources are unavailable. Check your connection and try again.'
+                                : ui.text('Map could not load. Switched to {source}.', {
+                                      source: mapSourceNames[preferences.source],
+                                  })
+                        }
+                        onRetry={sourceFailure.exhausted ? retrySource : undefined}
+                    />
+                )}
+                {!sample && <HeadingPermission />}
+                {browse && (browse.location.error || browse.location.pending) && (
+                    <MapNotice
+                        key={
+                            browse.location.pending
+                                ? 'locating'
+                                : `${browse.location.errorId}:${browse.location.error}`
+                        }
+                        message={
+                            browse.location.pending
+                                ? 'Finding your location…'
+                                : browse.location.error!
+                        }
+                        onRetry={
+                            !browse.location.pending && browse.location.error
+                                ? () => browse.location.locate()
+                                : undefined
+                        }
+                        autoDismissMs={
+                            !browse.location.pending && browse.location.automaticError
+                                ? 6000
+                                : undefined
+                        }
+                    />
+                )}
+                {browse?.state.loading && (
+                    <MapNotice key="places-loading" message="Loading places…" />
+                )}
+                {browse && (browse.state.error || browse.detailState.error) && (
+                    <MapNotice
+                        key={`places:${browse.detailState.error || browse.state.error}`}
+                        message={(browse.detailState.error || browse.state.error)!}
+                        onRetry={
+                            browse.detailState.error
+                                ? browse.detailState.retryable === false
+                                    ? undefined
+                                    : browse.detailState.retry
+                                : browse.state.retry
+                        }
+                    />
+                )}
+            </div>
         </main>
     )
 }

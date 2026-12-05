@@ -80,7 +80,7 @@ body {
     border-radius: var(--ui-control-radius);
     background: var(--ui-brand);
     color: var(--ui-on-brand);
-    font: 600 15px/20px var(--ui-font-body);
+    font: 600 0.9375rem/1.33 var(--ui-font-body);
     text-decoration: none;
     box-shadow: var(--ui-shadow-md);
 }

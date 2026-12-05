@@ -106,7 +106,7 @@
     pointer-events: none;
 }
 
-/* Adapt dark-ink static Figma SVGs cleanly in dark mode. */
+/* Adapt dark-ink static Figma SVGs cleanly across light, dark, and brand surfaces. */
 :is(
         .nav-row,
         .map-tools,
@@ -117,13 +117,26 @@
         .share-button,
         .details-bookmark,
         .mobile-bookmark,
+        .details-edit,
+        .mobile-place-edit,
+        .mobile-back,
+        .mobile-close,
+        .voice-search-dismiss,
+        .map-notice-close,
+        .heading-permission-close,
+        .map-source-close,
+        .place-result,
+        .bookmark-row,
         .contribution-upload,
         .contribution-bar,
-        .profile-logout,
-        .account-entry-more
+        .profile-logout
     )
-    .figma-icon {
+    .figma-icon,
+.figma-icon.account-entry-more {
     filter: var(--ui-icon-filter);
+}
+:is(.desktop-login-button, .navigate-button, .contribution-submit) .figma-icon {
+    filter: var(--ui-on-brand-icon-filter);
 }
 @media (forced-colors: active) {
     .figma-icon {
@@ -155,7 +168,7 @@
     flex: none;
 }
 .desktop-logo {
-    font: 500 26px/1.15 var(--ui-font-logo);
+    font: 500 1.625rem/1.15 var(--ui-font-logo);
     letter-spacing: 0.1px;
     color: var(--ui-brand-deep);
     white-space: nowrap;
@@ -176,13 +189,14 @@
     align-items: center;
     justify-content: center;
     gap: 5px;
-    min-height: 36px;
-    padding: 6px 10px;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 6px 12px;
     border-radius: var(--ui-pill-radius);
     border: 1px solid var(--ui-border-subtle);
     background: var(--ui-card-surface);
     color: var(--ui-text-secondary);
-    font: 500 12px/16px var(--ui-font-body);
+    font: 500 0.8125rem/1.3 var(--ui-font-body);
 }
 @media (hover: hover) {
     .quick-utility-pill:hover {
@@ -385,7 +399,7 @@
     padding: 6px 0;
     outline: none;
     color: var(--ui-text-primary);
-    font: 400 15px/22px var(--ui-font-body);
+    font: 400 0.9375rem/1.47 var(--ui-font-body);
 }
 .design-search:focus-within {
     border-color: var(--ui-focus-ring);
@@ -399,8 +413,8 @@
 }
 .design-search .search-clear,
 .design-search .search-mic {
-    width: 38px;
-    height: 38px;
+    width: 44px;
+    height: 44px;
     border-radius: 50%;
     display: inline-flex;
     align-items: center;
@@ -436,13 +450,13 @@
 }
 .voice-search-status {
     color: var(--ui-brand-deep);
-    font: 600 14px/20px var(--ui-font-body);
+    font: 600 0.875rem/1.43 var(--ui-font-body);
 }
 .voice-search-text {
     margin: 0;
     min-height: 24px;
     color: var(--ui-text-primary);
-    font: 400 16px/1.45 var(--ui-font-body);
+    font: 400 1rem/1.45 var(--ui-font-body);
     overflow-wrap: anywhere;
     overflow-y: auto;
     max-height: 220px;
@@ -459,7 +473,7 @@
     border-radius: var(--ui-pill-radius);
     background: var(--ui-brand);
     color: var(--ui-on-brand);
-    font: 600 15px/20px var(--ui-font-body);
+    font: 600 0.9375rem/1.33 var(--ui-font-body);
     cursor: pointer;
 }
 .voice-search-stop:disabled {
@@ -475,7 +489,7 @@
     border-radius: var(--ui-control-radius);
     background: var(--ui-danger-bg);
     color: var(--ui-text-primary);
-    font: 400 13px/1.4 var(--ui-font-body);
+    font: 400 0.8125rem/1.4 var(--ui-font-body);
 }
 .voice-search-error > span {
     flex: 1;
@@ -483,9 +497,9 @@
     overflow-wrap: anywhere;
 }
 .voice-search-dismiss {
-    flex: 0 0 36px;
-    width: 36px;
-    height: 36px;
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
     border-radius: 50%;
     display: inline-flex;
     align-items: center;
@@ -495,7 +509,7 @@
 /* ===================== CATEGORY CARDS ===================== */
 .nearby-heading {
     color: var(--ui-text-secondary);
-    font: 600 15px/20px var(--ui-font-nav);
+    font: 600 0.9375rem/1.33 var(--ui-font-nav);
     margin: 0 4px;
 }
 .nearby-cards {
@@ -550,16 +564,11 @@
     right: 84px;
     z-index: var(--z-map-controls);
     display: flex;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    overflow-x: auto;
-    scrollbar-width: none;
     padding: 4px 2px;
     pointer-events: none;
-}
-.map-filter-bar::-webkit-scrollbar {
-    display: none;
 }
 .map-shell[data-mobile='false'][data-has-panel='true'] .map-filter-bar {
     left: calc(var(--shell-nav-w) + var(--shell-panel-w) + 16px);
@@ -568,6 +577,11 @@
     top: 10px;
     left: 12px;
     right: 12px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    pointer-events: auto;
+    touch-action: pan-x;
+    scrollbar-width: thin;
 }
 .map-filter-chip {
     pointer-events: auto;
@@ -575,13 +589,13 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    min-height: 40px;
-    padding: 0 14px;
+    min-height: 44px;
+    padding: 6px 14px;
     border-radius: var(--ui-pill-radius);
     border: 1.5px solid var(--ui-border-subtle);
     background: var(--ui-card-surface);
     color: var(--ui-text-primary);
-    font: 500 13px/18px var(--ui-font-body);
+    font: 500 0.875rem/1.3 var(--ui-font-body);
     box-shadow: var(--ui-shadow-sm);
     white-space: nowrap;
 }
@@ -598,18 +612,18 @@
     font-weight: 600;
 }
 .map-filter-chip.chip-toilet[aria-pressed='true'] {
-    background: #1d63dc;
-    border-color: #1d63dc;
+    background: #154db5;
+    border-color: #154db5;
     color: #ffffff;
 }
 .map-filter-chip.chip-nursing[aria-pressed='true'] {
-    background: #b85d00;
-    border-color: #b85d00;
+    background: #8f4400;
+    border-color: #8f4400;
     color: #ffffff;
 }
 .map-filter-chip.chip-medical[aria-pressed='true'] {
-    background: #157a3c;
-    border-color: #157a3c;
+    background: #0f612e;
+    border-color: #0f612e;
     color: #ffffff;
 }
 .map-filter-chip.chip-clear,
@@ -669,7 +683,7 @@
     padding: 3px 8px;
     background: var(--ui-popover-surface) !important;
     color: var(--ui-text-secondary) !important;
-    font: 400 11px/15px var(--ui-font-body);
+    font: 400 0.6875rem/1.36 var(--ui-font-body);
     text-align: right;
     border-top-left-radius: 8px;
 }
@@ -696,7 +710,7 @@
     align-items: center;
     justify-content: space-between;
     padding: 12px 16px;
-    font: 500 15px/20px var(--ui-font-body);
+    font: 500 0.9375rem/1.33 var(--ui-font-body);
     color: var(--ui-text-primary);
 }
 .language-options .design-button + .design-button {
@@ -763,7 +777,7 @@
     gap: 10px 14px;
     padding: 10px 14px;
     color: var(--ui-text-primary);
-    font: 500 15px/20px var(--ui-font-body);
+    font: 500 0.9375rem/1.33 var(--ui-font-body);
     z-index: var(--z-notices);
 }
 .contribution-bar-lead {
@@ -782,12 +796,12 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    min-height: 40px;
-    padding: 0 14px;
+    min-height: 44px;
+    padding: 6px 14px;
     border-radius: var(--ui-pill-radius);
     background: var(--ui-brand);
     color: var(--ui-on-brand);
-    font: 600 14px/20px var(--ui-font-body);
+    font: 600 0.875rem/1.3 var(--ui-font-body);
 }
 @media (hover: hover) {
     .contribution-pick-center:hover {
@@ -797,17 +811,17 @@
 .contribution-open-drafts {
     display: inline-flex;
     align-items: center;
-    min-height: 40px;
-    padding: 0 12px;
+    min-height: 44px;
+    padding: 6px 12px;
     border-radius: var(--ui-pill-radius);
     border: 1px solid var(--ui-border-strong);
     background: var(--ui-card-surface);
     color: var(--ui-brand-deep);
-    font: 500 13px/18px var(--ui-font-body);
+    font: 500 0.8125rem/1.3 var(--ui-font-body);
 }
 .contribution-bar-close {
-    width: 40px;
-    height: 40px;
+    width: 44px;
+    height: 44px;
     border-radius: 50%;
     display: inline-flex;
     align-items: center;
@@ -876,7 +890,7 @@
     justify-content: center;
     gap: 8px;
     border-radius: var(--ui-control-radius);
-    font: 600 15px/20px var(--ui-font-body);
+    font: 600 0.9375rem/1.33 var(--ui-font-body);
     text-decoration: none;
 }
 .share-button {
@@ -985,7 +999,7 @@
 }
 .mobile-sheet-close {
     position: absolute;
-    top: 14px;
+    top: 24px;
     right: 10px;
     width: 44px;
     height: 44px;
@@ -1037,7 +1051,7 @@
 }
 .mobile-logo {
     color: var(--ui-brand-deep);
-    font: 500 24px/1.15 var(--ui-font-logo);
+    font: 500 1.5rem/1.15 var(--ui-font-logo);
     letter-spacing: 0.1px;
     white-space: nowrap;
 }
@@ -1056,8 +1070,8 @@
     min-width: 0;
 }
 .mobile-search input {
-    font-size: 16px;
-    line-height: 22px;
+    font-size: 1rem;
+    line-height: 1.375rem;
 }
 .mobile-avatar {
     width: 44px;
@@ -1069,7 +1083,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    font: 600 14px/18px var(--ui-font-body);
+    font: 600 0.875rem/1.29 var(--ui-font-body);
 }
 .mobile-nearby-section,
 .mobile-extra-sections,
@@ -1084,7 +1098,7 @@
 }
 .mobile-nearby-heading {
     margin: 0 2px;
-    font: 600 15px/20px var(--ui-font-nav);
+    font: 600 0.9375rem/1.33 var(--ui-font-nav);
     color: var(--ui-text-secondary);
 }
 .mobile-sheet .nearby-cards {
@@ -1103,7 +1117,7 @@
     justify-content: space-between;
     margin: 0;
     padding: 0 2px;
-    font: 600 15px/20px var(--ui-font-nav);
+    font: 600 0.9375rem/1.33 var(--ui-font-nav);
     color: var(--ui-text-secondary);
 }
 .mobile-section-heading img {
@@ -1172,17 +1186,17 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    padding: 8px var(--mobile-content-inset) 24px;
+    padding: 0 var(--mobile-content-inset) 24px;
 }
 .mobile-detail h1 {
     margin: 0;
-    font: 600 20px/1.3 var(--ui-font-heading);
+    font: 600 1.25rem/1.3 var(--ui-font-heading);
     color: var(--ui-text-primary);
     overflow-wrap: anywhere;
 }
 .mobile-description {
     margin: 0;
-    font: 400 15px/1.55 var(--ui-font-body);
+    font: 400 0.9375rem/1.55 var(--ui-font-body);
     white-space: pre-wrap;
     color: var(--ui-text-secondary);
     overflow-wrap: anywhere;
@@ -1240,10 +1254,10 @@
         padding: 10px;
     }
     .mobile-sheet .card-title {
-        font-size: 14px;
+        font-size: 0.875rem;
     }
     .mobile-place-row .card-title {
-        font-size: 14px;
+        font-size: 0.875rem;
     }
 }
 

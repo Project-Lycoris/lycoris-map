@@ -61,7 +61,7 @@
     padding: 0 44px;
     text-align: center;
     outline: none;
-    font: 600 24px/1.3 var(--ui-font-heading);
+    font: 600 1.5rem/1.3 var(--ui-font-heading);
     color: var(--ui-brand-deep);
 }
 .account-close,
@@ -105,7 +105,7 @@
     gap: 6px;
     min-width: 0;
     color: var(--ui-text-secondary);
-    font: 600 14px/20px var(--ui-font-nav);
+    font: 600 0.875rem/1.43 var(--ui-font-nav);
 }
 .account-input-wrap {
     position: relative;
@@ -121,7 +121,7 @@
     padding: 12px 14px;
     background: var(--ui-input-surface);
     outline: none;
-    font: 400 16px/22px var(--ui-font-body);
+    font: 400 1rem/1.38 var(--ui-font-body);
     color: var(--ui-text-primary);
 }
 .account-input-wrap.has-toggle input {
@@ -153,7 +153,7 @@
 }
 .account-field input::placeholder {
     color: var(--ui-placeholder);
-    font-size: 15px;
+    font-size: 0.9375rem;
     opacity: 1;
 }
 .account-field input:disabled {
@@ -169,7 +169,7 @@
     flex-wrap: wrap;
     column-gap: 4px;
     margin: 12px 0 0;
-    font: 500 14px/20px var(--ui-font-nav);
+    font: 500 0.875rem/1.43 var(--ui-font-nav);
     color: var(--ui-text-secondary);
 }
 .auth-switch button {
@@ -193,7 +193,7 @@
     border: 0;
     border-radius: var(--ui-pill-radius);
     background: var(--ui-brand);
-    font: 600 16px/22px var(--ui-font-nav);
+    font: 600 1rem/1.38 var(--ui-font-nav);
     color: var(--ui-on-brand);
 }
 @media (hover: hover) {
@@ -222,7 +222,7 @@
 }
 .account-status {
     margin: 12px 0;
-    font: 500 14px/1.45 var(--ui-font-body);
+    font: 500 0.875rem/1.45 var(--ui-font-body);
     color: var(--ui-brand-deep);
     overflow-wrap: anywhere;
 }
@@ -261,7 +261,7 @@ body:has(.account-mobile) .mobile-sheet {
     left: 10px;
 }
 .account-mobile h2 {
-    font-size: 22px;
+    font-size: 1.375rem;
     line-height: 1.3;
 }
 .account-sheet-handle {
@@ -310,7 +310,7 @@ body:has(.account-mobile) .mobile-sheet {
 }
 .desktop-login-hint {
     margin: 0;
-    font: 400 13px/1.45 var(--ui-font-body);
+    font: 400 0.8125rem/1.45 var(--ui-font-body);
     color: var(--ui-text-secondary);
     overflow-wrap: break-word;
     text-align: left;
@@ -327,7 +327,7 @@ body:has(.account-mobile) .mobile-sheet {
     border-radius: var(--ui-control-radius);
     background: var(--ui-brand);
     color: var(--ui-on-brand);
-    font: 600 15px/20px var(--ui-font-nav);
+    font: 600 0.9375rem/1.33 var(--ui-font-nav);
 }
 .desktop-guest-account .desktop-login-button .figma-icon {
     filter: brightness(0) invert(1);
@@ -350,7 +350,7 @@ body:has(.account-mobile) .mobile-sheet {
     align-items: center;
     justify-content: center;
     overflow: hidden;
-    font: 600 13px/16px var(--ui-font-body);
+    font: 600 0.8125rem/1.23 var(--ui-font-body);
     color: var(--ui-on-brand);
     background: var(--ui-brand);
 }
@@ -385,7 +385,7 @@ body:has(.account-mobile) .mobile-sheet {
     align-items: center;
     min-height: 44px;
     margin: 4px 0 16px;
-    font: 600 15px/20px var(--ui-font-nav);
+    font: 600 0.9375rem/1.33 var(--ui-font-nav);
     color: var(--ui-brand-deep);
     text-decoration: underline;
     text-underline-offset: 3px;
@@ -416,12 +416,12 @@ body:has(.account-mobile) .mobile-sheet {
 }
 .profile-identity h3 {
     margin: 0;
-    font: 600 17px/1.3 var(--ui-font-heading);
+    font: 600 1.0625rem/1.3 var(--ui-font-heading);
     color: var(--ui-text-primary);
 }
 .profile-identity p {
     margin: 0;
-    font: 400 14px/1.4 var(--ui-font-body);
+    font: 400 0.875rem/1.4 var(--ui-font-body);
     color: var(--ui-text-muted);
 }
 .profile-options {
@@ -480,7 +480,7 @@ body:has(.account-mobile) .mobile-sheet {
 }
 .created-state {
     margin: 4px 12px 0;
-    font: 400 13px/18px var(--ui-font-body);
+    font: 400 0.8125rem/1.38 var(--ui-font-body);
     color: var(--ui-text-muted);
 }
 .account-mobile .created-places .mobile-place-row {
@@ -511,7 +511,7 @@ body:has(.account-mobile) .mobile-sheet {
     border-radius: var(--ui-control-radius);
     background: var(--ui-card-surface);
     color: var(--ui-brand-deep);
-    font: 600 14px/20px var(--ui-font-body);
+    font: 600 0.875rem/1.43 var(--ui-font-body);
     text-align: center;
 }
 .verification-send:disabled {

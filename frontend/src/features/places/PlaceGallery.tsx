@@ -32,88 +32,100 @@ export function PlaceGallery({ place, mobile }: { place: Marker; mobile: boolean
               })
             : ui.text('Photo of {title}', { title: place.title })
     return (
-        <div className="place-gallery">
-            <div className="place-gallery-stage">
-                <PlacePhoto
-                    key={`${place.id}:${photos[index]}`}
-                    className={mobile ? 'mobile-photo' : 'place-photo'}
-                    src={photos[index]!}
-                    alt={photoAlt}
-                />
-                <DesignButton
-                    className="place-photo-expand"
-                    aria-label={ui.text('View full-size photo')}
-                    onClick={() => setLightboxOpen(true)}
-                >
-                    <ExpandIcon size={18} />
-                </DesignButton>
-            </div>
-            {photos.length > 1 && (
-                <div className="place-gallery-controls" aria-label={ui.text('Photos')}>
-                    <DesignButton
-                        aria-label={ui.text('Previous photo')}
-                        disabled={index === 0}
-                        onClick={() => setSelected(index - 1)}
-                    >
-                        ‹
-                    </DesignButton>
-                    <span aria-live="polite">
-                        {index + 1} / {photos.length}
-                    </span>
-                    <DesignButton
-                        aria-label={ui.text('Next photo')}
-                        disabled={index === photos.length - 1}
-                        onClick={() => setSelected(index + 1)}
-                    >
-                        ›
-                    </DesignButton>
+        <Dialog.Root open={lightboxOpen} onOpenChange={setLightboxOpen}>
+            <div className="place-gallery">
+                <div className="place-gallery-stage">
+                    <PlacePhoto
+                        key={`${place.id}:${photos[index]}`}
+                        className={mobile ? 'mobile-photo' : 'place-photo'}
+                        src={photos[index]!}
+                        alt={photoAlt}
+                    />
+                    <Dialog.Trigger asChild>
+                        <DesignButton
+                            className="place-photo-expand"
+                            aria-label={ui.text('View full-size photo')}
+                        >
+                            <ExpandIcon size={18} />
+                        </DesignButton>
+                    </Dialog.Trigger>
                 </div>
-            )}
-            <Dialog.Root open={lightboxOpen} onOpenChange={setLightboxOpen}>
-                <Dialog.Portal>
-                    <Dialog.Overlay className="photo-lightbox-overlay" />
-                    <Dialog.Content
-                        className="photo-lightbox-dialog"
-                        lang={ui.language}
-                        aria-describedby={undefined}
-                        onEscapeKeyDown={(event) => event.stopPropagation()}
+                {photos.length > 1 && (
+                    <div
+                        className="place-gallery-controls"
+                        role="group"
+                        aria-label={ui.text('Photos')}
                     >
-                        <Dialog.Title className="sr-only">
-                            {ui.text('Full-size photo')}: {photoAlt}
-                        </Dialog.Title>
-                        <Dialog.Close asChild>
+                        <DesignButton
+                            aria-label={ui.text('Previous photo')}
+                            disabled={index === 0}
+                            onClick={() => setSelected(index - 1)}
+                        >
+                            ‹
+                        </DesignButton>
+                        <span aria-live="polite">
+                            {index + 1} / {photos.length}
+                        </span>
+                        <DesignButton
+                            aria-label={ui.text('Next photo')}
+                            disabled={index === photos.length - 1}
+                            onClick={() => setSelected(index + 1)}
+                        >
+                            ›
+                        </DesignButton>
+                    </div>
+                )}
+            </div>
+            <Dialog.Portal>
+                <Dialog.Overlay className="photo-lightbox-overlay" />
+                <Dialog.Content
+                    className="photo-lightbox-dialog"
+                    lang={ui.language}
+                    aria-describedby={undefined}
+                    onOpenAutoFocus={(event) => {
+                        event.preventDefault()
+                        const content = event.currentTarget as HTMLElement
+                        content
+                            .querySelector<HTMLElement>('.photo-lightbox-close')
+                            ?.focus({ preventScroll: true })
+                    }}
+                    onEscapeKeyDown={(event) => event.stopPropagation()}
+                >
+                    <Dialog.Title className="sr-only">
+                        {ui.text('Full-size photo')}: {photoAlt}
+                    </Dialog.Title>
+                    <Dialog.Close asChild>
+                        <DesignButton
+                            className="photo-lightbox-close"
+                            aria-label={ui.text('Close full-size photo')}
+                        >
+                            <CloseIcon size={24} />
+                        </DesignButton>
+                    </Dialog.Close>
+                    <img className="photo-lightbox-image" src={photos[index]!} alt={photoAlt} />
+                    {photos.length > 1 && (
+                        <div className="photo-lightbox-controls">
                             <DesignButton
-                                className="photo-lightbox-close"
-                                aria-label={ui.text('Close full-size photo')}
+                                aria-label={ui.text('Previous photo')}
+                                disabled={index === 0}
+                                onClick={() => setSelected(index - 1)}
                             >
-                                <CloseIcon size={24} />
+                                ‹
                             </DesignButton>
-                        </Dialog.Close>
-                        <img className="photo-lightbox-image" src={photos[index]!} alt={photoAlt} />
-                        {photos.length > 1 && (
-                            <div className="photo-lightbox-controls">
-                                <DesignButton
-                                    aria-label={ui.text('Previous photo')}
-                                    disabled={index === 0}
-                                    onClick={() => setSelected(index - 1)}
-                                >
-                                    ‹
-                                </DesignButton>
-                                <span aria-live="polite">
-                                    {index + 1} / {photos.length}
-                                </span>
-                                <DesignButton
-                                    aria-label={ui.text('Next photo')}
-                                    disabled={index === photos.length - 1}
-                                    onClick={() => setSelected(index + 1)}
-                                >
-                                    ›
-                                </DesignButton>
-                            </div>
-                        )}
-                    </Dialog.Content>
-                </Dialog.Portal>
-            </Dialog.Root>
-        </div>
+                            <span aria-live="polite">
+                                {index + 1} / {photos.length}
+                            </span>
+                            <DesignButton
+                                aria-label={ui.text('Next photo')}
+                                disabled={index === photos.length - 1}
+                                onClick={() => setSelected(index + 1)}
+                            >
+                                ›
+                            </DesignButton>
+                        </div>
+                    )}
+                </Dialog.Content>
+            </Dialog.Portal>
+        </Dialog.Root>
     )
 }

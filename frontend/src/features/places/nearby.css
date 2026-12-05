@@ -9,7 +9,7 @@
     margin: 0 2px;
     flex: none;
     color: var(--ui-text-secondary);
-    font: 600 15px/20px var(--ui-font-nav);
+    font: 600 0.9375rem/1.33 var(--ui-font-nav);
 }
 .nearby-result-scroll {
     min-height: 0;
@@ -43,7 +43,7 @@
     white-space: normal;
     overflow-wrap: anywhere;
     color: var(--ui-text-primary);
-    font: 600 17px/1.35 var(--ui-font-heading);
+    font: 600 1.0625rem/1.35 var(--ui-font-heading);
 }
 @media (hover: hover) {
     .nearby-place .nearby-place-title:hover {
@@ -84,5 +84,5 @@
     flex: none;
     margin: 4px 0 0;
     color: var(--ui-text-primary);
-    font: 600 22px/1.3 var(--ui-font-heading);
+    font: 600 1.375rem/1.3 var(--ui-font-heading);
 }

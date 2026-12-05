@@ -7,6 +7,7 @@ export function useLocationFix(onFound: (point: LatLng, automatic: boolean) => v
     const [pending, setPending] = useState(false)
     const [error, setError] = useState<string | null>(null)
     const [automaticError, setAutomaticError] = useState(false)
+    const [errorId, setErrorId] = useState(0)
     const generation = useRef(0)
     const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
     const initialRequest = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -39,6 +40,7 @@ export function useLocationFix(onFound: (point: LatLng, automatic: boolean) => v
             setPending(false)
             setError(message)
             setAutomaticError(automatic)
+            setErrorId((id) => id + 1)
         }
         // The initial browser permission prompt may legitimately stay open.
         // Let geolocation's own timeout begin after the user has answered it.
@@ -86,5 +88,5 @@ export function useLocationFix(onFound: (point: LatLng, automatic: boolean) => v
         void enableDeviceHeading()
         requestLocation(false)
     }, [requestLocation])
-    return { position, pending, error, automaticError, locate }
+    return { position, pending, error, automaticError, errorId, locate }
 }

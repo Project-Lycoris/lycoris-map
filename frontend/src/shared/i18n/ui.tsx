@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from 'react'
+import { createContext, useContext, useMemo, type ReactNode } from 'react'
 import type { Language } from './messages'
 import { useOptionalLanguage } from './LanguageProvider'
 
@@ -403,10 +403,13 @@ export function useUi() {
     const override = useContext(Context),
         base = useOptionalLanguage()
     const language = override ?? base?.language ?? 'en'
-    return {
-        language,
-        text: (key: UiKey, values?: Record<string, string | number>) =>
-            localize(language, key, values),
-        message: (value: string | null | undefined) => (value ? localize(language, value) : ''),
-    }
+    return useMemo(
+        () => ({
+            language,
+            text: (key: UiKey, values?: Record<string, string | number>) =>
+                localize(language, key, values),
+            message: (value: string | null | undefined) => (value ? localize(language, value) : ''),
+        }),
+        [language],
+    )
 }
