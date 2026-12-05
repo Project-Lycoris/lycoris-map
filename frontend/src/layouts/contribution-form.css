@@ -1,601 +1,390 @@
-.contribution-form {
-    position: relative;
-    height: 100%;
-    min-height: 748px;
-}
-.contribution-form h1 {
-    position: absolute;
-    left: 16px;
-    top: 26px;
-    margin: 0;
-    color: black;
-    font: 400 32px/20px var(--ui-font-heading);
-    letter-spacing: 0.1px;
-}
-.desktop-panel .contribution-form h1 {
-    left: 16px;
-}
-.contribution-close {
-    position: absolute;
-    left: 280px;
-    top: 24px;
-    width: 24px;
-    height: 24px;
-}
-.contribution-label {
-    position: absolute;
-    left: 16px;
-    height: 20px;
-    color: var(--ui-brand-deep);
-    font: 500 20px/20px var(--ui-font-nav);
-    letter-spacing: 0.1px;
-}
-.title-label {
-    top: 80px;
-}
-.category-label {
-    top: 160px;
-}
-.description-label {
-    top: 226px;
-}
-.upload-label {
-    top: 598px;
-}
-.contribution-input {
-    box-sizing: border-box;
-    border: 3px solid rgba(221, 165, 196, 0.31);
-    border-radius: 71px;
-    background: rgba(255, 255, 255, 0.38);
-    box-shadow: 1px 9px 35.5px rgba(236, 167, 206, 0.31);
-    padding: 0 16px;
-    height: 44px;
-    color: black;
-    font: 400 17px/20px var(--ui-font-body);
-}
-.desktop-panel .contribution-input:focus {
-    border-color: var(--ui-brand);
-    outline: 2px solid var(--ui-brand);
-    outline-offset: -1px;
-}
-.contribution-title,
-.contribution-description {
-    position: absolute;
-    left: 16px;
-    width: 280px;
-}
-.contribution-title {
-    top: 108px;
-}
-.contribution-description {
-    top: 254px;
-    height: 176px;
-    border-radius: 24px;
-    padding: 12px 16px;
-    resize: none;
-}
-.contribution-categories {
-    position: absolute;
-    left: 16px;
-    top: 188px;
-    display: flex;
-    gap: 16px;
-}
-.contribution-categories .design-button {
-    width: 30px;
-    height: 30px;
-    border-radius: 50%;
-}
-.contribution-categories [aria-checked='true'] {
-    outline: 2px solid var(--ui-brand);
-    outline-offset: 3px;
-}
-.contribution-time {
-    position: absolute;
-    left: 16px;
-}
-.contribution-time .contribution-label {
-    left: 0;
-    top: 0;
-}
-.opening-time {
-    top: 438px;
-}
-.closing-time {
-    top: 518px;
-}
-.time-inputs {
-    display: flex;
-    margin-top: 28px;
-}
-.time-part {
-    display: flex;
-}
-.time-part input {
-    width: 132px;
-}
-.time-colon {
-    width: 12px;
-    height: 44px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: black;
-    font: 500 20px/20px var(--ui-font-nav);
-    letter-spacing: 0.1px;
-}
-.contribution-form .contribution-action {
-    position: absolute;
-    width: 144px;
-    height: 44px;
-    border: 1px solid var(--ui-brand);
-    border-radius: 71px;
-    color: var(--ui-brand);
-    font: 500 20px/20px var(--ui-font-logo);
-    letter-spacing: 0.1px;
-}
-.contribution-form .contribution-action span,
-.contribution-form .contribution-action img {
-    position: absolute;
-}
-.contribution-form .contribution-upload {
-    left: 17px;
-    top: 628px;
-    background: var(--ui-brand-blush);
-}
-.contribution-form .contribution-upload span {
-    left: 24px;
-    top: 12px;
-}
-.contribution-form .contribution-upload img {
-    left: 96px;
-    top: 10px;
-}
-.contribution-form .contribution-submit {
-    left: 170px;
-    bottom: 16px;
-    background: #d0bcff;
-}
-.contribution-form .contribution-submit span {
-    left: 22px;
-    top: 11px;
-}
-.contribution-form .contribution-submit img {
-    left: 101px;
-    top: 9px;
-}
-.contribution-form-mobile {
-    min-height: 758px;
-    margin-top: -24px;
-}
-.contribution-form-mobile h1 {
-    left: 17px;
-    top: 29px;
-    font: 500 28px/20px var(--ui-font-logo);
-}
-.contribution-form-mobile .contribution-close {
-    left: auto;
-    right: 21px;
-    top: 25px;
-}
-.contribution-form-mobile .contribution-label {
-    font-size: 16px;
-}
-.contribution-form-mobile .title-label {
-    top: 68px;
-    left: 17px;
-    color: var(--ui-brand);
-}
-.contribution-form-mobile .category-label {
-    top: 146px;
-    left: 16px;
-}
-.contribution-form-mobile .description-label {
-    top: 214px;
-    left: 17px;
-}
-.contribution-form-mobile .contribution-input {
-    background: white;
-    border: 0;
-    box-shadow: none;
-}
-.contribution-form-mobile .contribution-title {
-    top: 92px;
-    height: 43px;
-    left: 8px;
-    width: calc(100% - 16px);
-    padding: 0 12px;
-    border-radius: 22px;
-    font: 510 16px/19px var(--ui-font-body);
-    letter-spacing: -0.5px;
-}
-.contribution-title::placeholder {
-    color: #63636a;
-    opacity: 1;
-}
-.contribution-form-mobile .contribution-categories {
-    top: 173px;
-    left: 17px;
-}
-.contribution-form-mobile .contribution-description {
-    top: 240px;
-    left: 11px;
-    width: calc(100% - 27px);
-    height: 200px;
-}
-.contribution-form-mobile .opening-time {
-    top: 446px;
-    left: 18px;
-}
-.contribution-form-mobile .closing-time {
-    top: 527px;
-    left: 17px;
-}
-.contribution-form-mobile .opening-time .contribution-label {
-    left: 2px;
-}
-.contribution-form-mobile .closing-time .contribution-label {
-    left: 3px;
-}
-.contribution-form-mobile .time-inputs {
-    margin-top: 26px;
-}
-.contribution-form-mobile .time-colon {
-    width: 20px;
-}
-.contribution-form-mobile .upload-label {
-    top: 608px;
-    left: 20px;
-}
-.contribution-form-mobile .contribution-upload {
-    top: 638px;
-    left: 18px;
-}
-.contribution-form-mobile .contribution-submit {
-    left: auto;
-    right: 10px;
-    top: 702px;
-    bottom: auto;
-}
+/* Contribution form — clean accessible flow layout (dead Figma coordinates removed). */
 
-.contribution-form h1:focus {
-    outline: none;
-}
-.contribution-categories .badge-nursing {
-    background: #fea90c;
-}
-.contribution-categories .badge-medical {
-    background: #1fbc00;
-}
-.contribution-form-live {
-    display: flex;
-    flex-direction: column;
-    height: auto;
-    min-height: max(748px, 100%);
-    padding: 686px 16px 16px;
-}
-.contribution-form-live .contribution-submit {
-    position: static;
-    align-self: flex-end;
-    flex: none;
-    margin-top: auto;
-    margin-right: -10px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 14px;
-}
-.contribution-form-live .contribution-submit span,
-.contribution-form-live .contribution-submit img {
-    position: static;
-}
-.contribution-form-live .contribution-submit img {
-    width: 24px;
-    height: 24px;
-}
-.contribution-feedback {
-    font: 400 14px/20px var(--ui-font-body);
-    color: var(--ui-brand-deep);
-    overflow-wrap: anywhere;
-}
-.contribution-feedback p {
-    margin: 0 0 11px;
-}
-.contribution-feedback p:empty {
-    display: none;
-}
-.contribution-feedback .design-button {
-    font: inherit;
-    text-decoration: underline;
-}
-.contribution-custom-category {
-    align-self: center;
-    font: 500 16px/20px var(--ui-font-nav);
-    color: var(--ui-brand);
-}
-.contribution-form-mobile.contribution-form-live {
-    min-height: 758px;
-    padding: 702px 11px 12px;
-}
-.contribution-form-mobile.contribution-form-live .contribution-submit {
-    margin-right: 0;
-}
-.contribution-form-live :is(input, textarea):disabled {
-    opacity: 1;
-}
-.mobile-sheet.mobile-contribution {
-    /* Visible-window height from the shared snapshot. The shell already grows
-       by the keyboard pan, so the sheet must not add it again. */
-    height: calc(var(--map-viewport-height, 100dvh) - 46px);
-    max-height: calc(var(--map-viewport-height, 100dvh) - 46px);
-    bottom: 0;
-}
-.mobile-contribution .sheet-scroll {
-    scroll-padding: 16px;
-}
-@media (max-height: 480px) {
-    .mobile-sheet.mobile-contribution {
-        max-height: calc(var(--map-viewport-height, 100dvh) - 8px);
-    }
-}
-
-/* Keep the reference form's spacing; the venue row only appears for toilets. */
-.contribution-venue {
-    position: absolute;
-    top: 226px;
-    left: 16px;
-    width: 280px;
-}
-.contribution-venue .contribution-label {
-    position: static;
-    display: block;
-}
-.contribution-venue select {
-    width: 100%;
-    margin-top: 8px;
-}
-.has-venue.contribution-form {
-    min-height: 828px;
-}
-.has-venue .description-label {
-    top: 306px;
-}
-.has-venue .contribution-description {
-    top: 334px;
-}
-.has-venue .opening-time {
-    top: 518px;
-}
-.has-venue .closing-time {
-    top: 598px;
-}
-.has-venue .upload-label {
-    top: 678px;
-}
-.has-venue .contribution-upload {
-    top: 708px;
-}
-.has-venue.contribution-form-live {
-    padding-top: 766px;
-    min-height: max(828px, 100%);
-}
-.has-venue.contribution-form-mobile {
-    min-height: 838px;
-}
-.has-venue.contribution-form-mobile:not(.contribution-form-live) .contribution-submit {
-    top: 782px;
-}
-.has-venue.contribution-form-mobile .contribution-venue {
-    top: 214px;
-    left: 11px;
-    right: 11px;
-    width: auto;
-}
-.has-venue.contribution-form-mobile .description-label {
-    top: 294px;
-}
-.has-venue.contribution-form-mobile .contribution-description {
-    top: 320px;
-}
-.has-venue.contribution-form-mobile .opening-time {
-    top: 526px;
-}
-.has-venue.contribution-form-mobile .closing-time {
-    top: 607px;
-}
-.has-venue.contribution-form-mobile .upload-label {
-    top: 688px;
-}
-.has-venue.contribution-form-mobile .contribution-upload {
-    top: 718px;
-}
-.has-venue.contribution-form-mobile.contribution-form-live {
-    padding-top: 782px;
-    min-height: 838px;
-}
-
-/* Added optional fields use the same controls in normal flow, at every viewport size. */
 .contribution-form.contribution-form-flow {
     display: flex;
     flex-direction: column;
-    gap: 11px;
+    gap: 16px;
     min-height: 0;
     height: auto;
-    padding: 22px 16px;
+    padding: 16px 16px 24px;
+    color: var(--ui-text-primary);
 }
 .contribution-form.contribution-form-flow.contribution-form-mobile {
-    padding: 16px 11px 22px;
+    padding: 8px var(--mobile-content-inset) calc(28px + env(safe-area-inset-bottom, 0px));
 }
-.contribution-form-flow
-    :is(
-        h1,
-        .contribution-label,
-        .contribution-input,
-        .contribution-categories,
-        .contribution-venue,
-        .contribution-time,
-        .contribution-upload,
-        .contribution-submit
-    ) {
-    position: static;
-    inset: auto;
-    margin: 0;
-    width: auto;
-    max-width: 100%;
-    flex-shrink: 0;
-}
-.contribution-form-flow h1 {
-    padding-right: 35px;
-}
-.contribution-form-flow
-    :is(.contribution-title, .contribution-description, .contribution-hours-note) {
-    width: 100%;
-    box-sizing: border-box;
-}
-.contribution-form-flow .contribution-description {
-    height: 120px;
-}
-.contribution-form-flow .contribution-hours-note {
-    height: 82px;
-    padding: 11px;
-    resize: vertical;
-}
-.contribution-form-flow .contribution-time {
+.contribution-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    height: auto;
-    gap: 11px;
+    gap: 8px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--ui-border-subtle);
 }
-.contribution-form-flow .time-inputs {
-    position: static;
+.contribution-header h1 {
+    margin: 0;
+    font: 600 21px/1.3 var(--ui-font-heading);
+    color: var(--ui-text-primary);
+    outline: none;
 }
-.contribution-form-flow .contribution-categories {
+.contribution-header h1:focus {
+    outline: none;
+    box-shadow: none;
+}
+.contribution-close {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ui-text-secondary);
+    flex: none;
+}
+@media (hover: hover) {
+    .contribution-close:hover {
+        background: var(--ui-card-hover);
+        color: var(--ui-text-primary);
+    }
+}
+.contribution-drafts-link {
+    align-self: flex-start;
+    min-height: 36px;
+    padding: 4px 12px;
+    border-radius: var(--ui-pill-radius);
+    border: 1px solid var(--ui-border-subtle);
+    background: var(--ui-card-surface);
+    color: var(--ui-brand-deep);
+    font: 500 13px/18px var(--ui-font-body);
+}
+@media (hover: hover) {
+    .contribution-drafts-link:hover {
+        background: var(--ui-card-hover);
+        border-color: var(--ui-border-strong);
+    }
+}
+.contribution-field-group {
     display: flex;
-    height: auto;
-    gap: 11px;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 6px;
+}
+.contribution-label {
+    color: var(--ui-text-secondary);
+    font: 600 14px/20px var(--ui-font-body);
+}
+.contribution-required {
+    color: var(--ui-danger);
+    font-weight: 700;
+}
+.contribution-input {
+    width: 100%;
+    box-sizing: border-box;
+    min-height: 46px;
+    padding: 10px 14px;
+    border: 1.5px solid var(--ui-border-strong);
+    border-radius: var(--ui-control-radius);
+    background: var(--ui-input-surface);
+    color: var(--ui-text-primary);
+    font: 400 15px/22px var(--ui-font-body);
+    outline: none;
+}
+.contribution-input::placeholder {
+    color: var(--ui-placeholder);
+    opacity: 1;
+}
+.contribution-input:focus {
+    border-color: var(--ui-focus-ring);
+    outline: 3px solid var(--ui-focus-ring);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 5px var(--ui-focus-halo);
+}
+.contribution-input:disabled {
+    opacity: 0.65;
+}
+.contribution-description {
+    min-height: 108px;
+    resize: vertical;
+}
+.contribution-hours-note {
+    min-height: 76px;
+    resize: vertical;
+}
+.contribution-categories {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
 }
 .contribution-type {
     display: flex;
     flex-direction: column;
-    align-items: center;
     gap: 6px;
 }
-.contribution-type > button {
-    position: relative;
+.contribution-type-toggle {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 50px;
+    padding: 8px 12px;
+    border: 1.5px solid var(--ui-border-subtle);
+    border-radius: var(--ui-control-radius);
+    background: var(--ui-card-surface);
+    color: var(--ui-text-primary);
+    font: 500 15px/20px var(--ui-font-body);
+    text-align: left;
+}
+.contribution-type-toggle[aria-checked='true'] {
+    border-color: var(--ui-brand);
+    background: var(--ui-selected);
+    font-weight: 600;
+}
+.contribution-type-label {
+    flex: 1;
+    min-width: 0;
 }
 .contribution-type .type-order {
-    font: 500 12px/16px var(--ui-font-body);
-    position: absolute;
-    right: 2px;
-    top: 2px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: var(--ui-pill-radius);
+    background: var(--ui-brand);
+    color: var(--ui-on-brand);
+    font: 700 12px/16px var(--ui-font-body);
 }
 .contribution-type .primary-type {
-    width: auto;
-    height: auto;
-    font: 400 12px/18px var(--ui-font-body);
-    padding: 3px 6px;
+    align-self: flex-end;
+    min-height: 36px;
+    padding: 4px 12px;
+    border-radius: var(--ui-pill-radius);
+    border: 1px solid var(--ui-border-subtle);
+    background: var(--ui-surface-secondary);
+    color: var(--ui-brand-deep);
+    font: 500 13px/18px var(--ui-font-body);
+}
+.contribution-type .primary-type:disabled {
+    opacity: 0.7;
+}
+.contribution-custom-category {
+    display: inline-flex;
+    align-self: flex-start;
+    padding: 4px 10px;
+    border-radius: var(--ui-pill-radius);
+    background: var(--ui-surface-secondary);
+    color: var(--ui-text-secondary);
+    font-size: 13px;
 }
 .contribution-help {
     margin: 0;
-    font: 400 13px/20px var(--ui-font-body);
-    color: var(--ui-brand-deep);
+    font: 400 13px/1.45 var(--ui-font-body);
+    color: var(--ui-text-muted);
 }
-.contribution-form-flow .contribution-submit {
-    margin-top: 11px;
+.contribution-hours-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
 }
-.contribution-form-flow .contribution-upload {
-    align-self: flex-start;
+.hours-preset-button {
+    min-height: 38px;
+    padding: 6px 12px;
+    border-radius: var(--ui-pill-radius);
+    border: 1px solid var(--ui-border-strong);
+    background: var(--ui-card-surface);
+    color: var(--ui-text-primary);
+    font: 500 13px/18px var(--ui-font-body);
+}
+.hours-preset-button[aria-pressed='true'] {
+    background: var(--ui-brand);
+    border-color: var(--ui-brand);
+    color: var(--ui-on-brand);
+}
+.contribution-times-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+.contribution-time {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.time-inputs {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 12px minmax(0, 1fr);
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+}
+.time-part {
+    display: contents;
+}
+.time-part input {
+    width: 100%;
+    min-width: 0;
+    text-align: center;
+    padding: 8px 6px;
+}
+.time-colon {
+    text-align: center;
+    font-weight: 700;
+    color: var(--ui-text-secondary);
 }
 
+.contribution-action {
+    min-height: 46px;
+    padding: 8px 18px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    border-radius: var(--ui-control-radius);
+    font: 600 15px/20px var(--ui-font-body);
+}
+.contribution-upload {
+    align-self: flex-start;
+    border: 1.5px solid var(--ui-border-strong);
+    background: var(--ui-card-surface);
+    color: var(--ui-brand-deep);
+}
+@media (hover: hover) {
+    .contribution-upload:not(:disabled):hover {
+        background: var(--ui-card-hover);
+        border-color: var(--ui-brand);
+    }
+}
+.contribution-submit {
+    width: 100%;
+    border: 1.5px solid var(--ui-brand);
+    background: var(--ui-brand);
+    color: var(--ui-on-brand);
+}
+.contribution-submit .figma-icon {
+    filter: brightness(0) invert(1);
+}
+:root[data-theme='dark'] .contribution-submit .figma-icon {
+    filter: brightness(0);
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme='light']) .contribution-submit .figma-icon {
+        filter: brightness(0);
+    }
+}
+@media (hover: hover) {
+    .contribution-submit:not(:disabled):not([aria-disabled='true']):hover {
+        background: var(--ui-brand-hover);
+        border-color: var(--ui-brand-hover);
+    }
+}
+.contribution-feedback {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.contribution-feedback p {
+    margin: 0;
+    font: 400 14px/1.45 var(--ui-font-body);
+}
+.contribution-hint {
+    color: var(--ui-text-muted);
+}
+.contribution-status {
+    color: var(--ui-brand-deep);
+    font-weight: 500;
+}
+.contribution-error {
+    color: var(--ui-danger);
+    font-weight: 600;
+}
+.contribution-photo-name {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px;
+    border: 1px solid var(--ui-border-subtle);
+    border-radius: 12px;
+    background: var(--ui-card-surface);
+}
+.contribution-photo-thumb {
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
+    object-fit: cover;
+    flex: none;
+    border: 1px solid var(--ui-border-subtle);
+}
+.contribution-photo-label {
+    flex: 1;
+    min-width: 0;
+    font: 400 13px/18px var(--ui-font-body);
+    overflow-wrap: anywhere;
+}
+.contribution-photo-remove {
+    flex: 0 0 auto;
+    min-height: 40px;
+    padding: 6px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--ui-border-subtle);
+    background: var(--ui-surface-secondary);
+    color: var(--ui-danger);
+    font: 600 13px/18px var(--ui-font-body);
+}
+.contribution-resend {
+    align-self: flex-start;
+    min-height: 44px;
+    padding: 8px 16px;
+    border-radius: var(--ui-control-radius);
+    border: 1.5px solid var(--ui-brand);
+    background: var(--ui-card-surface);
+    color: var(--ui-brand-deep);
+    font: 600 14px/20px var(--ui-font-body);
+}
+
+/* Draft list inside My Places */
 .draft-list {
     display: grid;
-    gap: 11px;
-    margin-bottom: 22px;
+    gap: 10px;
+    margin-bottom: 20px;
 }
 .draft-list h3,
 .draft-list p {
     margin: 0;
 }
+.draft-list h3 {
+    font: 600 16px/22px var(--ui-font-heading);
+    color: var(--ui-text-primary);
+}
 .draft-list p {
     font: 400 14px/20px var(--ui-font-body);
-    color: var(--ui-brand-deep);
+    color: var(--ui-text-muted);
 }
 .draft-row {
     display: flex;
     align-items: center;
-    gap: 11px;
-    padding: 11px;
-    background: rgba(255, 255, 255, 0.7);
-    border-radius: 16px;
+    gap: 10px;
+    padding: 12px;
+    border: 1px solid var(--ui-border-subtle);
+    background: var(--ui-card-surface);
+    border-radius: 14px;
 }
 .draft-row > span {
     flex: 1;
     min-width: 0;
     overflow-wrap: anywhere;
+    color: var(--ui-text-primary);
 }
 .draft-list button {
-    padding: 8px 11px;
-    border-radius: 16px;
-    background: #eee3fc;
-    color: #594463;
+    min-height: 40px;
+    padding: 6px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--ui-border-subtle);
+    background: var(--ui-surface-secondary);
+    color: var(--ui-brand-deep);
+    font: 500 13px/18px var(--ui-font-body);
 }
-.contribution-form-flow .contribution-action :is(span, img) {
-    position: static;
-    inset: auto;
-}
-.contribution-form-flow .contribution-time {
-    flex-direction: column;
-    align-items: stretch;
-}
-.contribution-form-flow .time-inputs {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 12px minmax(0, 1fr);
-    width: 100%;
-    margin: 0;
-}
-.contribution-form-flow .time-part {
-    display: contents;
-}
-.contribution-form-flow .time-part input {
-    width: 100%;
-    min-width: 0;
-    text-align: center;
-    padding: 0 10px;
-}
-.contribution-form-flow .time-colon {
-    width: 12px;
-}
-.contribution-form-flow .contribution-hours-note {
-    border-radius: 24px;
-}
-.contribution-form-flow.contribution-form-mobile {
-    margin-top: 0;
-}
-.contribution-form-flow .contribution-submit {
-    align-self: flex-end;
-}
-.contribution-form-flow .contribution-photo-name {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    overflow-wrap: anywhere;
-}
-.contribution-form-flow .contribution-photo-name button {
-    flex: 0 0 auto;
-    padding: 5px 8px;
-}
-.contribution-form-flow .contribution-action {
-    width: 144px;
-}
-.contribution-form-flow .contribution-venue select {
-    width: 100%;
-}
-
 .draft-row time {
     display: block;
     font-size: 12px;
-    color: var(--ui-brand-deep);
+    color: var(--ui-text-muted);
     margin-top: 4px;
 }

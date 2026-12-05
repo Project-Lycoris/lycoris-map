@@ -2,6 +2,7 @@ import { SettingsRows } from '@/features/preferences/Settings'
 import { useUi } from '@/shared/i18n/ui'
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { FigmaIcon } from '@/shared/ui/figma-icon'
+import { CloseIcon, ContrastIcon, GlobeIcon } from '@/shared/ui/icons'
 import { PlaceMeta, PlaceSummary, ShareButton } from './DesktopPanel'
 import { CategoryBadge, DesignButton, IconButton, NearbyCards, SearchField } from './primitives'
 import type { VoiceSearchState } from '@/shared/ui/design-primitives'
@@ -42,6 +43,9 @@ export function MobileSheet({
     openBookmarks,
     showBookmarks,
     editPlace,
+    onToggleLanguage,
+    highContrast = false,
+    onToggleHighContrast,
 }: {
     snap: Snap
     setSnap: (value: Snap) => void
@@ -70,6 +74,9 @@ export function MobileSheet({
     openBookmarks?: (() => void) | undefined
     showBookmarks: boolean
     editPlace?: (() => void) | undefined
+    onToggleLanguage?: (() => void) | undefined
+    highContrast?: boolean
+    onToggleHighContrast?: (() => void) | undefined
 }) {
     const ui = useUi()
     const hasPlaceResults = browse?.mode === 'search' || browse?.mode === 'cluster'
@@ -93,8 +100,6 @@ export function MobileSheet({
             if (!natural) return
             const safeArea = parseFloat(getComputedStyle(scroll).paddingBottom) || 0
             const onHeight = liveDetail ? onDetailHeight : onMenuHeight
-            // The voice body is absolutely placed inside the reserved body area,
-            // so a long transcript grows the menu to fit instead of being cut off.
             const voiceBottom = voiceBody
                 ? voiceBody.getBoundingClientRect().bottom - bounds.top
                 : 0
@@ -106,8 +111,6 @@ export function MobileSheet({
             )
             const cards = nearby?.getBoundingClientRect()
             if (cards?.height) {
-                // The middle stop shows every nearby card and the same bottom
-                // inset as the full menu, including the device's safe area.
                 const inset = parseFloat(getComputedStyle(content).paddingBottom) || 22
                 onNearbyHeight(Math.ceil(cards.bottom - bounds.top + inset + safeArea))
             }
@@ -120,9 +123,6 @@ export function MobileSheet({
         if (voiceBody) observer.observe(voiceBody)
         return () => observer.disconnect()
     }, [liveDetail, mainMenu, voice, onDetailHeight, onMenuHeight, onNearbyHeight])
-    // Keep the focused field visible while the visual viewport moves for the
-    // keyboard. The shell owns the sizing: it grows by the keyboard pan, so the
-    // sheet does not recompute any height or subtract the pan here.
     useEffect(() => {
         const element = sheet.current
         if (!composing || !element) return
@@ -200,7 +200,9 @@ export function MobileSheet({
                               ? 'Close contribution panel'
                               : detail
                                 ? 'Close details'
-                                : ui.text('Change panel height ({snap})', { snap }),
+                                : ui.text('Change panel height ({snap})', {
+                                      snap: ui.text(snap),
+                                  }),
                     ) ?? undefined
                 }
                 aria-expanded={expandedPanel || snap !== 'collapsed'}
@@ -229,12 +231,13 @@ export function MobileSheet({
                 <span />
             </DesignButton>
             {(secondary || detail) && (
-                <IconButton
+                <DesignButton
                     className="mobile-sheet-close"
-                    icon="close"
-                    label="Close panel"
+                    aria-label={ui.text('Close panel')}
                     onClick={close}
-                />
+                >
+                    <CloseIcon size={20} />
+                </DesignButton>
             )}
             <div
                 className="sheet-scroll"
@@ -293,27 +296,57 @@ export function MobileSheet({
                     <div
                         className={`mobile-search-content ${hasPlaceResults ? 'has-place-results' : ''}`}
                     >
-                        <div className="mobile-logo">{ui.text('Lycoris Maps')}</div>
-                        <SearchField
-                            mobile
-                            value={search}
-                            onChange={setSearch}
-                            onVoiceStart={onMic}
-                            onVoiceChange={onVoiceChange}
-                        />
-                        {!sample ? (
-                            <AccountEntry mobile />
-                        ) : (
-                            <DesignButton
-                                className="mobile-avatar"
-                                available={false}
-                                aria-label={ui.text('Account')}
-                            >
-                                AA
-                            </DesignButton>
-                        )}
+                        <div className="mobile-brand-row">
+                            <div className="mobile-logo">{ui.text('Lycoris Maps')}</div>
+                            {(onToggleLanguage || onToggleHighContrast) && (
+                                <div className="mobile-quick-utilities">
+                                    {onToggleLanguage && (
+                                        <DesignButton
+                                            className="quick-utility-pill"
+                                            aria-label={`${ui.text('Switch language')}: ${ui.language === 'zh' ? 'EN' : '中文'}`}
+                                            onClick={onToggleLanguage}
+                                        >
+                                            <GlobeIcon size={15} />
+                                            <span>{ui.language === 'zh' ? 'EN' : '中文'}</span>
+                                        </DesignButton>
+                                    )}
+                                    {onToggleHighContrast && (
+                                        <DesignButton
+                                            className="quick-utility-pill"
+                                            aria-label={ui.text('High contrast mode')}
+                                            aria-pressed={highContrast}
+                                            onClick={onToggleHighContrast}
+                                        >
+                                            <ContrastIcon size={15} />
+                                        </DesignButton>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+                        <div className="mobile-search-row">
+                            <SearchField
+                                inputId="mobile-search-input"
+                                mobile
+                                value={search}
+                                onChange={setSearch}
+                                onVoiceStart={onMic}
+                                onVoiceChange={onVoiceChange}
+                            />
+                            {!sample ? (
+                                <AccountEntry mobile />
+                            ) : (
+                                <DesignButton
+                                    className="mobile-avatar"
+                                    available={false}
+                                    aria-label={ui.text('Account')}
+                                >
+                                    AA
+                                </DesignButton>
+                            )}
+                        </div>
                         {voice ? null : browse && hasPlaceResults && selectPlace ? (
                             <div
+                                className="mobile-results-slot"
                                 inert={snap === 'collapsed'}
                                 aria-hidden={snap === 'collapsed' || undefined}
                             >
@@ -321,6 +354,7 @@ export function MobileSheet({
                             </div>
                         ) : (
                             <div
+                                className="mobile-nearby-section"
                                 inert={snap === 'collapsed'}
                                 aria-hidden={snap === 'collapsed' || undefined}
                             >
@@ -329,9 +363,13 @@ export function MobileSheet({
                             </div>
                         )}
                         {!hasPlaceResults && !voice && (
-                            <div inert={snap !== 'full'} aria-hidden={snap !== 'full' || undefined}>
+                            <div
+                                className="mobile-extra-sections"
+                                inert={snap !== 'full'}
+                                aria-hidden={snap !== 'full' || undefined}
+                            >
                                 {showBookmarks && (
-                                    <>
+                                    <div className="mobile-section-block">
                                         <DesignButton
                                             className="mobile-section-heading mobile-bookmarks-heading"
                                             available={!!openBookmarks}
@@ -365,12 +403,14 @@ export function MobileSheet({
                                                 ))}
                                             </div>
                                         )}
-                                    </>
+                                    </div>
                                 )}
-                                <h2 className="mobile-section-heading mobile-settings-heading">
-                                    <span>{ui.text('Settings')}</span>
-                                </h2>
-                                <SettingsRows mobile />
+                                <div className="mobile-section-block">
+                                    <h2 className="mobile-section-heading mobile-settings-heading">
+                                        <span>{ui.text('Settings')}</span>
+                                    </h2>
+                                    <SettingsRows mobile />
+                                </div>
                             </div>
                         )}
                     </div>

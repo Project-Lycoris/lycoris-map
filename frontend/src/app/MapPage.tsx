@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 import { MapShell } from '@/layouts/MapShell'
 import { usePlaceBrowse } from '@/features/places/usePlaceBrowse'
@@ -19,6 +19,11 @@ export function MapPage() {
         navigate = useNavigate()
     const accountFlow = useAccountFlow()
     const previousScope = useRef(session.scope)
+    const [sessionNotice, setSessionNotice] = useState<string | null>(null)
+    useEffect(() => {
+        if (session.expired) setSessionNotice('Your session expired. Please log in again.')
+        else if (session.user) setSessionNotice(null)
+    }, [session.expired, session.user])
     const params = new URLSearchParams(route.search)
     const { language, userSelected } = useLanguage()
     useEffect(() => {
@@ -80,7 +85,12 @@ export function MapPage() {
             : undefined
     return (
         <UiLanguage language={language}>
-            <MapShell browse={browse} sharedTarget={sharedTarget} />
+            <MapShell
+                browse={browse}
+                sharedTarget={sharedTarget}
+                sessionNotice={sessionNotice}
+                onDismissSessionNotice={() => setSessionNotice(null)}
+            />
             {accountFlow?.view && (
                 <AppErrorBoundary>
                     <Suspense fallback={null}>

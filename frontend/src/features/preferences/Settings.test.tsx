@@ -41,7 +41,7 @@ it.each([false, true])(
     'saves a choice in place, closes the popover and returns focus (mobile=%s)',
     async (mobile) => {
         const user = setup(mobile)
-        await user.click(screen.getByRole('button', { name: 'Searching Type Toilet' }))
+        await user.click(screen.getByRole('button', { name: 'Searching Type Accessible Toilets' }))
         const popup = screen.getByRole('dialog', { name: 'Category' })
         expect(within(popup).getByRole('radio', { name: 'Accessible Toilets' })).toHaveFocus()
         await user.click(within(popup).getByRole('radio', { name: 'Nursing Rooms' }))
@@ -55,7 +55,7 @@ it.each([false, true])(
 )
 it('allows keyboard choices and closes only the popover on Escape', async () => {
     const user = setup()
-    await user.click(screen.getByRole('button', { name: 'Searching Type Toilet' }))
+    await user.click(screen.getByRole('button', { name: 'Searching Type Accessible Toilets' }))
     await user.keyboard('{ArrowDown}')
     expect(screen.getByRole('radio', { name: 'Nursing Rooms' })).toHaveFocus()
     expect(screen.getByRole('radio', { name: 'Nursing Rooms' })).toBeChecked()

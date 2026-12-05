@@ -5,8 +5,15 @@ import { useOptionalLanguage } from '@/shared/i18n/LanguageProvider'
 import { useUi } from '@/shared/i18n/ui'
 import { DesignButton } from '@/shared/ui/design-primitives'
 import { FigmaIcon } from '@/shared/ui/figma-icon'
+import { CheckIcon } from '@/shared/ui/icons'
 import type { Panel } from '@/layouts/types'
-import { rangeLabel, searchCategories, usePreferences } from './PreferencesProvider'
+import {
+    rangeLabel,
+    searchCategories,
+    usePreferences,
+    type TextScalePreference,
+    type ThemePreference,
+} from './PreferencesProvider'
 import { MapSourceOptions } from '@/features/map/MapSourcePicker'
 import { mapSourceNames } from '@/features/map/mapSources'
 import { Button } from '@/shared/ui/button'
@@ -19,6 +26,7 @@ export const settingsTitles = {
     range: 'Range',
     category: 'Category',
     source: 'Map Source',
+    display: 'Display & Accessibility',
     about: 'About',
     settings: 'Settings',
 } as const
@@ -27,10 +35,17 @@ export function isSettingsPanel(panel: Panel): panel is SettingsPanel {
     return panel in settingsTitles
 }
 const categoryNames = {
-    accessible_toilet: 'Toilet',
+    accessible_toilet: 'Accessible Toilets',
     baby_room: 'Nursing Rooms',
     friendly_clinic: 'Medical Institutions',
 } as const
+
+const themeNames: Record<ThemePreference, string> = {
+    system: 'Follow system',
+    light: 'Light',
+    dark: 'Dark',
+}
+
 export function SettingsRows({ mobile = false }: { mobile?: boolean }) {
     const ui = useUi(),
         { preferences } = usePreferences()
@@ -95,7 +110,7 @@ export function SettingsRows({ mobile = false }: { mobile?: boolean }) {
                         const content = event.currentTarget as HTMLElement
                         content
                             .querySelector<HTMLElement>(
-                                '[role="radio"][aria-checked="true"], input, a',
+                                '[role="radio"][aria-checked="true"], [role="switch"], input, a',
                             )
                             ?.focus({ preventScroll: true })
                     }}
@@ -114,12 +129,15 @@ export function SettingsRows({ mobile = false }: { mobile?: boolean }) {
         'Choose Language',
         ui.language === 'en' ? 'English' : '简体中文',
     )
+    const displayValue = preferences.highContrast ? 'High contrast' : themeNames[preferences.theme]
+    const display = row('display', 'Display & Accessibility', displayValue)
     const range = row('range', 'Searching Range', rangeLabel(preferences.radius))
     const category = row('category', 'Searching Type', categoryNames[preferences.category])
     const source = row('source', 'Map Source', mapSourceNames[preferences.source])
     return (
         <div className={mobile ? 'mobile-settings' : 'settings-cards'}>
             {language}
+            {display}
             {mobile ? (
                 <div className="mobile-map-settings">
                     {source}
@@ -189,7 +207,7 @@ function Choices<T extends string | number>({
                     }}
                 >
                     <span>{option.label}</span>
-                    {value === option.value && <FigmaIcon name="check" size={20} />}
+                    {value === option.value && <CheckIcon size={18} className="choice-check" />}
                 </DesignButton>
             ))}
         </div>
@@ -247,6 +265,46 @@ export function SettingsContent({
                     }}
                 />
             )}
+            {panel === 'display' && (
+                <div className="display-preferences">
+                    <div className="display-group">
+                        <h3 className="display-group-label">{ui.text('Appearance')}</h3>
+                        <Choices<ThemePreference>
+                            label={ui.text('Appearance')}
+                            value={preferences.theme}
+                            options={[
+                                { value: 'system', label: ui.text('Follow system') },
+                                { value: 'light', label: ui.text('Light') },
+                                { value: 'dark', label: ui.text('Dark') },
+                            ]}
+                            change={(theme) => update({ theme })}
+                        />
+                    </div>
+                    <div className="display-group">
+                        <h3 className="display-group-label">{ui.text('Text size')}</h3>
+                        <Choices<TextScalePreference>
+                            label={ui.text('Text size')}
+                            value={preferences.textScale}
+                            options={[
+                                { value: 'default', label: ui.text('Standard') },
+                                { value: 'large', label: ui.text('Large') },
+                            ]}
+                            change={(textScale) => update({ textScale })}
+                        />
+                    </div>
+                    <DesignButton
+                        role="switch"
+                        aria-checked={preferences.highContrast}
+                        className="display-switch-row"
+                        onClick={() => update({ highContrast: !preferences.highContrast })}
+                    >
+                        <span>{ui.text('High contrast mode')}</span>
+                        <span className="display-switch-state">
+                            {ui.text(preferences.highContrast ? 'On' : 'Off')}
+                        </span>
+                    </DesignButton>
+                </div>
+            )}
             {panel === 'category' && (
                 <Choices
                     label={ui.text('Searching Type')}
@@ -254,11 +312,7 @@ export function SettingsContent({
                     onSelect={onSelect}
                     options={searchCategories.map((value) => ({
                         value,
-                        label: ui.message(
-                            value === 'accessible_toilet'
-                                ? 'Accessible Toilets'
-                                : categoryNames[value],
-                        ),
+                        label: ui.message(categoryNames[value]),
                     }))}
                     change={(category) => update({ category })}
                 />

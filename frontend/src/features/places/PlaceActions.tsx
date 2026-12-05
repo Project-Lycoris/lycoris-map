@@ -1,6 +1,6 @@
 import { useUi } from '@/shared/i18n/ui'
 import type { UiKey } from '@/shared/i18n/ui'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { Popover } from 'radix-ui'
 import type { Marker } from '@/shared/api/markers'
 import type { Language } from '@/shared/query/keys'
@@ -9,11 +9,18 @@ import { FigmaIcon } from '@/shared/ui/figma-icon'
 import { navigationAppUrl, placeShareUrl, type NavigationApp } from './model'
 import './navigation-chooser.css'
 
-const navigationOptions: { app: NavigationApp; label: UiKey }[] = [
+const defaultNavigationOptions: { app: NavigationApp; label: UiKey }[] = [
     { app: 'apple', label: 'Apple Maps' },
     { app: 'google', label: 'Google Maps' },
     { app: 'amap', label: 'AMap' },
     { app: 'tencent', label: 'Tencent Maps' },
+]
+
+const chinaNavigationOptions: { app: NavigationApp; label: UiKey }[] = [
+    { app: 'amap', label: 'AMap' },
+    { app: 'tencent', label: 'Tencent Maps' },
+    { app: 'apple', label: 'Apple Maps' },
+    { app: 'google', label: 'Google Maps' },
 ]
 
 export function PlaceActions({
@@ -30,6 +37,12 @@ export function PlaceActions({
     const ui = useUi()
     const [status, setStatus] = useState<{ id: number; text: string } | null>(null)
     const [menuOpen, setMenuOpen] = useState(false)
+    useEffect(() => {
+        if (!status || status.text !== 'Link copied.') return
+        const timer = window.setTimeout(() => setStatus(null), 4000)
+        return () => window.clearTimeout(timer)
+    }, [status])
+    const navigationOptions = language === 'zh' ? chinaNavigationOptions : defaultNavigationOptions
     const share = async () => {
         const url = placeShareUrl(window.location.origin, place.id, language)
         try {
@@ -46,10 +59,6 @@ export function PlaceActions({
     return (
         <>
             <div className="place-actions">
-                <DesignButton className="share-button" onClick={() => void share()}>
-                    <span>{ui.text('Share')}</span>
-                    <FigmaIcon name={mobile ? 'mobileShare' : 'share'} />
-                </DesignButton>
                 <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
                     <Popover.Trigger asChild>
                         <DesignButton className="navigate-button">
@@ -90,10 +99,14 @@ export function PlaceActions({
                         </Popover.Content>
                     </Popover.Portal>
                 </Popover.Root>
+                <DesignButton className="share-button" onClick={() => void share()}>
+                    <span>{ui.text('Share')}</span>
+                    <FigmaIcon name={mobile ? 'mobileShare' : 'share'} />
+                </DesignButton>
                 {children}
             </div>
             {status?.id === place.id && (
-                <p className="place-action-status" role="status">
+                <p className="place-action-status" role="status" aria-live="polite">
                     {ui.message(status.text)}
                 </p>
             )}

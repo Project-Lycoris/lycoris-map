@@ -1,27 +1,45 @@
 import { useUi } from '@/shared/i18n/ui'
-import { useId, type ComponentProps } from 'react'
+import { useId, useState, type ComponentProps } from 'react'
 import { DesignButton } from '@/shared/ui/design-primitives'
+import { EyeIcon, EyeOffIcon } from '@/shared/ui/icons'
 import { ApiError } from '@/shared/api/ApiError'
 import loginIcon from '@/assets/figma/auth-login.svg'
 
 export function AccountField({
     label,
     className = '',
+    type,
     ...props
 }: ComponentProps<'input'> & { label: string }) {
     const ui = useUi()
     const id = useId()
+    const [revealed, setRevealed] = useState(false)
+    const isPassword = type === 'password'
     return (
-        <label className={`account-field ${className}`} htmlFor={id}>
-            <span>{ui.message(label)}</span>
-            <input
-                id={id}
-                {...props}
-                placeholder={
-                    props.placeholder ? (ui.message(props.placeholder) ?? undefined) : undefined
-                }
-            />
-        </label>
+        <div className={`account-field ${className}`}>
+            <label htmlFor={id}>{ui.message(label)}</label>
+            <div className={`account-input-wrap ${isPassword ? 'has-toggle' : ''}`}>
+                <input
+                    id={id}
+                    type={isPassword ? (revealed ? 'text' : 'password') : type}
+                    {...props}
+                    placeholder={
+                        props.placeholder ? (ui.message(props.placeholder) ?? undefined) : undefined
+                    }
+                />
+                {isPassword && (
+                    <DesignButton
+                        className="password-visibility-toggle"
+                        aria-label={ui.text(revealed ? 'Hide password' : 'Show password')}
+                        aria-pressed={revealed}
+                        disabled={props.disabled}
+                        onClick={() => setRevealed((current) => !current)}
+                    >
+                        {revealed ? <EyeOffIcon size={20} /> : <EyeIcon size={20} />}
+                    </DesignButton>
+                )}
+            </div>
+        </div>
     )
 }
 export function AccountSubmit({ children, ...props }: ComponentProps<typeof DesignButton>) {

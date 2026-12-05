@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useSyncExternalStore } from 'react'
 import type { Marker } from '@/shared/api/markers'
 
 type Hours = Pick<Marker, 'openTimeStart' | 'openTimeEnd' | 'hoursTimezone' | 'openingHoursNote'>
@@ -44,26 +44,57 @@ export function hoursStatusLabel(status: OpeningStatus): string {
           ? 'Closed now'
           : ''
 }
+
+// One shared minute clock prevents N independent timers/listeners when rendering
+// large place lists while still resyncing immediately on tab visibility or BFCache.
+let clockNow = new Date()
+let clockTimer: ReturnType<typeof setTimeout> | undefined
+const clockListeners = new Set<() => void>()
+
+function emitClock() {
+    clearTimeout(clockTimer)
+    clockNow = new Date()
+    for (const listener of clockListeners) listener()
+    if (clockListeners.size > 0) {
+        clockTimer = setTimeout(emitClock, Math.max(1000, 60000 - (Date.now() % 60000)))
+    }
+}
+
+function onClockVisibility() {
+    if (document.visibilityState === 'visible') emitClock()
+}
+
+function subscribeClock(listener: () => void) {
+    const first = clockListeners.size === 0
+    clockListeners.add(listener)
+    if (first) {
+        clockNow = new Date()
+        clockTimer = setTimeout(emitClock, Math.max(1000, 60000 - (Date.now() % 60000)))
+        if (typeof document !== 'undefined')
+            document.addEventListener('visibilitychange', onClockVisibility)
+        if (typeof window !== 'undefined') window.addEventListener('pageshow', emitClock)
+    }
+    return () => {
+        clockListeners.delete(listener)
+        if (clockListeners.size === 0) {
+            clearTimeout(clockTimer)
+            clockTimer = undefined
+            if (typeof document !== 'undefined')
+                document.removeEventListener('visibilitychange', onClockVisibility)
+            if (typeof window !== 'undefined') window.removeEventListener('pageshow', emitClock)
+        }
+    }
+}
+
+export function useOpeningClock(): Date {
+    return useSyncExternalStore(
+        subscribeClock,
+        () => clockNow,
+        () => clockNow,
+    )
+}
+
 export function useOpeningStatus(place: Hours | null | undefined): OpeningStatus {
-    const [now, setNow] = useState(() => new Date())
-    useEffect(() => {
-        let timer: ReturnType<typeof setTimeout>
-        const tick = () => {
-            clearTimeout(timer)
-            setNow(new Date())
-            timer = setTimeout(tick, 60000 - (Date.now() % 60000))
-        }
-        const visible = () => {
-            if (document.visibilityState === 'visible') tick()
-        }
-        tick()
-        document.addEventListener('visibilitychange', visible)
-        window.addEventListener('pageshow', tick)
-        return () => {
-            clearTimeout(timer)
-            document.removeEventListener('visibilitychange', visible)
-            window.removeEventListener('pageshow', tick)
-        }
-    }, [])
+    const now = useOpeningClock()
     return openingStatus(place, now)
 }

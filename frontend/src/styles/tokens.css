@@ -1,43 +1,304 @@
-/* Shared Lycoris design tokens for map controls, panels, and forms. */
+/* Shared Lycoris design tokens: WCAG 2.2 AA/AAA contrast, light/dark/high-contrast themes, and 4px/8px spacing rhythm. */
 
 @theme {
-    /* Layout: desktop 1440x1024 reference. */
+    /* Spacing rhythm (4px base grid). */
     --spacing: 4px;
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 20px;
+    --space-6: 24px;
+
+    /* Layout geometry. */
     --ui-nav-width: 240px;
-    --ui-panel-width: 320px;
+    --ui-panel-width: 344px;
     --ui-nav-height: 48px;
     --ui-gap: 16px;
 
-    /* Surfaces (translucent panels over the map). */
-    --ui-nav-surface: rgba(250, 242, 254, 0.9);
-    --ui-panel-surface: rgba(246, 235, 255, 0.9);
-    --ui-selected: rgba(208, 188, 255, 0.5);
+    /* Z-index layering ladder. */
+    --z-map: 0;
+    --z-map-controls: 10;
+    --z-shell: 20;
+    --z-notices: 25;
+    --z-popover: 35;
+    --z-modal: 50;
+    --z-lightbox: 60;
 
-    /* Brand. */
-    --ui-brand: #5a3850;
-    --ui-brand-deep: #461f3a;
-    --ui-brand-blush: #efb8c8;
-    --ui-on-brand: #ffffff;
-
-    /* Controls. */
+    /* Radii & control targets (>= 44px touch targets). */
     --ui-control-height: 44px;
-    --ui-control-radius: 22px;
+    --ui-control-radius: 14px;
+    --ui-pill-radius: 9999px;
     --ui-search-height: 44px;
     --ui-card-height: 66px;
-    --ui-card-radius: 24px;
-    --ui-badge-size: 30px;
+    --ui-card-radius: 18px;
+    --ui-badge-size: 32px;
 
-    /* Fonts: open fonts are self-hosted; SF stays a system-only request.
-     * Figma desktop headings use Noto Sans Regular 400. */
+    /* Surfaces (high-opacity frosted panels prevent map label bleed-through). */
+    --ui-nav-surface: rgba(251, 247, 255, 0.96);
+    --ui-panel-surface: rgba(248, 242, 253, 0.97);
+    --ui-panel-opaque: #f8f2fd;
+    --ui-nav-opaque: #fbf7ff;
+    --ui-card-surface: #ffffff;
+    --ui-card-hover: #f3eafb;
+    --ui-input-surface: #ffffff;
+    --ui-surface-secondary: #efe7f7;
+    --ui-surface-muted: #e6dcf0;
+    --ui-popover-surface: rgba(252, 250, 255, 0.97);
+    --ui-selected: rgba(139, 92, 168, 0.16);
+    --ui-backdrop-blur: blur(20px) saturate(140%);
+
+    /* Text & ink hierarchy (WCAG AAA body >= 12:1, AA+ muted >= 6.5:1). */
+    --ui-text-primary: #1a1520;
+    --ui-text-secondary: #43394d;
+    --ui-text-muted: #574c63;
+    --ui-placeholder: #62586e;
+
+    /* Borders & shadows. */
+    --ui-border-subtle: rgba(70, 31, 58, 0.14);
+    --ui-border-strong: rgba(70, 31, 58, 0.36);
+    --ui-shadow-sm: 0 2px 8px rgba(34, 18, 42, 0.08);
+    --ui-shadow-md: 0 8px 24px rgba(34, 18, 42, 0.14), 0 2px 6px rgba(34, 18, 42, 0.08);
+    --ui-shadow-lg: 0 16px 44px rgba(34, 18, 42, 0.2), 0 4px 12px rgba(34, 18, 42, 0.1);
+
+    /* Brand & semantic states. */
+    --ui-brand: #5a3850;
+    --ui-brand-deep: #3d1c33;
+    --ui-brand-hover: #47283e;
+    --ui-brand-blush: #f6dce6;
+    --ui-brand-soft: #efe2f7;
+    --ui-on-brand: #ffffff;
+
+    --ui-danger: #b3261e;
+    --ui-danger-bg: #fdecec;
+    --ui-success: #166534;
+    --ui-success-bg: #dcfce7;
+    --ui-warning: #854d0e;
+    --ui-warning-bg: #fef3c7;
+    --ui-info: #1d4ed8;
+    --ui-info-bg: #dbeafe;
+
+    /* High-visibility focus indicator. */
+    --ui-focus-ring: #5a3850;
+    --ui-focus-halo: #ffffff;
+
+    /* Theme-adaptive filters for static raster/SVG assets & map tiles. */
+    --ui-icon-filter: none;
+    --ui-map-filter: none;
+
+    /* Typography: decorative Fredoka is restricted strictly to the brand wordmark. */
+    --ui-font-scale: 1;
     --ui-font-logo: 'Fredoka', 'Noto Sans', sans-serif;
-    --ui-font-nav: 'Noto Sans', 'Noto Sans SC', sans-serif;
-    --ui-font-heading: 'Noto Sans', 'Noto Sans SC', sans-serif;
+    --ui-font-nav: -apple-system, BlinkMacSystemFont, 'Noto Sans', 'Noto Sans SC', sans-serif;
+    --ui-font-heading: -apple-system, BlinkMacSystemFont, 'Noto Sans', 'Noto Sans SC', sans-serif;
     --ui-font-body: -apple-system, BlinkMacSystemFont, 'Noto Sans', 'Noto Sans SC', sans-serif;
 }
 
-/* Keep Tailwind's base text and sans utilities on the same approved font stack. */
 @theme inline {
     --font-sans: var(--ui-font-body);
     --default-font-family:
         -apple-system, BlinkMacSystemFont, 'Noto Sans', 'Noto Sans SC', sans-serif;
+}
+
+/* Dark theme variables shared by explicit dark preference and OS dark mode. */
+:root[data-theme='dark'] {
+    color-scheme: dark;
+    --ui-nav-surface: rgba(23, 19, 30, 0.97);
+    --ui-panel-surface: rgba(29, 24, 38, 0.98);
+    --ui-panel-opaque: #1d1826;
+    --ui-nav-opaque: #17131e;
+    --ui-card-surface: #282234;
+    --ui-card-hover: #332c42;
+    --ui-input-surface: #1b1624;
+    --ui-surface-secondary: #342c44;
+    --ui-surface-muted: #292235;
+    --ui-popover-surface: rgba(34, 29, 44, 0.98);
+    --ui-selected: rgba(216, 160, 207, 0.22);
+
+    --ui-text-primary: #f6f1fc;
+    --ui-text-secondary: #dfd5ec;
+    --ui-text-muted: #c2b5d1;
+    --ui-placeholder: #afa1bf;
+
+    --ui-border-subtle: rgba(235, 222, 250, 0.16);
+    --ui-border-strong: rgba(235, 222, 250, 0.36);
+    --ui-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.34);
+    --ui-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.32);
+    --ui-shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.62);
+
+    --ui-brand: #dca6d2;
+    --ui-brand-deep: #f4d6ef;
+    --ui-brand-hover: #eabde1;
+    --ui-brand-blush: #3c2839;
+    --ui-brand-soft: #352845;
+    --ui-on-brand: #1c1121;
+
+    --ui-danger: #f59b95;
+    --ui-danger-bg: #451c20;
+    --ui-success: #7ee2a0;
+    --ui-success-bg: #163724;
+    --ui-warning: #f9c76b;
+    --ui-warning-bg: #3e2b10;
+    --ui-info: #93c5fd;
+    --ui-info-bg: #172f54;
+
+    --ui-focus-ring: #f4c2eb;
+    --ui-focus-halo: #17131e;
+
+    --ui-icon-filter: brightness(0) invert(0.92);
+    --ui-map-filter: brightness(0.84) contrast(1.06);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme='light']) {
+        color-scheme: dark;
+        --ui-nav-surface: rgba(23, 19, 30, 0.97);
+        --ui-panel-surface: rgba(29, 24, 38, 0.98);
+        --ui-panel-opaque: #1d1826;
+        --ui-nav-opaque: #17131e;
+        --ui-card-surface: #282234;
+        --ui-card-hover: #332c42;
+        --ui-input-surface: #1b1624;
+        --ui-surface-secondary: #342c44;
+        --ui-surface-muted: #292235;
+        --ui-popover-surface: rgba(34, 29, 44, 0.98);
+        --ui-selected: rgba(216, 160, 207, 0.22);
+
+        --ui-text-primary: #f6f1fc;
+        --ui-text-secondary: #dfd5ec;
+        --ui-text-muted: #c2b5d1;
+        --ui-placeholder: #afa1bf;
+
+        --ui-border-subtle: rgba(235, 222, 250, 0.16);
+        --ui-border-strong: rgba(235, 222, 250, 0.36);
+        --ui-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.34);
+        --ui-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.32);
+        --ui-shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.62);
+
+        --ui-brand: #dca6d2;
+        --ui-brand-deep: #f4d6ef;
+        --ui-brand-hover: #eabde1;
+        --ui-brand-blush: #3c2839;
+        --ui-brand-soft: #352845;
+        --ui-on-brand: #1c1121;
+
+        --ui-danger: #f59b95;
+        --ui-danger-bg: #451c20;
+        --ui-success: #7ee2a0;
+        --ui-success-bg: #163724;
+        --ui-warning: #f9c76b;
+        --ui-warning-bg: #3e2b10;
+        --ui-info: #93c5fd;
+        --ui-info-bg: #172f54;
+
+        --ui-focus-ring: #f4c2eb;
+        --ui-focus-halo: #17131e;
+
+        --ui-icon-filter: brightness(0) invert(0.92);
+        --ui-map-filter: brightness(0.84) contrast(1.06);
+    }
+}
+
+/* Reduced transparency: 100% solid opaque surfaces. */
+@media (prefers-reduced-transparency: reduce) {
+    :root {
+        --ui-nav-surface: var(--ui-nav-opaque);
+        --ui-panel-surface: var(--ui-panel-opaque);
+        --ui-popover-surface: var(--ui-card-surface);
+        --ui-backdrop-blur: none;
+    }
+}
+
+/* High contrast mode (in-app toggle or OS prefers-contrast: more). */
+:root[data-contrast='high'] {
+    --ui-nav-surface: #ffffff;
+    --ui-panel-surface: #ffffff;
+    --ui-panel-opaque: #ffffff;
+    --ui-nav-opaque: #ffffff;
+    --ui-card-surface: #ffffff;
+    --ui-card-hover: #f0e6f7;
+    --ui-input-surface: #ffffff;
+    --ui-popover-surface: #ffffff;
+    --ui-surface-secondary: #ece2f5;
+    --ui-text-primary: #000000;
+    --ui-text-secondary: #141018;
+    --ui-text-muted: #241c2c;
+    --ui-placeholder: #382f42;
+    --ui-border-subtle: #3d1c33;
+    --ui-border-strong: #000000;
+    --ui-brand: #3d1c33;
+    --ui-brand-deep: #000000;
+    --ui-brand-hover: #240e1e;
+    --ui-on-brand: #ffffff;
+    --ui-focus-ring: #000000;
+    --ui-focus-halo: #ffdd00;
+    --ui-backdrop-blur: none;
+}
+
+:root[data-contrast='high'][data-theme='dark'] {
+    --ui-nav-surface: #0b090f;
+    --ui-panel-surface: #0b090f;
+    --ui-panel-opaque: #0b090f;
+    --ui-nav-opaque: #0b090f;
+    --ui-card-surface: #14101c;
+    --ui-card-hover: #231c30;
+    --ui-input-surface: #0b090f;
+    --ui-popover-surface: #14101c;
+    --ui-surface-secondary: #221b2e;
+    --ui-text-primary: #ffffff;
+    --ui-text-secondary: #f2ecfa;
+    --ui-text-muted: #e5dcf0;
+    --ui-placeholder: #d2c6e2;
+    --ui-border-subtle: #e9ccf0;
+    --ui-border-strong: #ffffff;
+    --ui-brand: #f6c2ec;
+    --ui-brand-deep: #ffffff;
+    --ui-brand-hover: #ffffff;
+    --ui-on-brand: #000000;
+    --ui-focus-ring: #ffea54;
+    --ui-focus-halo: #000000;
+    --ui-backdrop-blur: none;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root[data-contrast='high']:not([data-theme='light']) {
+        --ui-nav-surface: #0b090f;
+        --ui-panel-surface: #0b090f;
+        --ui-panel-opaque: #0b090f;
+        --ui-nav-opaque: #0b090f;
+        --ui-card-surface: #14101c;
+        --ui-card-hover: #231c30;
+        --ui-input-surface: #0b090f;
+        --ui-popover-surface: #14101c;
+        --ui-surface-secondary: #221b2e;
+        --ui-text-primary: #ffffff;
+        --ui-text-secondary: #f2ecfa;
+        --ui-text-muted: #e5dcf0;
+        --ui-placeholder: #d2c6e2;
+        --ui-border-subtle: #e9ccf0;
+        --ui-border-strong: #ffffff;
+        --ui-brand: #f6c2ec;
+        --ui-brand-deep: #ffffff;
+        --ui-brand-hover: #ffffff;
+        --ui-on-brand: #000000;
+        --ui-focus-ring: #ffea54;
+        --ui-focus-halo: #000000;
+        --ui-backdrop-blur: none;
+    }
+}
+
+@media (prefers-contrast: more) {
+    :root:not([data-contrast='standard']) {
+        --ui-nav-surface: var(--ui-nav-opaque);
+        --ui-panel-surface: var(--ui-panel-opaque);
+        --ui-popover-surface: var(--ui-card-surface);
+        --ui-border-subtle: var(--ui-border-strong);
+        --ui-backdrop-blur: none;
+    }
+}
+
+/* Large text mode for low-vision users. */
+:root[data-text-scale='large'] {
+    --ui-font-scale: 1.15;
+    font-size: 115%;
 }

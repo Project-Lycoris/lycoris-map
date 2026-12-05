@@ -12,6 +12,7 @@ export type SessionSnapshot = {
     status: 'checking' | 'anonymous' | 'authenticated' | 'error'
     busy: boolean
     error: string | null
+    expired?: boolean
 }
 export const sessionEventKey = 'lycoris.session.changed'
 const aborted = () => new DOMException('The account session changed', 'AbortError')
@@ -60,7 +61,7 @@ export class SessionStore {
     private assertCurrent(scope: PrivateScope, signal?: AbortSignal) {
         if (!this.isCurrent(scope) || signal?.aborted) throw aborted()
     }
-    private discard(status: SessionSnapshot['status'] = 'checking') {
+    private discard(status: SessionSnapshot['status'] = 'checking', expired = false) {
         const previous = this.snapshot.scope
         this.publish({
             user: null,
@@ -68,6 +69,7 @@ export class SessionStore {
             epoch: this.snapshot.epoch + 1,
             status,
             error: null,
+            expired,
         })
         for (const controller of this.reads) controller.abort()
         this.reads.clear()
@@ -83,6 +85,7 @@ export class SessionStore {
             scope: user ? { publicId: user.publicId, authEpoch: this.snapshot.epoch } : null,
             status: user ? 'authenticated' : 'anonymous',
             error: null,
+            expired: false,
         })
     }
     private async me(signal?: AbortSignal) {
@@ -226,7 +229,7 @@ export class SessionStore {
         } catch (error) {
             if (!this.isCurrent(scope) || signal.aborted) throw aborted()
             if (error instanceof ApiError && error.status === 401) {
-                this.discard('anonymous')
+                this.discard('anonymous', true)
                 this.emitChange()
             }
             throw error

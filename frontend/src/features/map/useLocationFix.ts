@@ -6,6 +6,7 @@ export function useLocationFix(onFound: (point: LatLng, automatic: boolean) => v
     const [position, setPosition] = useState<LatLng | null>(null)
     const [pending, setPending] = useState(false)
     const [error, setError] = useState<string | null>(null)
+    const [automaticError, setAutomaticError] = useState(false)
     const generation = useRef(0)
     const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
     const initialRequest = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -24,6 +25,7 @@ export function useLocationFix(onFound: (point: LatLng, automatic: boolean) => v
         const request = ++generation.current
         clearTimeout(timer.current)
         setError(null)
+        setAutomaticError(false)
         if (!navigator.geolocation) {
             if (!automatic)
                 setError('Location is not supported. You can still search or move the map.')
@@ -36,6 +38,7 @@ export function useLocationFix(onFound: (point: LatLng, automatic: boolean) => v
             clearTimeout(timer.current)
             setPending(false)
             setError(message)
+            setAutomaticError(automatic)
         }
         // The initial browser permission prompt may legitimately stay open.
         // Let geolocation's own timeout begin after the user has answered it.
@@ -83,5 +86,5 @@ export function useLocationFix(onFound: (point: LatLng, automatic: boolean) => v
         void enableDeviceHeading()
         requestLocation(false)
     }, [requestLocation])
-    return { position, pending, error, locate }
+    return { position, pending, error, automaticError, locate }
 }

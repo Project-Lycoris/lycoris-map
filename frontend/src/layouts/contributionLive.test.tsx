@@ -125,7 +125,7 @@ it('submits the phone map click coordinates and preserves them in the save recei
 it('keeps map selection active when tapping an overlapping marker cluster', async () => {
     const view = mount(12)
     await waitFor(() => expect(view.getStore().getSnapshot().owner).not.toBeNull())
-    const cluster = await screen.findByRole('button', { name: '12 places' })
+    const cluster = await screen.findByRole('button', { name: '12 places, activate to zoom in' })
     view.phone()
     fireEvent.click(screen.getByRole('button', { name: 'Contribute' }))
     fireEvent.click(cluster)
