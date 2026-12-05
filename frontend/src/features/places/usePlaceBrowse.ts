@@ -283,17 +283,24 @@ export function usePlaceBrowse(
             (marker) => !(unavailable && String(marker.id) === id),
         )
         if (!categoryFilters.length && !openNowOnly) return raw
-        return raw.filter((marker) => {
+        const filtered = raw.filter((marker) => {
             if (categoryFilters.length) {
                 const cats = marker.categories?.length ? marker.categories : [marker.category]
                 if (!cats.some((cat) => categoryFilters.includes(cat))) return false
             }
             if (openNowOnly) {
-                const status = openingStatus(marker, clockNow)
-                if (status !== 'open' && status !== 'closing-soon') return false
+                // Exclude only confirmed-closed places so facilities with free-text
+                // hours notes or missing timezone metadata never vanish falsely.
+                if (openingStatus(marker, clockNow) === 'closed') return false
             }
             return true
         })
+        if (!openNowOnly) return filtered
+        const rank = (marker: Marker) => {
+            const status = openingStatus(marker, clockNow)
+            return status === 'open' || status === 'closing-soon' ? 0 : 1
+        }
+        return [...filtered].sort((a, b) => rank(a) - rank(b))
     }, [
         debouncing,
         activeQuery.data,

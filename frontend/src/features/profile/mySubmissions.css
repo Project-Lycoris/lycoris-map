@@ -2,7 +2,7 @@
     margin-top: 16px;
 }
 .my-submissions h3 {
-    font: 600 16px/22px var(--ui-font-heading);
+    font: 600 1rem/1.38 var(--ui-font-heading);
     color: var(--ui-text-primary);
     margin: 0 0 10px;
 }
@@ -35,7 +35,7 @@
     align-items: center;
     margin: 0;
     color: var(--ui-text-muted);
-    font-size: 13px;
+    font-size: 0.8125rem;
 }
 .submission-status {
     padding: 2px 8px;
@@ -58,5 +58,5 @@
 .submission-note {
     margin: 6px 0 0;
     color: var(--ui-danger);
-    font-size: 13px;
+    font-size: 0.8125rem;
 }

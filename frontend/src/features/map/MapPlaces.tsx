@@ -76,6 +76,25 @@ export function MapPlaces({
         map.setView(map.unproject(center, zoom), zoom, { animate: false })
     }
     const index = useMemo(() => clusterPlaces(markers), [markers])
+    const markerLabels = useMemo(() => {
+        const labels = new Map<number, string>()
+        const build = (marker: Marker, isSelected: boolean) => {
+            const status = hoursStatusLabel(openingStatus(marker, clockNow))
+            const category = ui.message(categoryLabels[marker.category])
+            const parts = [marker.title]
+            if (category) parts.push(category)
+            if (status) parts.push(ui.message(status))
+            if (isSelected) parts.push(ui.text('Selected'))
+            return parts.join(', ')
+        }
+        for (const marker of markers) {
+            labels.set(marker.id, build(marker, selected?.id === marker.id))
+        }
+        if (selected && !labels.has(selected.id)) {
+            labels.set(selected.id, build(selected, true))
+        }
+        return labels
+    }, [markers, selected, ui, clockNow])
     useEffect(() => {
         if (!onView) return
         const report = () => {
@@ -165,15 +184,6 @@ export function MapPlaces({
                 item.off('click')
                 if (action) item.on('click', action)
             }
-            const markerLabel = (marker: Marker, isSelected: boolean) => {
-                const status = hoursStatusLabel(openingStatus(marker, clockNow))
-                const category = ui.message(categoryLabels[marker.category])
-                const parts = [marker.title]
-                if (category) parts.push(category)
-                if (status) parts.push(ui.message(status))
-                if (isSelected) parts.push(ui.text('Selected'))
-                return parts.join(', ')
-            }
             for (const feature of features) {
                 const point = {
                     lng: feature.geometry.coordinates[0]!,
@@ -223,7 +233,7 @@ export function MapPlaces({
                             // on category. Keep an explicitly classified place above
                             // an "other" pin without changing either record's color.
                             marker.category === 'self_definition' ? 0 : 10,
-                            markerLabel(marker, false),
+                            markerLabels.get(marker.id) ?? marker.title,
                         )
                 }
             }
@@ -235,7 +245,7 @@ export function MapPlaces({
                     selected.title,
                     () => onSelect?.(selected, `map-place-${selected.id}`),
                     1000,
-                    markerLabel(selected, true),
+                    markerLabels.get(selected.id) ?? selected.title,
                 )
             if (sharedTarget) {
                 upsert(
@@ -279,7 +289,18 @@ export function MapPlaces({
         return () => {
             map.off('moveend zoomend', render)
         }
-    }, [map, markers, index, selected, position, sharedTarget, onSelect, onCluster, ui, clockNow])
+    }, [
+        map,
+        markers,
+        index,
+        markerLabels,
+        selected,
+        position,
+        sharedTarget,
+        onSelect,
+        onCluster,
+        ui,
+    ])
     useEffect(() => {
         const dot = registry.current.get('your-location')?.getElement()
         if (!dot) return

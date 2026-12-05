@@ -51,7 +51,7 @@
     border: 2.5px solid #ffffff;
     border-radius: 50%;
     color: #ffffff;
-    font: 700 14px/20px var(--ui-font-nav);
+    font: 700 0.875rem/1.43 var(--ui-font-nav);
     box-shadow: 0 3px 10px rgba(24, 14, 32, 0.34);
 }
 .map-shared-label {
@@ -59,7 +59,7 @@
     color: var(--ui-text-primary);
     border: 1px solid var(--ui-border-strong);
     border-radius: 10px;
-    font: 600 13px/18px var(--ui-font-body);
+    font: 600 0.8125rem/1.38 var(--ui-font-body);
     padding: 4px 10px;
     box-shadow: var(--ui-shadow-sm);
 }

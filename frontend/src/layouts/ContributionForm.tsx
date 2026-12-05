@@ -1,7 +1,7 @@
 import { venueLabels } from '@/features/places/venue'
 import type { VenueType } from '@/shared/api/markers'
 import { useUi } from '@/shared/i18n/ui'
-import { useEffect, useId, useMemo, useRef } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { CategoryBadge, DesignButton } from './primitives'
 import { FigmaIcon } from '@/shared/ui/figma-icon'
 import { CheckIcon, CloseIcon } from '@/shared/ui/icons'
@@ -33,26 +33,29 @@ export type ContributionFormProps = {
 }
 
 function usePhotoPreviews(photos: readonly File[]) {
-    const entries = useMemo(
-        () =>
-            photos.map((file) => {
-                try {
-                    return typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
-                        ? URL.createObjectURL(file)
-                        : null
-                } catch {
-                    return null
-                }
-            }),
-        [photos],
-    )
-    useEffect(
-        () => () => {
-            for (const url of entries) if (url) URL.revokeObjectURL(url)
-        },
-        [entries],
-    )
-    return entries
+    const [urls, setUrls] = useState<(string | null)[]>([])
+    useEffect(() => {
+        if (
+            !photos.length ||
+            typeof URL === 'undefined' ||
+            typeof URL.createObjectURL !== 'function'
+        ) {
+            setUrls((prev) => (prev.length ? [] : prev))
+            return
+        }
+        const created = photos.map((file) => {
+            try {
+                return URL.createObjectURL(file)
+            } catch {
+                return null
+            }
+        })
+        setUrls(created)
+        return () => {
+            for (const url of created) if (url) URL.revokeObjectURL(url)
+        }
+    }, [photos])
+    return urls
 }
 
 export function ContributionForm({
@@ -70,8 +73,8 @@ export function ContributionForm({
     onOpenDrafts,
 }: ContributionFormProps) {
     const ui = useUi()
-    const selected = draftCategories(draft),
-        photos = draftPhotos(draft)
+    const selected = draftCategories(draft)
+    const photos = useMemo(() => draftPhotos(draft), [draft.photos, draft.photo])
     const previews = usePhotoPreviews(photos)
     const id = useId()
     const heading = useRef<HTMLHeadingElement>(null)

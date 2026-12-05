@@ -11,11 +11,11 @@
     flex: none;
     margin: 0 4px;
     color: var(--ui-text-secondary);
-    font: 600 15px/20px var(--ui-font-nav);
+    font: 600 0.9375rem/1.33 var(--ui-font-nav);
 }
 .nearby-reference {
     margin: -4px 4px 0;
-    font: 400 13px/18px var(--ui-font-body);
+    font: 400 0.8125rem/1.38 var(--ui-font-body);
     color: var(--ui-text-muted);
 }
 .place-read-message {
@@ -24,7 +24,7 @@
     border-radius: var(--ui-card-radius);
     background: var(--ui-card-surface);
     color: var(--ui-text-secondary);
-    font: 400 14px/1.5 var(--ui-font-body);
+    font: 400 0.875rem/1.5 var(--ui-font-body);
 }
 .place-read-message:empty {
     display: none;
@@ -115,7 +115,9 @@
     gap: 8px;
 }
 .live-mobile-detail .place-detail-header {
-    padding-right: 44px;
+    align-items: center;
+    min-height: 44px;
+    padding-right: 48px;
 }
 .place-detail-header h1,
 .place-detail-header h2 {
@@ -175,7 +177,7 @@
 }
 .place-action-status {
     color: var(--ui-brand-deep);
-    font: 500 14px/20px var(--ui-font-body);
+    font: 500 0.875rem/1.43 var(--ui-font-body);
     margin: 0;
 }
 
@@ -207,7 +209,7 @@
     backdrop-filter: var(--ui-backdrop-blur);
     box-shadow: var(--ui-shadow-md);
     color: var(--ui-text-primary);
-    font: 400 14px/1.45 var(--ui-font-body);
+    font: 400 0.875rem/1.45 var(--ui-font-body);
     pointer-events: auto;
 }
 .map-notice-content {
@@ -241,16 +243,25 @@
     }
 }
 .map-shell[data-mobile='true'] .map-notices {
-    top: 58px;
+    top: 62px;
     left: 12px;
     right: 68px;
     max-width: none;
+}
+/* Keep notices mounted and actionable when a full mobile sheet is open,
+   anchored at the bottom clear of the top drag handle and close button. */
+.map-shell[data-mobile='true'][data-snap='full'] .map-notices,
+.map-shell[data-mobile='true'][data-panel='contribute-form'] .map-notices {
+    top: auto;
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+    left: 12px;
+    right: 12px;
 }
 
 @media (max-width: 350px) {
     .live-mobile-detail .place-actions .share-button,
     .live-mobile-detail .place-actions .navigate-button {
-        font-size: 14px;
+        font-size: 0.875rem;
         padding: 8px 10px;
     }
 }

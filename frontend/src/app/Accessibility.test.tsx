@@ -3,7 +3,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { afterEach, expect, it, vi } from 'vitest'
 import { LanguageProvider } from '@/shared/i18n'
+import { SessionProvider } from '@/features/auth/SessionProvider'
 import { PreferencesProvider, PREFERENCES_KEY } from '@/features/preferences/PreferencesProvider'
+import { SettingsContent } from '@/features/preferences/Settings'
 import { syntheticPlace, syntheticPlaces } from '@/features/dev/placeFixtures'
 import { MapPage } from './MapPage'
 import { PlaceActions } from '@/features/places/PlaceActions'
@@ -24,9 +26,14 @@ afterEach(() => {
     clients.splice(0).forEach((client) => client.clear())
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+    vi.useRealTimers()
 })
 
-function mountMapPage(url: string, mobile = false) {
+function mountMapPage(
+    url: string,
+    mobile = false,
+    customPlaces?: ReturnType<typeof syntheticPlace>[],
+) {
     vi.stubGlobal('innerWidth', mobile ? 375 : 1440)
     vi.stubGlobal('matchMedia', () => ({
         matches: mobile,
@@ -36,7 +43,7 @@ function mountMapPage(url: string, mobile = false) {
     vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(
         () => [{ width: 100, height: 40 }] as unknown as DOMRectList,
     )
-    const places = [
+    const places = customPlaces ?? [
         syntheticPlace({
             id: 1,
             title: 'Metro Restroom',
@@ -92,10 +99,12 @@ function mountMapPage(url: string, mobile = false) {
     return { ...view, fetcher }
 }
 
-it('renders skip links, quick language toggle, and high-contrast toggle with DOM state', () => {
+it('renders skip links that move focus, quick language toggle, and high-contrast toggle', () => {
     mountMapPage('/?lang=en')
+    const skipControls = screen.getByRole('link', { name: 'Skip to map controls' })
     expect(screen.getByRole('link', { name: 'Skip to search and places' })).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Skip to map controls' })).toBeInTheDocument()
+    fireEvent.click(skipControls)
+    expect(document.getElementById('map-source')).toHaveFocus()
 
     const contrastButton = screen.getByRole('button', { name: 'High contrast mode' })
     expect(contrastButton).toHaveAttribute('aria-pressed', 'false')
@@ -107,21 +116,95 @@ it('renders skip links, quick language toggle, and high-contrast toggle with DOM
     })
 })
 
-it('filters map markers by category and Open now and announces count to screen readers', async () => {
+it('applies dark theme, large text scale, and accessible switch labeling in Display settings', () => {
+    render(
+        <MemoryRouter>
+            <LanguageProvider override="en">
+                <PreferencesProvider>
+                    <SettingsContent panel="display" />
+                </PreferencesProvider>
+            </LanguageProvider>
+        </MemoryRouter>,
+    )
+    fireEvent.click(screen.getByRole('radio', { name: 'Dark' }))
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Large' }))
+    expect(document.documentElement.getAttribute('data-text-scale')).toBe('large')
+
+    // Visible "Off"/"On" badge is aria-hidden so the switch name stays clean.
+    const contrastSwitch = screen.getByRole('switch', { name: 'High contrast mode' })
+    expect(contrastSwitch).toHaveAttribute('aria-checked', 'false')
+    fireEvent.click(contrastSwitch)
+    expect(contrastSwitch).toHaveAttribute('aria-checked', 'true')
+    expect(document.documentElement.getAttribute('data-contrast')).toBe('high')
+})
+
+it('filters map markers by category, announces outside toolbar, and handles empty filter reset', async () => {
     mountMapPage('/?lang=en')
     await waitFor(() => expect(document.querySelector('#map-place-1')).not.toBeNull())
     expect(document.querySelector('#map-place-2')).not.toBeNull()
 
     const toiletFilter = screen.getByRole('button', { name: 'Filter: Accessible Toilets' })
-    expect(toiletFilter).toHaveAttribute('aria-pressed', 'false')
     fireEvent.click(toiletFilter)
     expect(toiletFilter).toHaveAttribute('aria-pressed', 'true')
     await waitFor(() => expect(document.querySelector('#map-place-2')).toBeNull())
     expect(document.querySelector('#map-place-1')).not.toBeNull()
-    expect(screen.getByText('Showing 1 matching places')).toBeInTheDocument()
+
+    const status = screen.getByText('Showing 1 matching places')
+    expect(status.closest('[role="toolbar"]')).toBeNull()
+
+    // Select a category with zero matching markers and verify clear resets.
+    fireEvent.click(toiletFilter)
+    fireEvent.click(screen.getByRole('button', { name: 'Filter: Medical Institutions' }))
+    await waitFor(() => expect(document.querySelector('#map-place-1')).toBeNull())
+    expect(screen.getByText('Showing 0 matching places')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
     await waitFor(() => expect(document.querySelector('#map-place-2')).not.toBeNull())
+})
+
+it('Open now filter excludes confirmed-closed places while retaining hours-note and timezone-less places', async () => {
+    // 14:00 Asia/Shanghai (06:00 UTC): 08:00-20:00 is open, 01:00-02:00 is closed.
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-06T06:00:00Z') })
+    const places = [
+        syntheticPlace({
+            id: 10,
+            title: 'Confirmed Open Restroom',
+            openTimeStart: '08:00',
+            openTimeEnd: '20:00',
+            hoursTimezone: 'Asia/Shanghai',
+        }),
+        syntheticPlace({
+            id: 11,
+            title: 'Confirmed Closed Restroom',
+            openTimeStart: '01:00',
+            openTimeEnd: '02:00',
+            hoursTimezone: 'Asia/Shanghai',
+        }),
+        syntheticPlace({
+            id: 12,
+            title: 'Note Hours Restroom',
+            openingHoursNote: 'Weekdays 8:00-17:00, ring bell',
+            openTimeStart: null,
+            openTimeEnd: null,
+        }),
+        syntheticPlace({
+            id: 13,
+            title: 'No Timezone Restroom',
+            openTimeStart: '08:00',
+            openTimeEnd: '20:00',
+            hoursTimezone: undefined,
+        }),
+    ]
+    mountMapPage('/?lang=en', false, places)
+    await waitFor(() => expect(document.querySelector('#map-place-11')).not.toBeNull())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Filter: Open now' }))
+    await waitFor(() => expect(document.querySelector('#map-place-11')).toBeNull())
+    expect(document.querySelector('#map-place-10')).not.toBeNull()
+    expect(document.querySelector('#map-place-12')).not.toBeNull()
+    expect(document.querySelector('#map-place-13')).not.toBeNull()
 })
 
 it('gives every pin category a distinct interior symbol and distinct target pin', () => {
@@ -139,7 +222,7 @@ it('gives every pin category a distinct interior symbol and distinct target pin'
     expect(selectedPlaceIcons.accessible_toilet.options.className).toContain('is-selected')
 })
 
-it('shows single-category badge, updated date, and clear search button', async () => {
+it('shows single-category badge, updated date, and descriptive photo alt text', async () => {
     mountMapPage('/maps?panel=details&markerId=1&lang=en')
     await screen.findByRole('heading', { name: 'Metro Restroom' })
     const tags = document.querySelector('.place-tags')!
@@ -149,7 +232,7 @@ it('shows single-category badge, updated date, and clear search button', async (
     expect(img).toBeInTheDocument()
 })
 
-it('opens and closes the accessible photo lightbox with keyboard-friendly controls', async () => {
+it('opens lightbox, closes on Escape, and restores focus to the expand button', async () => {
     const place = syntheticPlace({
         title: 'East Gate Restroom',
         photos: [
@@ -162,8 +245,11 @@ it('opens and closes the accessible photo lightbox with keyboard-friendly contro
             <PlaceGallery place={place} mobile={false} />
         </UiLanguage>,
     )
-    fireEvent.click(screen.getByRole('button', { name: 'View full-size photo' }))
+    expect(screen.getByRole('group', { name: 'Photos' })).toBeInTheDocument()
+    const expandButton = screen.getByRole('button', { name: 'View full-size photo' })
+    fireEvent.click(expandButton)
     const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByRole('button', { name: 'Close full-size photo' })).toHaveFocus()
     expect(
         within(dialog).getByRole('img', { name: 'Photo of East Gate Restroom (1 of 2)' }),
     ).toBeInTheDocument()
@@ -171,8 +257,9 @@ it('opens and closes the accessible photo lightbox with keyboard-friendly contro
     expect(
         within(dialog).getByRole('img', { name: 'Photo of East Gate Restroom (2 of 2)' }),
     ).toBeInTheDocument()
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Close full-size photo' }))
+    fireEvent.keyDown(dialog, { key: 'Escape' })
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(expandButton).toHaveFocus()
 })
 
 it('orders Chinese navigation apps with AMap and Tencent Maps first', () => {
@@ -198,7 +285,7 @@ it('orders Chinese navigation apps with AMap and Tencent Maps first', () => {
     ])
 })
 
-it('supports accessible password show/hide toggle and contribution 24h preset', () => {
+it('supports clean password reveal button without conflicting aria-pressed and 24h contribution preset', () => {
     render(
         <UiLanguage language="en">
             <AccountField label="Password" type="password" value="secret" onChange={() => {}} />
@@ -207,12 +294,11 @@ it('supports accessible password show/hide toggle and contribution 24h preset', 
     const input = screen.getByLabelText('Password', { exact: true }) as HTMLInputElement
     expect(input.type).toBe('password')
     const toggle = screen.getByRole('button', { name: 'Show password' })
+    expect(toggle).not.toHaveAttribute('aria-pressed')
     fireEvent.click(toggle)
     expect(input.type).toBe('text')
-    expect(screen.getByRole('button', { name: 'Hide password' })).toHaveAttribute(
-        'aria-pressed',
-        'true',
-    )
+    const hide = screen.getByRole('button', { name: 'Hide password' })
+    expect(hide).not.toHaveAttribute('aria-pressed')
 
     cleanup()
     const onChange = vi.fn()
@@ -237,6 +323,12 @@ it('supports accessible password show/hide toggle and contribution 24h preset', 
     )
 })
 
+it('keeps mobile notices mounted when the sheet is expanded to full', () => {
+    const { container } = mountMapPage('/?lang=en&snap=full', true)
+    expect(document.getElementById('map-shell')).toHaveAttribute('data-snap', 'full')
+    expect(container.querySelector('.map-notices')).not.toBeNull()
+})
+
 it('exposes Choose map center button in contribution pick mode for screen-reader users', () => {
     const places = syntheticPlaces(1)
     vi.stubGlobal(
@@ -251,4 +343,78 @@ it('exposes Choose map center button in contribution pick mode for screen-reader
         fireEvent.click(pickCenter)
     })
     expect(screen.getByRole('form', { name: 'Contribution draft' })).toBeInTheDocument()
+})
+
+it('shows and dismisses the session-expired notice when /api/me transitions to 401', async () => {
+    vi.stubGlobal('innerWidth', 1440)
+    vi.stubGlobal('matchMedia', () => ({
+        matches: false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+    }))
+    vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(
+        () => [{ width: 100, height: 40 }] as unknown as DOMRectList,
+    )
+    let authed = true
+    let meCalls = 0
+    const places = syntheticPlaces(1)
+    vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input) => {
+            const parsed = new URL(String(input), 'http://localhost')
+            if (parsed.pathname === '/api/me') {
+                meCalls++
+                if (!authed) return new Response(null, { status: 401 })
+                return new Response(
+                    JSON.stringify({
+                        code: 0,
+                        message: 'ok',
+                        data: {
+                            publicId: 'u-1',
+                            username: 'alice',
+                            email: null,
+                            nickname: null,
+                            pronouns: null,
+                            signature: null,
+                            avatarUrl: null,
+                        },
+                    }),
+                    { headers: { 'Content-Type': 'application/json' } },
+                )
+            }
+            return new Response(JSON.stringify(places), {
+                headers: { 'Content-Type': 'application/json' },
+            })
+        }),
+    )
+    const client = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    clients.push(client)
+    render(
+        <QueryClientProvider client={client}>
+            <SessionProvider>
+                <MemoryRouter initialEntries={['/?lang=en']}>
+                    <LanguageProvider override="en">
+                        <PreferencesProvider>
+                            <MapPage />
+                        </PreferencesProvider>
+                    </LanguageProvider>
+                </MemoryRouter>
+            </SessionProvider>
+        </QueryClientProvider>,
+    )
+    await waitFor(() => expect(meCalls).toBeGreaterThanOrEqual(1))
+    await waitFor(() => expect(document.querySelector('#map-place-1')).not.toBeNull())
+    authed = false
+    window.dispatchEvent(new Event('focus'))
+    expect(
+        await screen.findByText('Your session expired. Please log in again.'),
+    ).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss notification' }))
+    await waitFor(() =>
+        expect(
+            screen.queryByText('Your session expired. Please log in again.'),
+        ).not.toBeInTheDocument(),
+    )
 })

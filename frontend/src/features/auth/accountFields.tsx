@@ -31,7 +31,6 @@ export function AccountField({
                     <DesignButton
                         className="password-visibility-toggle"
                         aria-label={ui.text(revealed ? 'Hide password' : 'Show password')}
-                        aria-pressed={revealed}
                         disabled={props.disabled}
                         onClick={() => setRevealed((current) => !current)}
                     >

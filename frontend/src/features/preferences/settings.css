@@ -1,7 +1,7 @@
 .preferences-content {
     position: relative;
     color: var(--ui-text-primary);
-    font: 400 15px/1.45 var(--ui-font-body);
+    font: 400 0.9375rem/1.45 var(--ui-font-body);
 }
 .preferences-content .language-options {
     position: static;
@@ -30,7 +30,7 @@
 }
 .display-group-label {
     margin: 0 4px;
-    font: 600 13px/18px var(--ui-font-body);
+    font: 600 0.8125rem/1.38 var(--ui-font-body);
     color: var(--ui-text-muted);
 }
 .display-switch-row {
@@ -45,7 +45,7 @@
     border: 1px solid var(--ui-border-subtle);
     background: var(--ui-card-surface);
     color: var(--ui-text-primary);
-    font: 500 15px/20px var(--ui-font-body);
+    font: 500 0.9375rem/1.33 var(--ui-font-body);
     text-align: left;
 }
 .display-switch-row[aria-checked='true'] {
@@ -58,7 +58,7 @@
     border-radius: var(--ui-pill-radius);
     background: var(--ui-surface-secondary);
     color: var(--ui-text-secondary);
-    font: 600 12px/16px var(--ui-font-body);
+    font: 600 0.75rem/1.33 var(--ui-font-body);
 }
 .display-switch-row[aria-checked='true'] .display-switch-state {
     background: var(--ui-brand);
@@ -76,7 +76,7 @@
     margin: 0;
 }
 .preference-form label {
-    font: 600 14px/20px var(--ui-font-body);
+    font: 600 0.875rem/1.43 var(--ui-font-body);
     color: var(--ui-text-secondary);
 }
 .preference-form input {
@@ -88,13 +88,13 @@
     background: var(--ui-input-surface);
     color: var(--ui-text-primary);
     padding: 10px 14px;
-    font: 400 16px/22px var(--ui-font-body);
+    font: 400 1rem/1.38 var(--ui-font-body);
 }
 .preference-form .design-button {
     min-height: 44px;
     background: var(--ui-brand);
     color: var(--ui-on-brand);
-    font: 600 15px/20px var(--ui-font-body);
+    font: 600 0.9375rem/1.33 var(--ui-font-body);
     border-radius: var(--ui-control-radius);
 }
 @media (hover: hover) {
@@ -113,7 +113,7 @@
 }
 .mobile-preferences h1 {
     padding-right: 48px;
-    font: 600 22px/1.3 var(--ui-font-heading);
+    font: 600 1.375rem/1.3 var(--ui-font-heading);
     margin: 0 0 16px;
     color: var(--ui-text-primary);
 }
@@ -157,7 +157,7 @@
     backdrop-filter: var(--ui-backdrop-blur);
     box-shadow: var(--ui-shadow-md);
     color: var(--ui-text-primary);
-    font: 400 15px/20px var(--ui-font-body);
+    font: 400 0.9375rem/1.33 var(--ui-font-body);
     outline: none;
     transform-origin: var(--radix-popover-content-transform-origin);
     animation: settings-popover-in 120ms ease-out;
@@ -176,7 +176,7 @@
     padding: 10px 12px;
     gap: 10px;
     border-radius: 0;
-    font: 500 15px/20px var(--ui-font-body);
+    font: 500 0.9375rem/1.33 var(--ui-font-body);
     white-space: normal;
 }
 .settings-popover .language-options .design-button[aria-checked='true'] {
@@ -200,7 +200,7 @@
 .settings-popover .preference-form p {
     margin: 0;
     color: var(--ui-danger);
-    font-size: 13px;
+    font-size: 0.8125rem;
 }
 .settings-popover[data-panel='about'] {
     width: 336px;
@@ -226,11 +226,11 @@
 .preference-about h2 {
     margin: 0;
     color: var(--ui-brand-deep);
-    font: 500 24px/1.2 var(--ui-font-logo);
+    font: 500 1.5rem/1.2 var(--ui-font-logo);
 }
 .preferences-content .preference-about p {
     margin: 0;
-    font: 400 14px/1.5 var(--ui-font-body);
+    font: 400 0.875rem/1.5 var(--ui-font-body);
 }
 .preferences-content .preference-about .about-version,
 .preferences-content .preference-about .about-footer {
@@ -238,7 +238,7 @@
 }
 .preferences-content .preference-about .about-tagline {
     color: var(--ui-brand-deep);
-    font-size: 15px;
+    font-size: 0.9375rem;
     font-weight: 600;
     text-wrap: balance;
 }
@@ -266,7 +266,7 @@
     }
 }
 .preference-about .about-repository-url {
-    font-size: 13px;
+    font-size: 0.8125rem;
     line-height: 1.5;
 }
 .preference-about .about-footer {
@@ -275,7 +275,7 @@
 }
 .preferences-content .preference-about .about-version,
 .preferences-content .preference-about .about-attribution {
-    font-size: 13px;
+    font-size: 0.8125rem;
 }
 @keyframes settings-popover-in {
     from {

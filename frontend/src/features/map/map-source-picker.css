@@ -27,7 +27,7 @@
 .map-source-title {
     margin: 0 0 12px;
     text-align: center;
-    font: 600 15px/20px var(--ui-font-heading);
+    font: 600 0.9375rem/1.33 var(--ui-font-heading);
     color: var(--ui-text-primary);
 }
 .map-source-grid {
@@ -48,7 +48,7 @@
     color: var(--ui-text-primary);
     white-space: normal;
     text-align: center;
-    font: 500 13px/18px var(--ui-font-body);
+    font: 500 0.8125rem/1.38 var(--ui-font-body);
     border-radius: 16px;
 }
 .map-source-card:disabled {
@@ -86,15 +86,15 @@
 .map-source-status {
     margin-top: -2px;
     color: var(--ui-text-muted);
-    font-size: 12px;
-    line-height: 16px;
+    font-size: 0.75rem;
+    line-height: 1rem;
 }
 .map-source-options .map-source-credits,
 .preferences-content .map-source-options .map-source-credits {
     margin: 12px 0 0;
     text-align: center;
     color: var(--ui-text-muted);
-    font: 400 12px/16px var(--ui-font-body);
+    font: 400 0.75rem/1.33 var(--ui-font-body);
 }
 .map-source-options .map-source-credits a {
     color: inherit;

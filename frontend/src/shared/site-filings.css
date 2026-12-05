@@ -26,5 +26,5 @@
     padding: 4px 11px calc(4px + env(safe-area-inset-bottom, 0px));
     background: var(--ui-panel-surface);
     text-align: right;
-    font: 400 11px/1.4 var(--ui-font-body);
+    font: 400 0.6875rem/1.4 var(--ui-font-body);
 }

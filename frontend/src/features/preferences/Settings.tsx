@@ -268,7 +268,7 @@ export function SettingsContent({
             {panel === 'display' && (
                 <div className="display-preferences">
                     <div className="display-group">
-                        <h3 className="display-group-label">{ui.text('Appearance')}</h3>
+                        <h2 className="display-group-label">{ui.text('Appearance')}</h2>
                         <Choices<ThemePreference>
                             label={ui.text('Appearance')}
                             value={preferences.theme}
@@ -281,7 +281,7 @@ export function SettingsContent({
                         />
                     </div>
                     <div className="display-group">
-                        <h3 className="display-group-label">{ui.text('Text size')}</h3>
+                        <h2 className="display-group-label">{ui.text('Text size')}</h2>
                         <Choices<TextScalePreference>
                             label={ui.text('Text size')}
                             value={preferences.textScale}
@@ -299,7 +299,7 @@ export function SettingsContent({
                         onClick={() => update({ highContrast: !preferences.highContrast })}
                     >
                         <span>{ui.text('High contrast mode')}</span>
-                        <span className="display-switch-state">
+                        <span className="display-switch-state" aria-hidden="true">
                             {ui.text(preferences.highContrast ? 'On' : 'Off')}
                         </span>
                     </DesignButton>
