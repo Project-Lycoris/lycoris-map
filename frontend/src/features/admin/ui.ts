@@ -6,7 +6,8 @@ const messages = {
     'Original content shown because this translation is unavailable.': '此语言暂无译文，显示原文。',
     Pages: '分页',
     'Check the title and both opening times.': '请检查标题及开放和关闭时间。',
-    'This saves the changes as approved content.': '修改将保存为已审核通过的内容。',
+    'This saves changes while keeping the current review status.':
+        '修改将直接保存，原有审核状态保持不变。',
     'Restore this account?': '恢复此账号？',
     Administration: '管理',
     'Back to map': '返回地图',
@@ -59,7 +60,7 @@ const messages = {
     Language: '语言',
     Location: '位置',
     Submitted: '提交时间',
-    'Edit approved content': '修改并通过内容',
+    'Edit place content': '编辑点位内容',
     'Review status': '审核状态',
     'Image unavailable.': '图片暂不可用。',
     'Server update required': '等待服务器更新',

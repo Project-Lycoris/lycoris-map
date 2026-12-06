@@ -24,6 +24,26 @@ end
 return {count, redis.call('PTTL', KEYS[1])}
 "#;
 
+/// 幂等限流：KEYS `[count_key, dedup_key]`，ARGV `[max_attempts, window_ms]`；
+/// 若 `dedup_key` 已存在则直接放行（不重复扣减配额）；否则若 `count >= max_attempts`
+/// 返回限流与剩余 TTL，未达上限时原子递增并写入 `dedup_key`（与计数同窗口过期）。
+const INCR_IDEMPOTENT_SCRIPT: &str = r#"
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  return {0, 0}
+end
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+local max_attempts = tonumber(ARGV[1])
+if current >= max_attempts then
+  return {1, redis.call('PTTL', KEYS[1])}
+end
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+redis.call('SET', KEYS[2], '1', 'PX', ARGV[2])
+return {0, 0}
+"#;
+
 /// 登录原子预占：KEYS `[acct, ip]`，ARGV `[max_acct, max_ip, window_ms]`；
 /// 返回 `{是否触发, 剩余 TTL(ms)}`。任一已达上限则只读返回、不自增；否则两个都 `INCR`
 /// （首次自增时 `PEXPIRE`）并返回允许。这样每个进行中的尝试都先占一个名额，杜绝突发绕过。
@@ -151,6 +171,37 @@ impl RegisterRateLimiter {
         .await;
         match count {
             Ok(Ok((count, _))) if count <= self.max_attempts => RateLimitOutcome::Allowed,
+            Ok(Ok((_, ttl_ms))) => RateLimitOutcome::Limited {
+                retry_after_seconds: retry_after_seconds(ttl_ms),
+            },
+            Ok(Err(_)) | Err(_) => RateLimitOutcome::Unavailable,
+        }
+    }
+
+    /// 按 `(subject, request_id)` 原子幂等扣减配额：同一幂等键的并发重放只消耗 1 次额度。
+    pub async fn try_acquire_subject_idempotent(
+        &self,
+        subject: &str,
+        request_id: &str,
+    ) -> RateLimitOutcome {
+        let count_key = format!("{}:{}", self.namespace, subject);
+        let dedup_key = format!(
+            "{}:req:{}:{}",
+            self.namespace,
+            subject,
+            identity_key(request_id)
+        );
+        let result = tokio::time::timeout(
+            self.command_timeout,
+            self.redis.eval::<(i64, i64), _, _, _>(
+                INCR_IDEMPOTENT_SCRIPT,
+                vec![count_key, dedup_key],
+                vec![self.max_attempts.to_string(), self.window_ms.to_string()],
+            ),
+        )
+        .await;
+        match result {
+            Ok(Ok((0, _))) => RateLimitOutcome::Allowed,
             Ok(Ok((_, ttl_ms))) => RateLimitOutcome::Limited {
                 retry_after_seconds: retry_after_seconds(ttl_ms),
             },

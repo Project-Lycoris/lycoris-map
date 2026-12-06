@@ -12,6 +12,7 @@ export class ApiError extends Error {
     readonly code: number | undefined
     readonly requestId: string | undefined
     readonly body: string | undefined
+    readonly retryAfterSeconds: number | undefined
     readonly accessDenied: boolean
 
     constructor(
@@ -22,6 +23,7 @@ export class ApiError extends Error {
             code?: number | undefined
             requestId?: string | undefined
             body?: string | undefined
+            retryAfterSeconds?: number | undefined
             accessDenied?: boolean
         } = {},
     ) {
@@ -32,6 +34,7 @@ export class ApiError extends Error {
         this.code = options.code
         this.requestId = options.requestId
         this.body = options.body
+        this.retryAfterSeconds = options.retryAfterSeconds
         this.accessDenied = options.accessDenied === true
     }
 

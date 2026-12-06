@@ -1,10 +1,21 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n    t.marker_id, t.language, t.title, t.description, t.source_hash\nFROM map_marker_translations t\nJOIN map_markers m ON m.id = t.marker_id\nWHERE m.is_public = true\n  AND m.review_status = 'APPROVED'\n  AND m.deactivated = false\n  AND t.language IN ('en', 'zh')\n  AND (\n    lower(t.title) LIKE $1 ESCAPE '\\'\n    OR (t.description IS NOT NULL AND lower(t.description) LIKE $1 ESCAPE '\\')\n  )\nORDER BY t.id ASC\nLIMIT 200\n",
+  "query": "SELECT\n    t.id, t.marker_id, t.language, t.title, t.description, t.source_hash\nFROM map_marker_translations t\nJOIN map_markers m ON m.id = t.marker_id\nWHERE m.is_public = true\n  AND m.review_status = 'APPROVED'\n  AND m.deactivated = false\n  AND t.language IN ('en', 'zh')\n  AND t.id > $2\n  AND public.translation_search_text(t.title, t.description) LIKE lower($1) ESCAPE '\\'\n  AND (\n    lower(t.title) LIKE lower($1) ESCAPE '\\'\n    OR (t.description IS NOT NULL AND lower(t.description) LIKE lower($1) ESCAPE '\\')\n  )\nORDER BY t.id ASC\nLIMIT 200\n",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "map_marker_translations",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
         "name": "marker_id",
         "type_info": "Int8",
         "origin": {
@@ -15,7 +26,7 @@
         }
       },
       {
-        "ordinal": 1,
+        "ordinal": 2,
         "name": "language",
         "type_info": "Varchar",
         "origin": {
@@ -26,7 +37,7 @@
         }
       },
       {
-        "ordinal": 2,
+        "ordinal": 3,
         "name": "title",
         "type_info": "Varchar",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "description",
         "type_info": "Text",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "source_hash",
         "type_info": "Varchar",
         "origin": {
@@ -61,10 +72,12 @@
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Text",
+        "Int8"
       ]
     },
     "nullable": [
+      false,
       false,
       false,
       false,
@@ -72,5 +85,5 @@
       false
     ]
   },
-  "hash": "9cba8cc90711efed530a9f0a7f458061c07c6b5696a15b55a6537314ccc46c99"
+  "hash": "dc9c1783ff2846b81de69216d102206300203a8c5269278b27acfbd2c2493115"
 }

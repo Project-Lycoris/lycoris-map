@@ -49,6 +49,29 @@ pub struct TranslationRow {
     pub source_hash: String,
 }
 
+/// 译文检索候选行（携带主键 `id` 用于 keyset 分页跳过过期译文）。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SearchTranslationRow {
+    pub id: i64,
+    pub marker_id: i64,
+    pub language: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub source_hash: String,
+}
+
+impl SearchTranslationRow {
+    pub fn into_translation(self) -> TranslationRow {
+        TranslationRow {
+            marker_id: self.marker_id,
+            language: self.language,
+            title: self.title,
+            description: self.description,
+            source_hash: self.source_hash,
+        }
+    }
+}
+
 /// 响应 DTO，字段与 Java `MapMarker` 的成功响应一致。
 ///
 /// `contentLanguage` 为读取时计算的临时字段（原实体为 `@Transient`）。

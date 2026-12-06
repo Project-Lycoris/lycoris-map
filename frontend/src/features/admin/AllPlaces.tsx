@@ -555,9 +555,9 @@ export function AllPlaceEditor({
         [error, setError] = useState(''),
         [saving, setSaving] = useState(false)
     return (
-        <section className="review-editor" aria-label={ui.message('Edit approved content')}>
+        <section className="review-editor" aria-label={ui.message('Edit place content')}>
             <h3>
-                {ui.message('Edit approved content')} · #{marker.id}
+                {ui.message('Edit place content')} · #{marker.id}
             </h3>
             <form
                 onSubmit={(event) => {
@@ -586,9 +586,9 @@ export function AllPlaceEditor({
                     aria-labelledby="edit-confirm-title"
                 >
                     <h4 id="edit-confirm-title">
-                        {ui.message('Edit approved content')} · {pending.title}
+                        {ui.message('Edit place content')} · {pending.title}
                     </h4>
-                    <p>{ui.message('This saves the changes as approved content.')}</p>
+                    <p>{ui.message('This saves changes while keeping the current review status.')}</p>
                     <div className="admin-actions">
                         <DesignButton
                             disabled={saving}

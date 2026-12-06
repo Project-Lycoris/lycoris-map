@@ -21,7 +21,9 @@ use serde_json::json;
 use crate::app::AppState;
 use crate::auth::{AdminUser, CurrentUser, Identity};
 use crate::error::{ApiError, ErrorShape};
-use crate::modules::markers::http::{enforce_ugc_rate_limit, json_marker, json_markers};
+use crate::modules::markers::http::{
+    enforce_ugc_rate_limit, enforce_ugc_rate_limit_idempotent, json_marker, json_markers,
+};
 use crate::modules::markers::localization;
 use crate::modules::markers::model::{MarkerRow, Viewer};
 use crate::modules::markers::moderation::proposer_stats;
@@ -86,12 +88,16 @@ struct LangQuery {
 #[serde(rename_all = "camelCase")]
 struct ApproveBody {
     changes: Option<MarkerUpdateRequest>,
+    #[serde(default)]
+    expected_version: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RejectBody {
     pub reason: Option<String>,
+    #[serde(default)]
+    pub expected_version: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -209,12 +215,12 @@ async fn create(
 ) -> Response {
     let actor = actor_of(&user.0);
     if !actor.is_admin {
-        let is_replay = match request
+        let client_key = request
             .client_request_id
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+            .filter(|value| !value.is_empty());
+        let is_persisted_replay = match client_key {
             Some(key) => matches!(
                 state
                     .markers_write
@@ -224,11 +230,24 @@ async fn create(
             ),
             None => false,
         };
-        if !is_replay
-            && let Some(response) =
-                enforce_ugc_rate_limit(&state.marker_create_rate_limiter, &actor.public_id).await
-        {
-            return response;
+        if !is_persisted_replay {
+            let blocked = match client_key {
+                Some(key) => {
+                    enforce_ugc_rate_limit_idempotent(
+                        &state.marker_create_rate_limiter,
+                        &actor.public_id,
+                        key,
+                    )
+                    .await
+                }
+                None => {
+                    enforce_ugc_rate_limit(&state.marker_create_rate_limiter, &actor.public_id)
+                        .await
+                }
+            };
+            if let Some(response) = blocked {
+                return response;
+            }
         }
     }
     let request_language = localization::from_headers(&headers);
@@ -715,10 +734,13 @@ async fn admin_approve(
 ) -> Response {
     let actor = actor_of(&admin.0);
     let request_language = localization::from_headers(&headers);
-    let changes = body.0.and_then(|body| body.changes);
+    let (changes, expected_version) = match body.0 {
+        Some(body) => (body.changes, body.expected_version),
+        None => (None, None),
+    };
     match state
         .markers_write
-        .approve_marker_with(&actor, id, changes, request_language)
+        .approve_marker_with_options(&actor, id, changes, request_language, expected_version)
         .await
     {
         Ok(row) => {
@@ -738,10 +760,13 @@ async fn admin_reject(
     Query(query): Query<LangQuery>,
     body: OptionalMarkerJsonBody<RejectBody>,
 ) -> Response {
-    let reason = body.0.and_then(|body| body.reason);
+    let (reason, expected_version) = match body.0 {
+        Some(body) => (body.reason, body.expected_version),
+        None => (None, None),
+    };
     match state
         .markers_write
-        .reject_marker_with_reason(&actor_of(&admin.0), id, reason.as_deref())
+        .reject_marker_with_options(&actor_of(&admin.0), id, reason.as_deref(), expected_version)
         .await
     {
         Ok(row) => {

@@ -159,7 +159,7 @@ export function MarkerEditor({ marker, close }: { marker: Marker; close: () => v
     return (
         <section className="admin-card admin-editor">
             <h2>
-                {ui.message('Edit approved content')} · #{marker.id}
+                {ui.message('Edit place content')} · #{marker.id}
             </h2>
             <form
                 onSubmit={(event) => {
@@ -171,8 +171,10 @@ export function MarkerEditor({ marker, close }: { marker: Marker; close: () => v
                     }
                     setError('')
                     work.confirm({
-                        label: `${ui.message('Edit approved content')} · ${draft.title}`,
-                        detail: ui.message('This saves the changes as approved content.'),
+                        label: `${ui.message('Edit place content')} · ${draft.title}`,
+                        detail: ui.message(
+                            'This saves changes while keeping the current review status.',
+                        ),
                         action: async (signal) => {
                             await editMarker(marker.id, result.data, signal)
                             close()

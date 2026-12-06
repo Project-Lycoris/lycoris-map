@@ -163,6 +163,9 @@ pub struct Config {
     pub ugc_marker_edit_rate_limit_window: Duration,
     pub ugc_marker_image_rate_limit_max: u32,
     pub ugc_marker_image_rate_limit_window: Duration,
+    /// 断点续传是否写入 `marker_image_upload_chunks` 分片表（默认 true）。
+    /// 多实例滚动升级阶段 1 可先置 false 保持与 0013 二进制互通，待旧实例下线后再开启。
+    pub resumable_upload_chunks_enabled: bool,
     // —— 阶段 2：密码与管理员 ——
     pub bcrypt_cost: u32,
     /// 管理员重置用户密码时写入的密码。生产环境未配置时为 `None`，重置接口拒绝执行，
@@ -227,6 +230,7 @@ impl Config {
             ugc_marker_edit_rate_limit_window: DEFAULT_UGC_MARKER_EDIT_RATE_LIMIT_WINDOW,
             ugc_marker_image_rate_limit_max: DEFAULT_UGC_MARKER_IMAGE_RATE_LIMIT_MAX,
             ugc_marker_image_rate_limit_window: DEFAULT_UGC_MARKER_IMAGE_RATE_LIMIT_WINDOW,
+            resumable_upload_chunks_enabled: true,
             bcrypt_cost: DEFAULT_BCRYPT_COST,
             admin_default_user_password: Some(DEFAULT_ADMIN_USER_PASSWORD.to_string()),
         }
@@ -417,6 +421,7 @@ impl Config {
                 "UGC_MARKER_IMAGE_RATE_LIMIT_WINDOW_SECONDS",
                 DEFAULT_UGC_MARKER_IMAGE_RATE_LIMIT_WINDOW.as_secs(),
             )?,
+            resumable_upload_chunks_enabled: parse_bool("RESUMABLE_UPLOAD_CHUNKS_ENABLED", true)?,
             password_max_concurrency: parse_password_max_concurrency("PASSWORD_MAX_CONCURRENCY")?,
             bcrypt_cost,
             admin_default_user_password,

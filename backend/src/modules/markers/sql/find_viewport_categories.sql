@@ -13,4 +13,3 @@ WHERE m.is_public = true
   AND m.lng BETWEEN $3 AND $4
   AND m.categories && $5::text[]
 ORDER BY m.id ASC
-LIMIT 5000

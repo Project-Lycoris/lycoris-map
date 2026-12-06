@@ -12,4 +12,3 @@ WHERE m.is_public = true
   AND m.lat BETWEEN $1 AND $2
   AND m.lng BETWEEN $3 AND $4
 ORDER BY m.id ASC
-LIMIT 5000

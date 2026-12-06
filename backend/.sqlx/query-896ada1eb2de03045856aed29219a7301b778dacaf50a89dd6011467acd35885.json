@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE map_markers\nSET review_note = $2,\n    reviewed_at = CASE WHEN $3 THEN now() ELSE reviewed_at END\nWHERE id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Varchar",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "896ada1eb2de03045856aed29219a7301b778dacaf50a89dd6011467acd35885"
+}

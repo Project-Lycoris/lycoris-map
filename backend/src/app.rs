@@ -315,8 +315,11 @@ fn build_cors(origins: &[axum::http::HeaderValue]) -> CorsLayer {
             HeaderName::from_static("x-app-language"),
         ])
         .allow_origin(AllowOrigin::list(origins.to_vec()))
-        // 允许来源的浏览器可读取服务端回填的关联头，便于把前端错误关联到服务端日志。
-        .expose_headers([HeaderName::from_static(REQUEST_ID_HEADER)])
+        // 允许来源的浏览器可读取服务端回填的关联头与限流退避头。
+        .expose_headers([
+            HeaderName::from_static(REQUEST_ID_HEADER),
+            header::RETRY_AFTER,
+        ])
 }
 
 /// 把 tower-http 全局请求体上限产生的 413（空体/文本）统一为 `GlobalExceptionHandler` 的

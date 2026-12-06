@@ -5,7 +5,9 @@
 
 use sqlx::PgPool;
 
-use crate::modules::markers::model::{MarkerPhoto, MarkerRow, TranslationRow};
+use crate::modules::markers::model::{
+    MarkerPhoto, MarkerRow, SearchTranslationRow, TranslationRow,
+};
 
 /// `map_markers` 读取仓储。
 #[derive(Debug, Clone)]
@@ -60,15 +62,17 @@ impl MarkerRepository {
         .await
     }
 
-    /// 译文模糊匹配（哈希有效性由服务层校验）。
+    /// 译文模糊匹配（keyset 分页，哈希有效性由服务层校验）。
     pub async fn search_translations(
         &self,
-        query: &str,
-    ) -> Result<Vec<TranslationRow>, sqlx::Error> {
+        pattern: &str,
+        after_id: i64,
+    ) -> Result<Vec<SearchTranslationRow>, sqlx::Error> {
         sqlx::query_file_as!(
-            TranslationRow,
+            SearchTranslationRow,
             "src/modules/markers/sql/search_translations.sql",
-            query
+            pattern,
+            after_id
         )
         .fetch_all(&self.pool)
         .await

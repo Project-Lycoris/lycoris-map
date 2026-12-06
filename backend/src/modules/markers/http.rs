@@ -154,7 +154,14 @@ async fn nearby_duplicates(
         )
         .await
     {
-        Ok(markers) => json_markers(&markers),
+        Ok(markers) => {
+            let mut response = json_markers(&markers);
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            response
+        }
         Err(error) => error_response(error),
     }
 }
@@ -232,21 +239,23 @@ async fn upload_image(
     user: CurrentUser,
     mut multipart: Multipart,
 ) -> Response {
-    let bytes = match read_file_field(&mut multipart, "file", crate::media::MAX_UPLOAD_BYTES).await
-    {
-        Ok(bytes) => bytes,
-        Err(error) => return file_field_response(error, ErrorShape::Text),
-    };
-
     let lang = localization::for_read(params.lang.as_deref(), &headers);
     let identity = &user.0;
     let public_id = identity.user.public_id.to_string();
+    // 先校验限流再读入 multipart 体，避免已限流账号仍消耗 5 MiB 请求体缓冲。
     if !identity.is_admin()
         && let Some(response) =
             enforce_ugc_rate_limit(&state.marker_image_rate_limiter, &public_id).await
     {
         return response;
     }
+
+    let bytes = match read_file_field(&mut multipart, "file", crate::media::MAX_UPLOAD_BYTES).await
+    {
+        Ok(bytes) => bytes,
+        Err(error) => return file_field_response(error, ErrorShape::Text),
+    };
+
     let viewer = Viewer {
         public_id: Some(public_id.as_str()),
         role: identity.user.role.as_str(),
@@ -300,7 +309,24 @@ pub(crate) async fn enforce_ugc_rate_limit(
     limiter: &RegisterRateLimiter,
     subject: &str,
 ) -> Option<Response> {
-    match limiter.try_acquire_subject(subject).await {
+    ugc_rate_limit_response(limiter.try_acquire_subject(subject).await)
+}
+
+/// 幂等 UGC 限流校验：同一 `(subject, request_id)` 并发或窗口内重放只消耗 1 次额度。
+pub(crate) async fn enforce_ugc_rate_limit_idempotent(
+    limiter: &RegisterRateLimiter,
+    subject: &str,
+    request_id: &str,
+) -> Option<Response> {
+    ugc_rate_limit_response(
+        limiter
+            .try_acquire_subject_idempotent(subject, request_id)
+            .await,
+    )
+}
+
+fn ugc_rate_limit_response(outcome: RateLimitOutcome) -> Option<Response> {
+    match outcome {
         RateLimitOutcome::Allowed => None,
         RateLimitOutcome::Limited {
             retry_after_seconds,

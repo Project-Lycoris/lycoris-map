@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- 空间近距重复点位检查：返回半径内公开已审核点位，以及（已登录时）本人待审点位。\n-- 参数：$1=lat, $2=lng, $3=radius_meters, $4=categories (nullable text[]), $5=caller_public_id (nullable text)\nWITH candidates AS (\n    SELECT\n        m.id,\n        ST_Distance(\n            m.location,\n            ST_SetSRID(ST_MakePoint($2::double precision, $1::double precision), 4326)::geography,\n            false\n        ) AS distance\n    FROM public.map_markers m\n    WHERE m.is_public = true\n      AND m.review_status = 'APPROVED'\n      AND m.deactivated = false\n      AND m.location IS NOT NULL\n      AND ($4::text[] IS NULL OR m.categories && $4::text[])\n      AND ST_DWithin(\n            m.location,\n            ST_SetSRID(ST_MakePoint($2::double precision, $1::double precision), 4326)::geography,\n            $3::double precision,\n            false\n          )\n    UNION ALL\n    SELECT\n        m.id,\n        ST_Distance(\n            m.location,\n            ST_SetSRID(ST_MakePoint($2::double precision, $1::double precision), 4326)::geography,\n            false\n        ) AS distance\n    FROM public.map_markers m\n    WHERE $5::text IS NOT NULL\n      AND m.user_public_id = $5::text\n      AND m.review_status = 'PENDING'\n      AND m.deactivated = false\n      AND m.location IS NOT NULL\n      AND ($4::text[] IS NULL OR m.categories && $4::text[])\n      AND ST_DWithin(\n            m.location,\n            ST_SetSRID(ST_MakePoint($2::double precision, $1::double precision), 4326)::geography,\n            $3::double precision,\n            false\n          )\n)\nSELECT\n    m.id, m.version, m.lat, m.lng, m.category, m.title, m.description,\n    m.source_language, m.is_public, m.username, m.user_public_id,\n    m.client_request_id, m.is_active, m.open_time_start, m.open_time_end,\n    m.review_status, m.last_edited_by, m.last_edited_by_public_id,\n    m.last_edited_by_owner, m.mark_image, m.venue_type, m.categories,\n    m.opening_hours_note, m.deactivated, m.created_at, m.updated_at\nFROM public.map_markers m\nJOIN candidates c ON c.id = m.id\nORDER BY c.distance ASC, m.id ASC\nLIMIT 10\n",
+  "query": "SELECT\n    id, version, lat, lng, category, title, description, source_language,\n    is_public, username, user_public_id, client_request_id, is_active,\n    open_time_start, open_time_end, review_status, last_edited_by,\n    last_edited_by_public_id, last_edited_by_owner, mark_image, venue_type, categories, opening_hours_note, deactivated, created_at, updated_at\nFROM map_markers m\nWHERE m.is_public = true\n  AND m.review_status = 'APPROVED'\n  AND m.deactivated = false\n  AND m.location IS NOT NULL\n  AND m.location::geometry && ST_MakeEnvelope($3::double precision, $1::double precision, $4::double precision, $2::double precision, 4326)\n  AND m.lat BETWEEN $1 AND $2\n  AND m.lng BETWEEN $3 AND $4\n  AND m.categories && $5::text[]\nORDER BY m.id ASC\n",
   "describe": {
     "columns": [
       {
@@ -295,8 +295,8 @@
         "Float8",
         "Float8",
         "Float8",
-        "TextArray",
-        "Text"
+        "Float8",
+        "TextArray"
       ]
     },
     "nullable": [
@@ -328,5 +328,5 @@
       false
     ]
   },
-  "hash": "1767e172f0e90412fd783eec7042611ebad3f6426960457703de5a10f0cf6da5"
+  "hash": "92d60d678cb10546f0c9cf8d596c13d34a8d2bb0fa299eee251c0b1b2351de24"
 }

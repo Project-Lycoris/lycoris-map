@@ -238,64 +238,63 @@ async fn start(
             "Username too long for image contributions",
         ));
     }
-    // Bounded opportunistic expiry: reclaim both chunk rows and legacy staged bytes atomically,
-    // and prune ancient expired receipts (> 30 days) so the table cannot grow unboundedly.
-    sqlx::query(
-        "WITH expired AS (
-            UPDATE marker_image_uploads
-            SET status='EXPIRED', staged_bytes=''::bytea
-            WHERE upload_id IN (
-                SELECT upload_id FROM marker_image_uploads
-                WHERE status='UPLOADING' AND expires_at <= now()
-                ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
-            )
-            RETURNING upload_id
-        )
-        DELETE FROM marker_image_upload_chunks
-        WHERE upload_id IN (SELECT upload_id FROM expired)",
-    )
-    .execute(&state.db)
-    .await?;
-    sqlx::query(
-        "DELETE FROM marker_image_uploads
-         WHERE upload_id IN (
-            SELECT upload_id FROM marker_image_uploads
-            WHERE status='EXPIRED' AND expires_at <= now() - interval '30 days'
-            ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
-         )",
-    )
-    .execute(&state.db)
-    .await?;
-
-    // Check rate limit BEFORE opening a PG transaction (never hold DB locks across Redis I/O),
-    // and skip rate-limiting idempotent replays of an existing clientRequestId.
+    // Check rate limit BEFORE opening a PG transaction or running any expiry cleanup,
+    // and use atomic (owner, clientRequestId) dedup so concurrent retries consume at most 1 slot.
     let owner_uuid = identity(&user);
-    if !user.0.is_admin() {
-        let already_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM marker_image_uploads WHERE owner_public_id=$1 AND client_request_id=$2)",
-        )
-        .bind(owner_uuid)
-        .bind(request_id)
-        .fetch_one(&state.db)
-        .await?;
-        if !already_exists {
-            match state
-                .marker_image_rate_limiter
-                .try_acquire_subject(&owner_uuid.to_string())
-                .await
-            {
-                RateLimitOutcome::Allowed => {}
-                RateLimitOutcome::Limited {
-                    retry_after_seconds,
-                } => return Err(UploadError::rate_limited(retry_after_seconds)),
-                RateLimitOutcome::Unavailable => {
-                    return Err(UploadError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Upload service temporarily unavailable",
-                    ));
-                }
+    let already_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM marker_image_uploads WHERE owner_public_id=$1 AND client_request_id=$2)",
+    )
+    .bind(owner_uuid)
+    .bind(request_id)
+    .fetch_one(&state.db)
+    .await?;
+    if !already_exists && !user.0.is_admin() {
+        match state
+            .marker_image_rate_limiter
+            .try_acquire_subject_idempotent(&owner_uuid.to_string(), &request_id.to_string())
+            .await
+        {
+            RateLimitOutcome::Allowed => {}
+            RateLimitOutcome::Limited {
+                retry_after_seconds,
+            } => return Err(UploadError::rate_limited(retry_after_seconds)),
+            RateLimitOutcome::Unavailable => {
+                return Err(UploadError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Upload service temporarily unavailable",
+                ));
             }
         }
+    }
+
+    // Only run bounded opportunistic cleanup for newly-admitted starts (never on throttled requests or replays).
+    if !already_exists {
+        sqlx::query(
+            "WITH expired AS (
+                UPDATE marker_image_uploads
+                SET status='EXPIRED', staged_bytes=''::bytea
+                WHERE upload_id IN (
+                    SELECT upload_id FROM marker_image_uploads
+                    WHERE status='UPLOADING' AND expires_at <= now()
+                    ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
+                )
+                RETURNING upload_id
+            )
+            DELETE FROM marker_image_upload_chunks
+            WHERE upload_id IN (SELECT upload_id FROM expired)",
+        )
+        .execute(&state.db)
+        .await?;
+        sqlx::query(
+            "DELETE FROM marker_image_uploads
+             WHERE upload_id IN (
+                SELECT upload_id FROM marker_image_uploads
+                WHERE status='EXPIRED' AND expires_at <= now() - interval '30 days'
+                ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
+             )",
+        )
+        .execute(&state.db)
+        .await?;
     }
 
     let mut tx = state.db.begin().await?;
@@ -306,13 +305,25 @@ async fn start(
         .await?;
     let old = sqlx::query_as::<_, Upload>("SELECT upload_id, marker_id, total_bytes, sha256, received_bytes, status, expires_at FROM marker_image_uploads WHERE owner_public_id=$1 AND client_request_id=$2 FOR UPDATE")
         .bind(owner_uuid).bind(request_id).fetch_optional(&mut *tx).await?;
-    if let Some(old) = old {
+    if let Some(mut old) = old {
         if old.marker_id != id || old.total_bytes != input.total_bytes || old.sha256 != input.sha256
         {
             return Err(UploadError::new(
                 StatusCode::CONFLICT,
                 "Upload ID belongs to different content",
             ));
+        }
+        // Replaying a single expired upload reclaims its staged chunks/bytes immediately.
+        if old.status == "UPLOADING" && old.expires_at <= Utc::now() {
+            sqlx::query("DELETE FROM marker_image_upload_chunks WHERE upload_id=$1")
+                .bind(old.upload_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE marker_image_uploads SET status='EXPIRED', staged_bytes=''::bytea WHERE upload_id=$1")
+                .bind(old.upload_id)
+                .execute(&mut *tx)
+                .await?;
+            old.status = "EXPIRED".to_owned();
         }
         tx.commit().await?;
         old.active()?;
@@ -422,8 +433,11 @@ async fn chunk(
                 "Chunk content differs from confirmed bytes",
             ));
         }
-    } else if legacy_len > 0 {
-        // Keep in-flight pre-0014 uploads compatible until they complete or expire.
+    } else if legacy_len > 0
+        || (!state.config.resumable_upload_chunks_enabled && row.received_bytes == 0)
+    {
+        // Keep pre-0014 in-flight uploads compatible, and support staged_bytes writes when
+        // RESUMABLE_UPLOAD_CHUNKS_ENABLED=false during a multi-instance rolling cutover.
         sqlx::query("UPDATE marker_image_uploads SET staged_bytes=staged_bytes || $2::bytea, received_bytes=received_bytes+$3 WHERE upload_id=$1")
             .bind(upload)
             .bind(bytes.as_ref())

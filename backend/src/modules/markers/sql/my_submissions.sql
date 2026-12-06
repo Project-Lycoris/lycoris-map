@@ -16,7 +16,7 @@ FROM (
             review_status::text AS status,
             review_note::text AS review_note,
             created_at,
-            CASE WHEN review_status = 'PENDING' THEN NULL ELSE updated_at END AS reviewed_at,
+            CASE WHEN review_status = 'PENDING' THEN NULL ELSE coalesce(reviewed_at, updated_at) END AS reviewed_at,
             NULL::text AS image_url
      FROM map_markers
      WHERE user_public_id = $1

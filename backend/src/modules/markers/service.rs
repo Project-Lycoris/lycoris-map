@@ -55,7 +55,8 @@ impl MarkerService {
             return Ok(Vec::new());
         }
 
-        let pattern = format!("%{}%", escape_like(&query.to_lowercase()));
+        // 只转义 LIKE 通配符，保留原大小写交由 PostgreSQL `lower($1)` 按与索引相同的排序规则折叠。
+        let pattern = format!("%{}%", escape_like(query));
         let mut ordered: Vec<MarkerRow> = Vec::new();
         let mut seen: HashSet<i64> = HashSet::new();
 
@@ -63,32 +64,54 @@ impl MarkerService {
             insert_unique(&mut ordered, &mut seen, row);
         }
 
-        let translations = self
-            .repo
-            .search_translations(&pattern)
-            .await
-            .map_err(db_error)?;
-        if !translations.is_empty() {
-            let mut seen_translation_ids: HashSet<i64> = HashSet::with_capacity(translations.len());
-            let mut ids: Vec<i64> = Vec::with_capacity(translations.len());
-            for translation in &translations {
-                if seen_translation_ids.insert(translation.marker_id) {
+        // 按 t.id keyset 翻页直到凑满上限或候选耗尽，避免前 200 条过期译文遮蔽后续有效译文。
+        const TRANSLATION_PAGE_SIZE: usize = 200;
+        let mut after_id: i64 = 0;
+        while ordered.len() < SEARCH_RESULT_LIMIT {
+            let batch = self
+                .repo
+                .search_translations(&pattern, after_id)
+                .await
+                .map_err(db_error)?;
+            if batch.is_empty() {
+                break;
+            }
+            let batch_len = batch.len();
+            after_id = batch.last().map_or(after_id, |row| row.id);
+
+            let mut seen_translation_ids: HashSet<i64> = HashSet::with_capacity(batch_len);
+            let mut ids: Vec<i64> = Vec::with_capacity(batch_len);
+            for translation in &batch {
+                if !seen.contains(&translation.marker_id)
+                    && seen_translation_ids.insert(translation.marker_id)
+                {
                     ids.push(translation.marker_id);
                 }
             }
-            let markers = self.repo.find_public_by_ids(&ids).await.map_err(db_error)?;
-            let by_id: HashMap<i64, MarkerRow> =
-                markers.into_iter().map(|row| (row.id, row)).collect();
-            for translation in &translations {
-                if let Some(row) = by_id.get(&translation.marker_id)
-                    && translation_is_current(row, translation)
-                {
-                    insert_unique(&mut ordered, &mut seen, row.clone());
+            if !ids.is_empty() {
+                let markers = self.repo.find_public_by_ids(&ids).await.map_err(db_error)?;
+                let by_id: HashMap<i64, MarkerRow> =
+                    markers.into_iter().map(|row| (row.id, row)).collect();
+                for candidate in batch {
+                    let translation = candidate.into_translation();
+                    if let Some(row) = by_id.get(&translation.marker_id)
+                        && translation_is_current(row, &translation)
+                    {
+                        insert_unique(&mut ordered, &mut seen, row.clone());
+                        if ordered.len() >= SEARCH_RESULT_LIMIT {
+                            break;
+                        }
+                    }
                 }
+            }
+            if batch_len < TRANSLATION_PAGE_SIZE {
+                break;
             }
         }
 
-        if let Some((lat, lng)) = parse_lat_lng(query) {
+        if ordered.len() < SEARCH_RESULT_LIMIT
+            && let Some((lat, lng)) = parse_lat_lng(query)
+        {
             for row in self
                 .repo
                 .search_coordinates(lat, lng, COORDINATE_EPSILON)
