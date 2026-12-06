@@ -260,7 +260,7 @@
     --ui-focus-ring: #ffea54;
     --ui-focus-halo: #000000;
     --ui-backdrop-blur: none;
-    --ui-map-filter: none;
+    --ui-map-filter: brightness(0.86) contrast(1.16);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -287,7 +287,7 @@
         --ui-focus-ring: #ffea54;
         --ui-focus-halo: #000000;
         --ui-backdrop-blur: none;
-        --ui-map-filter: none;
+        --ui-map-filter: brightness(0.86) contrast(1.16);
     }
 }
 

@@ -10,6 +10,8 @@
         }
         if (prefs.highContrast === true) {
             root.setAttribute('data-contrast', 'high')
+        } else if (prefs.highContrast === false) {
+            root.setAttribute('data-contrast', 'standard')
         }
         if (prefs.textScale === 'large') {
             root.setAttribute('data-text-scale', 'large')

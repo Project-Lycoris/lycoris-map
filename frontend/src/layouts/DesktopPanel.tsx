@@ -54,7 +54,7 @@ export function DesktopPanel(props: Props) {
     return (
         <section className={`desktop-panel panel-${panel}`} aria-label={ui.message(heading)}>
             <header className="panel-header">
-                <h1>{ui.message(heading)}</h1>
+                <h1 tabIndex={-1}>{ui.message(heading)}</h1>
                 <div className="panel-header-actions">
                     {panel === 'details' && (
                         <DesignButton

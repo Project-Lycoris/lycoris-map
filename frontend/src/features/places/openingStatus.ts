@@ -103,9 +103,11 @@ function subscribeClock(listener: () => void) {
     }
 }
 
-export function useOpeningClock(): Date {
+const noopSubscribe = () => () => {}
+
+export function useOpeningClock(enabled = true): Date {
     return useSyncExternalStore(
-        subscribeClock,
+        enabled ? subscribeClock : noopSubscribe,
         () => clockNow,
         () => clockNow,
     )

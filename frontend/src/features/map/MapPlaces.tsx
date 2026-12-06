@@ -43,6 +43,7 @@ export type MapPlacesProps = {
     position?: LatLng | null | undefined
     focus?: MapFocus | null | undefined
     padding?: MapPadding | undefined
+    openNowOnly?: boolean | undefined
     onView?: ((view: MapView) => void) | undefined
     onSelect?: ((marker: Marker, focusId: string) => void) | undefined
     onCluster?: ((ids: number[]) => void) | undefined
@@ -55,14 +56,27 @@ export function MapPlaces({
     position,
     focus,
     padding = DEFAULT_PADDING,
+    openNowOnly = false,
     onView,
     onSelect,
     onCluster,
 }: MapPlacesProps) {
     const map = useMap()
     const ui = useUi()
-    const clockNow = useOpeningClock()
+    const hasTimedMarkers = useMemo(() => {
+        const isTimed = (marker: Marker) =>
+            Boolean(
+                !marker.openingHoursNote?.trim() &&
+                marker.openTimeStart &&
+                marker.openTimeEnd &&
+                marker.openTimeStart !== marker.openTimeEnd &&
+                marker.hoursTimezone,
+            )
+        return (selected ? isTimed(selected) : false) || markers.some(isTimed)
+    }, [markers, selected])
+    const clockNow = useOpeningClock(hasTimedMarkers)
     const registry = useRef(new Map<string, L.Marker>())
+    const prevLabelsRef = useRef<Map<number, string>>(new Map())
     const heading = useDeviceHeading(!!position)
     const { left, right, top, bottom } = padding
     const camera = useRef(padding)
@@ -79,11 +93,14 @@ export function MapPlaces({
     const markerLabels = useMemo(() => {
         const labels = new Map<number, string>()
         const build = (marker: Marker, isSelected: boolean) => {
-            const status = hoursStatusLabel(openingStatus(marker, clockNow))
+            const rawStatus = openingStatus(marker, clockNow)
+            const status = hoursStatusLabel(rawStatus)
             const category = ui.message(categoryLabels[marker.category])
             const parts = [marker.title]
             if (category) parts.push(category)
             if (status) parts.push(ui.message(status))
+            else if (openNowOnly && rawStatus === 'unknown') parts.push(ui.text('Hours unknown'))
+            else if (openNowOnly && rawStatus === 'scheduled') parts.push(ui.text('Check hours'))
             if (isSelected) parts.push(ui.text('Selected'))
             return parts.join(', ')
         }
@@ -93,8 +110,20 @@ export function MapPlaces({
         if (selected && !labels.has(selected.id)) {
             labels.set(selected.id, build(selected, true))
         }
+        const previous = prevLabelsRef.current
+        if (previous.size === labels.size) {
+            let same = true
+            for (const [id, label] of labels) {
+                if (previous.get(id) !== label) {
+                    same = false
+                    break
+                }
+            }
+            if (same) return previous
+        }
+        prevLabelsRef.current = labels
         return labels
-    }, [markers, selected, ui, clockNow])
+    }, [markers, selected, ui, clockNow, openNowOnly])
     useEffect(() => {
         if (!onView) return
         const report = () => {

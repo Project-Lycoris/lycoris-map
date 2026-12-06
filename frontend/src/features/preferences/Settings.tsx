@@ -240,7 +240,7 @@ export function SettingsContent({
         <div
             className={`preferences-content ${mobile ? 'mobile-preferences' : ''} ${compact ? 'compact-preferences' : ''}`}
         >
-            {mobile && <h1>{ui.message(settingsTitles[panel])}</h1>}
+            {mobile && <h1 tabIndex={-1}>{ui.message(settingsTitles[panel])}</h1>}
             {panel === 'languages' && (
                 <Choices
                     label={ui.text('Language')}

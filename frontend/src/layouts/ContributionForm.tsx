@@ -81,6 +81,7 @@ export function ContributionForm({
     const previews = usePhotoPreviews(photos)
     const id = useId()
     const heading = useRef<HTMLHeadingElement>(null)
+    const open24hButton = useRef<HTMLButtonElement>(null)
     const photoInput = useRef<HTMLInputElement>(null)
     const feedback = useRef<HTMLDivElement>(null)
     const submit = useRef<HTMLButtonElement>(null)
@@ -293,16 +294,17 @@ export function ContributionForm({
             </div>
             <div className="contribution-hours-presets">
                 <DesignButton
+                    ref={open24hButton}
                     className="hours-preset-button"
                     aria-pressed={is24h}
                     disabled={locked}
                     onClick={() =>
                         onChange({
                             ...draft,
-                            openingHour: '00',
-                            openingMinute: '00',
-                            closingHour: '00',
-                            closingMinute: '00',
+                            openingHour: is24h ? '' : '00',
+                            openingMinute: is24h ? '' : '00',
+                            closingHour: is24h ? '' : '00',
+                            closingMinute: is24h ? '' : '00',
                         })
                     }
                 >
@@ -312,7 +314,7 @@ export function ContributionForm({
                     <DesignButton
                         className="hours-preset-button"
                         disabled={locked}
-                        onClick={() =>
+                        onClick={() => {
                             onChange({
                                 ...draft,
                                 openingHour: '',
@@ -320,7 +322,8 @@ export function ContributionForm({
                                 closingHour: '',
                                 closingMinute: '',
                             })
-                        }
+                            open24hButton.current?.focus({ preventScroll: true })
+                        }}
                     >
                         {ui.text('Clear hours')}
                     </DesignButton>

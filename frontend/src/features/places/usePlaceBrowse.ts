@@ -89,7 +89,11 @@ export function usePlaceBrowse(
     const [clusterIds, setClusterIds] = useState<readonly number[] | null>(null)
     const [categoryFilters, setCategoryFilters] = useState<readonly MarkerCategory[]>([])
     const [openNowOnly, setOpenNowOnly] = useState(false)
-    const clockNow = useOpeningClock()
+    const [filterEvent, setFilterEvent] = useState<{
+        id: number
+        kind: 'filter' | 'clear'
+    } | null>(null)
+    const clockNow = useOpeningClock(openNowOnly)
     const term = search.trim()
     const query = useDebounced(term, 300)
     const toggleCategoryFilter = useCallback((category: MarkerCategory) => {
@@ -99,14 +103,17 @@ export function usePlaceBrowse(
                 ? current.filter((item) => item !== category)
                 : [...current, category],
         )
+        setFilterEvent((previous) => ({ id: (previous?.id ?? 0) + 1, kind: 'filter' }))
     }, [])
     const toggleOpenNow = useCallback(() => {
         setClusterIds(null)
         setOpenNowOnly((current) => !current)
+        setFilterEvent((previous) => ({ id: (previous?.id ?? 0) + 1, kind: 'filter' }))
     }, [])
     const clearFilters = useCallback(() => {
         setCategoryFilters([])
         setOpenNowOnly(false)
+        setFilterEvent((previous) => ({ id: (previous?.id ?? 0) + 1, kind: 'clear' }))
     }, [])
     const hasActiveFilters = categoryFilters.length > 0 || openNowOnly
     const [focus, setFocus] = useState<MapFocus | null>(null)
@@ -160,6 +167,7 @@ export function usePlaceBrowse(
         view?.center &&
         distanceMeters(view.center, nearby.point) > Math.max(150, preferences.radius * 0.25),
     )
+    const sortedCategoryFilters = useMemo(() => [...categoryFilters].sort(), [categoryFilters])
     const mapQuery = useQuery<Marker[]>({
         ...readOptions,
         queryKey: [
@@ -168,7 +176,7 @@ export function usePlaceBrowse(
             language,
             viewport?.scale ?? null,
             viewport?.bounds ?? null,
-            ...categoryFilters,
+            ...sortedCategoryFilters,
         ],
         enabled: viewport !== null,
         // Keep existing pins during a region update, but never show an old
@@ -360,6 +368,7 @@ export function usePlaceBrowse(
         categoryFilters,
         openNowOnly,
         hasActiveFilters,
+        filterEvent,
         toggleCategoryFilter,
         toggleOpenNow,
         clearFilters,
