@@ -13,6 +13,7 @@ use fred::prelude::KeysInterface as _;
 use image::{ExtendedColorType, ImageEncoder};
 use lycoris_backend::app::{AppState, build_router};
 use lycoris_backend::config::Config;
+use lycoris_backend::db;
 use lycoris_backend::migrate::{self, MANAGED_CONCURRENT_INDEXES, MIGRATOR, MigrationError};
 use lycoris_backend::modules::markers::cache::MarkerCache;
 use lycoris_backend::modules::markers::localization::source_hash_components;
@@ -439,6 +440,11 @@ async fn migration_0014_0015_validated_constraints_and_real_analyzed_query_plans
         .await
         .unwrap();
     for (label, expr) in [
+        ("空数组", "ARRAY[]::text[]"),
+        (
+            "超过 4 项类别数组",
+            "ARRAY['baby_room', 'accessible_toilet', 'friendly_clinic', 'self_definition', 'extra_cat']::text[]",
+        ),
         ("含 NULL 类别", "ARRAY['baby_room', NULL]::text[]"),
         (
             "非 1-based 下界数组",
@@ -628,7 +634,8 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .await
     .unwrap();
 
-    // P2 非 1-based 下界数组：'[0:1]={baby_room,friendly_clinic}' 在 0013 合法，但 SQLx Vec<String> 解码会拒绝，必须由 0021 规范化。
+    // P2 非 1-based 下界数组：'[0:1]={baby_room,friendly_clinic}' 在 0013 合法（旧触发器取 index 1 存入 category='friendly_clinic'），
+    // 0021 规范化为 1-based 时必须保留原主类别 'friendly_clinic' 并可由 SQLx Vec<String> 解码。
     let zero_based_marker_id: i64 = sqlx::query_scalar(
         "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
             review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
@@ -653,6 +660,57 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .fetch_one(&pool)
     .await
     .unwrap();
+
+    // P2 负下界超 4 项数组：`[-3:1]={friendly_clinic,self_definition,safe_place,accessible_toilet,baby_room}`，
+    // 旧触发器取 subscript 1('baby_room') 存入 category；0021 截断前必须先保留主类别 'baby_room'，不得在裁剪时丢弃。
+    let neg_bound_lit =
+        "[-3:1]={friendly_clinic,self_definition,safe_place,accessible_toilet,baby_room}";
+    let neg_bound_marker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, venue_type, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.23182, 121.47182, 'friendly_clinic', $2::text[], 'mall',
+            '0013负下界5项点', true, true, 'APPROVED', 'legacy-u', $1, true, 1, now() - interval '2 days', now() - interval '1 day')
+         RETURNING id",
+    )
+    .bind(&owner_str)
+    .bind(neg_bound_lit)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let neg_bound_marker_pre_cat: String =
+        sqlx::query_scalar("SELECT category FROM map_markers WHERE id = $1")
+            .bind(neg_bound_marker_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        neg_bound_marker_pre_cat, "baby_room",
+        "升级前 0013 旧触发器应将 subscript 1 ('baby_room') 存为点位主类别"
+    );
+
+    let neg_bound_proposal_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, venue_type, title,
+            is_public, is_active, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.23182, 121.47182, '0013负下界5项点', 'friendly_clinic', $3::text[], 'mall',
+            '0013负下界5项提案', true, true, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(neg_bound_marker_id)
+    .bind(&owner_str)
+    .bind(neg_bound_lit)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let neg_bound_prop_pre_cat: String =
+        sqlx::query_scalar("SELECT category FROM marker_edit_proposals WHERE id = $1")
+            .bind(neg_bound_proposal_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        neg_bound_prop_pre_cat, "baby_room",
+        "升级前 0013 旧触发器应将 subscript 1 ('baby_room') 存为提案主类别"
+    );
 
     // P2 合法 0013 `[0:1]={<65字符>, baby_room}`：旧触发器取 index 1('baby_room') 写入 varchar(64)，
     // 0021 重排为 1-based 时不得把 65 字符元素提升到首位触发 varchar(64) 溢出，必须保留主类别 'baby_room'。
@@ -1079,46 +1137,78 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     quoted_pool.close().await;
     drop(quoted_temp);
 
-    // 场景 F（P2）：当 pg_trgm 预先安装在非 public 的 extensions schema 时，
-    // 使用 search_path = public, extensions 执行迁移、Window-B 恢复及默认 search_path 启动校验均必须通过。
+    // 场景 F（P2）：当 postgis 与 pg_trgm 均预先安装在非 public 的 extensions schema 且库/角色使用默认 search_path 时，
+    // 生产维护池、生产服务池的迁移、Window-B 恢复、启动校验与未缓存视口/查重/检索 HTTP 请求均必须全部通过。
     let ext_temp = TempDatabase::create().await;
-    let ext_default_pool = ext_temp.connect_pool().await;
+    let ext_raw_pool = ext_temp.connect_pool().await;
     sqlx::query("CREATE SCHEMA extensions")
-        .execute(&ext_default_pool)
+        .execute(&ext_raw_pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE EXTENSION postgis SCHEMA extensions")
+        .execute(&ext_raw_pool)
         .await
         .unwrap();
     sqlx::query("CREATE EXTENSION pg_trgm SCHEMA extensions")
-        .execute(&ext_default_pool)
+        .execute(&ext_raw_pool)
         .await
         .unwrap();
-    up_to_13.run(&ext_default_pool).await.unwrap();
-    let ext_pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query("SET search_path = public, extensions")
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(ext_temp.url())
+    let ext_cfg = Config::new(ext_temp.url(), test_redis_url());
+    let ext_maint_pool = db::connect_maintenance_pool(&ext_cfg).await.unwrap();
+    let ext_serve_pool = db::connect_serve_pool(&ext_cfg).await.unwrap();
+    up_to_13.run(&ext_maint_pool).await.unwrap();
+    migrate::run(&ext_maint_pool).await.unwrap();
+    migrate::verify_applied(&ext_serve_pool).await.unwrap();
+    // 模拟 0023（使用 extensions.geometry）与 0026（使用 extensions.gin_trgm_ops）Window-B 中断，验证恢复逻辑解析 extensions schema。
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version IN (23, 26)")
+        .execute(&ext_maint_pool)
         .await
         .unwrap();
-    migrate::run(&ext_pool).await.unwrap();
-    migrate::verify_applied(&ext_pool).await.unwrap();
-    // 模拟 0026（使用 extensions.gin_trgm_ops）Window-B 中断：索引已 VALID 但历史行缺失，验证恢复逻辑同样解析 extensions schema。
-    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 26")
-        .execute(&ext_pool)
-        .await
-        .unwrap();
-    migrate::run(&ext_pool).await.unwrap();
-    migrate::verify_applied(&ext_pool).await.unwrap();
-    // 应用连接即使使用默认 search_path（未显式包含 extensions），启动校验仍必须通过。
-    migrate::verify_applied(&ext_default_pool).await.unwrap();
-    ext_pool.close().await;
-    ext_default_pool.close().await;
-    drop(ext_temp);
+    migrate::run(&ext_maint_pool).await.unwrap();
+    migrate::verify_applied(&ext_serve_pool).await.unwrap();
+    // 裸默认 search_path 连接（未配 after_connect）执行启动校验同样必须通过。
+    migrate::verify_applied(&ext_raw_pool).await.unwrap();
+    let ext_marker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.23, 121.47, 'accessible_toilet', ARRAY['accessible_toilet'], 'extensions-postgis-marker',
+            true, true, 'APPROVED', 'ext-u', 'ext-u-id', true, 0, now(), now())
+         RETURNING id",
+    )
+    .fetch_one(&ext_serve_pool)
+    .await
+    .unwrap();
+    ext_maint_pool.close().await;
+    ext_raw_pool.close().await;
+    let ext_env = TestEnv::from_existing(ext_temp, ext_serve_pool, |cfg| {
+        cfg.marker_cache_enabled = false;
+    })
+    .await;
+    for uri in [
+        "/api/markers/viewport?minLat=31.2&maxLat=31.3&minLng=121.4&maxLng=121.5",
+        "/api/markers/viewport?minLat=31.2&maxLat=31.3&minLng=121.4&maxLng=121.5&categories=accessible_toilet",
+        "/api/markers/nearby?lat=31.23&lng=121.47&radius=500&category=accessible_toilet",
+        "/api/markers/nearby-duplicates?lat=31.23&lng=121.47&radius=50",
+        "/api/markers/search?q=extensions-postgis",
+    ] {
+        let (status, _, body) = ext_env.send_raw(Method::GET, uri, None, vec![], None).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "非 public extensions schema 下服务请求失败 ({uri}): {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            parse_json(&body)
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == ext_marker_id),
+            "非 public extensions schema 下 {uri} 应命中已插入点位"
+        );
+    }
+    ext_env.pool.close().await;
+    drop(ext_env);
     pool.close().await;
 
     let pool = temp.connect_pool().await;
@@ -1212,24 +1302,62 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     assert_eq!(repaired_trailing_prop.categories.len(), 4);
     assert_eq!(repaired_trailing_prop.venue_type, None);
 
-    // 验证 0-based 数组在 0021 规范化后可被生产 Vec<String> 查询正常解码。
+    // 验证 0-based 数组在 0021 规范化后保留原主类别（friendly_clinic）且可被生产 Vec<String> 查询正常解码。
     let repaired_zero_based_marker = repo
         .find_by_id(zero_based_marker_id)
         .await
         .unwrap()
         .expect("应能通过生产查询解码规范化后的 0-based 点位");
+    assert_eq!(repaired_zero_based_marker.category, "friendly_clinic");
     assert_eq!(
         repaired_zero_based_marker.categories,
-        vec!["baby_room".to_string(), "friendly_clinic".to_string()]
+        vec!["friendly_clinic".to_string(), "baby_room".to_string()]
     );
     let repaired_zero_based_prop = pending_edits
         .iter()
         .find(|p| p.id == zero_based_proposal_id)
         .expect("应能通过生产查询解码规范化后的 0-based 提案");
+    assert_eq!(repaired_zero_based_prop.category, "friendly_clinic");
     assert_eq!(
         repaired_zero_based_prop.categories,
-        vec!["baby_room".to_string(), "friendly_clinic".to_string()]
+        vec!["friendly_clinic".to_string(), "baby_room".to_string()]
     );
+
+    // 验证负下界 5 项数组 `[-3:1]={..., accessible_toilet, baby_room}` 截断后同时保留原主类别 'baby_room' 与场所对应的 'accessible_toilet'。
+    let repaired_neg_bound_marker = repo
+        .find_by_id(neg_bound_marker_id)
+        .await
+        .unwrap()
+        .expect("应能通过生产查询解码规范化后的负下界 5 项点位");
+    assert_eq!(repaired_neg_bound_marker.category, "baby_room");
+    assert_eq!(
+        repaired_neg_bound_marker.categories,
+        vec![
+            "baby_room".to_string(),
+            "friendly_clinic".to_string(),
+            "self_definition".to_string(),
+            "accessible_toilet".to_string(),
+        ]
+    );
+    assert_eq!(
+        repaired_neg_bound_marker.venue_type.as_deref(),
+        Some("mall")
+    );
+    let repaired_neg_bound_prop = pending_edits
+        .iter()
+        .find(|p| p.id == neg_bound_proposal_id)
+        .expect("应能通过生产查询解码规范化后的负下界 5 项提案");
+    assert_eq!(repaired_neg_bound_prop.category, "baby_room");
+    assert_eq!(
+        repaired_neg_bound_prop.categories,
+        vec![
+            "baby_room".to_string(),
+            "friendly_clinic".to_string(),
+            "self_definition".to_string(),
+            "accessible_toilet".to_string(),
+        ]
+    );
+    assert_eq!(repaired_neg_bound_prop.venue_type.as_deref(), Some("mall"));
 
     // 验证 `[0:1]={<65字符>, baby_room}` 升级不溢出且保留 'baby_room' 为主类别。
     let repaired_overflow_marker = repo
@@ -1907,10 +2035,21 @@ async fn nearby_duplicates_sets_no_store_and_handles_legacy_categories_and_wrapp
     .fetch_one(&env.pool)
     .await
     .unwrap();
-    let max_val = red_f64_max.expect("f64::MAX 应返回有限约简角度");
-    assert!(
-        max_val.is_finite() && max_val > -360.0 && max_val < 360.0,
-        "f64::MAX 约简结果应落在 (-360, 360)，实际: {max_val}"
+    assert_eq!(
+        red_f64_max,
+        Some(128.0),
+        "f64::MAX = (2^53 - 1) * 2^971 模 360 应精确等于 128.0"
+    );
+    let red_neg_f64_max: Option<f64> = sqlx::query_scalar(
+        "SELECT public.reduce_degrees_360(-1.7976931348623157e308::double precision)",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        red_neg_f64_max,
+        Some(-128.0),
+        "-f64::MAX 模 360 应精确等于 -128.0"
     );
     for non_finite in [
         "'Infinity'::double precision",
@@ -2492,6 +2631,324 @@ async fn resumable_upload_uses_chunk_table_supports_legacy_flag_and_cleans_on_co
             .unwrap();
     assert_eq!(expired_status, "EXPIRED");
     assert_eq!(expired_chunks, 0, "过期清理必须在同事务内删除关联分片");
+
+    // 两会话 Read Committed 精确交错测试 + 32 批上限测试：
+    // 在独立测试库上构造 35 条已过期 UPLOADING（最旧为 target_upload），通过测试专用 RLS 闸门将
+    // 过期清理语句 1 确定性暂停在“已取语句快照 S0、尚未到达 target_upload 行锁”的精确窗口内，
+    // 此时由另一会话提交 target_upload 的 chunk 0（COMMIT 在 S0 之后），随后放行清理：
+    // 1) 旧单语句 CTE 在 S0 下看不到该分片会残留 1 行，两语句同事务在持父行锁下取新快照 S1 必须删净（0 行）；
+    // 2) MATERIALIZED 候选集严格保证单次过期清理最多处理 32 条（35 -> 32 EXPIRED + 3 剩余 UPLOADING）；
+    // 3) 同样验证 30 天陈旧回执清理最多删除 32 条。
+    let (race_temp, race_admin_pool) = TempDatabase::create_migrated().await;
+    let rls_role = format!("lyc_rls_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE \"{rls_role}\" NOSUPERUSER NOBYPASSRLS LOGIN PASSWORD 'rls_test_pass'"
+    )))
+    .execute(&race_admin_pool)
+    .await
+    .unwrap();
+    for grant_sql in [
+        format!("GRANT USAGE ON SCHEMA public TO \"{rls_role}\""),
+        format!("GRANT ALL ON ALL TABLES IN SCHEMA public TO \"{rls_role}\""),
+        format!("GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO \"{rls_role}\""),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(grant_sql))
+            .execute(&race_admin_pool)
+            .await
+            .unwrap();
+    }
+    let race_app_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(
+            race_temp
+                .options()
+                .username(&rls_role)
+                .password("rls_test_pass"),
+        )
+        .await
+        .unwrap();
+    let race_env = TestEnv::from_existing(race_temp, race_app_pool, |_| {}).await;
+    let (rtoken_a, rowner_a) = race_env.create_logged_in_user("exp-race-a", "USER").await;
+    let (rtoken_b, _) = race_env.create_logged_in_user("exp-race-b", "USER").await;
+    let rowner_a_uuid = Uuid::parse_str(&rowner_a).unwrap();
+    let rmarker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.23, 121.47, 'accessible_toilet', ARRAY['accessible_toilet'], '过期交错点',
+            true, true, 'APPROVED', 'exp-race-a', $1, true, 0, now(), now())
+         RETURNING id",
+    )
+    .bind(&rowner_a)
+    .fetch_one(&race_admin_pool)
+    .await
+    .unwrap();
+
+    let target_upload_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO marker_image_uploads
+            (upload_id, owner_public_id, marker_id, client_request_id, total_bytes, sha256, received_bytes, staged_bytes, status, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 0, ''::bytea, 'UPLOADING', now() - interval '3 hours')",
+    )
+    .bind(target_upload_id)
+    .bind(rowner_a_uuid)
+    .bind(rmarker_id)
+    .bind(Uuid::new_v4())
+    .bind(png.len() as i32)
+    .bind(sha256_hex(&png))
+    .execute(&race_admin_pool)
+    .await
+    .unwrap();
+    for idx in 1..=34_i32 {
+        sqlx::query(
+            "INSERT INTO marker_image_uploads
+                (upload_id, owner_public_id, marker_id, client_request_id, total_bytes, sha256, received_bytes, staged_bytes, status, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, 0, ''::bytea, 'UPLOADING', now() - interval '2 hours' + make_interval(secs => $7))",
+        )
+        .bind(Uuid::new_v4())
+        .bind(rowner_a_uuid)
+        .bind(rmarker_id)
+        .bind(Uuid::new_v4())
+        .bind(png.len() as i32)
+        .bind(sha256_hex(&png))
+        .bind(f64::from(idx))
+        .execute(&race_admin_pool)
+        .await
+        .unwrap();
+    }
+
+    sqlx::query(
+        "CREATE FUNCTION public.test_wait_expiry_gate() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock(77889911);
+             RETURN true;
+         END;
+         $$",
+    )
+    .execute(&race_admin_pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT EXECUTE ON FUNCTION public.test_wait_expiry_gate() TO \"{rls_role}\""
+    )))
+    .execute(&race_admin_pool)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE public.marker_image_uploads ENABLE ROW LEVEL SECURITY")
+        .execute(&race_admin_pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE public.marker_image_uploads FORCE ROW LEVEL SECURITY")
+        .execute(&race_admin_pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE POLICY test_allow_all ON public.marker_image_uploads FOR ALL USING (true) WITH CHECK (true)",
+    )
+    .execute(&race_admin_pool)
+    .await
+    .unwrap();
+    let gate_policy_sql = format!(
+        "CREATE POLICY test_gate_expiry_scan ON public.marker_image_uploads AS RESTRICTIVE FOR SELECT USING (
+             CASE
+                 WHEN upload_id = '{target_upload_id}'::uuid
+                      AND pg_catalog.current_query() LIKE '%SKIP LOCKED%'
+                 THEN public.test_wait_expiry_gate()
+                 ELSE true
+             END
+         )"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(gate_policy_sql))
+        .execute(&race_admin_pool)
+        .await
+        .unwrap();
+
+    // 占住测试闸门锁，使清理语句 1（以非超级用户角色运行以触发 RLS 闸门）在取得快照 S0 后、
+    // 进入 target_upload 的 FOR UPDATE SKIP LOCKED 前确定性停住。
+    let mut gate_tx = race_admin_pool.begin().await.unwrap();
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate_tx)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(77889911)")
+        .execute(&mut *gate_tx)
+        .await
+        .unwrap();
+
+    let race_router = race_env.router.clone();
+    let race_cookie_name = race_env.cookie_name.clone();
+    let start_uri = format!("/api/markers/{rmarker_id}/image-uploads");
+    let start_body = json!({
+        "clientRequestId": Uuid::new_v4().to_string(),
+        "totalBytes": png.len(),
+        "sha256": sha256_hex(&png),
+    })
+    .to_string();
+    let start_task = tokio::spawn(async move {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(&start_uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, ALLOWED_ORIGIN)
+            .header(header::COOKIE, format!("{race_cookie_name}={rtoken_a}"))
+            .body(Body::from(start_body))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+        race_router.oneshot(req).await.unwrap().status()
+    });
+
+    let mut blocked_in_expiry_scan = false;
+    for _ in 0..150 {
+        blocked_in_expiry_scan = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM pg_stat_activity a
+                WHERE a.wait_event_type = 'Lock'
+                  AND a.wait_event = 'advisory'
+                  AND $1 = ANY(pg_blocking_pids(a.pid))
+            )",
+        )
+        .bind(gate_pid)
+        .fetch_one(&race_admin_pool)
+        .await
+        .unwrap();
+        if blocked_in_expiry_scan {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        blocked_in_expiry_scan,
+        "过期清理语句 1 应在取得快照后、锁定 target_upload 前被闸门锁确定性阻塞"
+    );
+
+    // 清理语句 1 已持快照 S0 且尚未锁 target_upload；此时并发分片写入锁父行、写 chunk 0 并提交。
+    let mut chunk_tx = race_admin_pool.begin().await.unwrap();
+    let locked_target: Uuid = sqlx::query_scalar(
+        "SELECT upload_id FROM marker_image_uploads WHERE upload_id = $1 FOR UPDATE",
+    )
+    .bind(target_upload_id)
+    .fetch_one(&mut *chunk_tx)
+    .await
+    .unwrap();
+    assert_eq!(locked_target, target_upload_id);
+    sqlx::query(
+        "INSERT INTO marker_image_upload_chunks (upload_id, chunk_offset, chunk_bytes)
+         VALUES ($1, 0, $2)",
+    )
+    .bind(target_upload_id)
+    .bind(&png[..262_144])
+    .execute(&mut *chunk_tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE marker_image_uploads SET received_bytes = $2 WHERE upload_id = $1")
+        .bind(target_upload_id)
+        .bind(262_144_i32)
+        .execute(&mut *chunk_tx)
+        .await
+        .unwrap();
+    chunk_tx.commit().await.unwrap();
+
+    // 放行清理语句 1，并等待整个 start 请求完成。
+    gate_tx.commit().await.unwrap();
+    assert_eq!(start_task.await.unwrap(), StatusCode::OK);
+
+    let (target_status, target_received): (String, i32) = sqlx::query_as(
+        "SELECT status, received_bytes FROM marker_image_uploads WHERE upload_id = $1",
+    )
+    .bind(target_upload_id)
+    .fetch_one(&race_admin_pool)
+    .await
+    .unwrap();
+    assert_eq!(target_status, "EXPIRED");
+    assert_eq!(
+        target_received, 262_144,
+        "并发分片事务应在过期清理锁定父行前已提交"
+    );
+    let target_chunks_left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM marker_image_upload_chunks WHERE upload_id = $1")
+            .bind(target_upload_id)
+            .fetch_one(&race_admin_pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        target_chunks_left, 0,
+        "快照后、锁父行前新提交的分片必须被同事务第二条 DELETE 语句清除，不得遗留孤儿分片"
+    );
+    let expired_batch_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM marker_image_uploads WHERE status = 'EXPIRED'")
+            .fetch_one(&race_admin_pool)
+            .await
+            .unwrap();
+    let remaining_stale_uploading: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM marker_image_uploads WHERE status = 'UPLOADING' AND expires_at <= now()",
+    )
+    .fetch_one(&race_admin_pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        expired_batch_count, 32,
+        "MATERIALIZED 候选集必须严格将单次过期清理限制在 32 条以内"
+    );
+    assert_eq!(remaining_stale_uploading, 3);
+
+    // 验证 30 天陈旧回执清理同样受 32 条上限约束（插入 35 条超过 30 天的 EXPIRED 回执 -> 单次仅删 32 条）。
+    let mut old_expired_ids = Vec::with_capacity(35);
+    for idx in 1..=35_i32 {
+        let uid = Uuid::new_v4();
+        old_expired_ids.push(uid);
+        sqlx::query(
+            "INSERT INTO marker_image_uploads
+                (upload_id, owner_public_id, marker_id, client_request_id, total_bytes, sha256, received_bytes, staged_bytes, status, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, 0, ''::bytea, 'EXPIRED', now() - interval '40 days' + make_interval(secs => $7))",
+        )
+        .bind(uid)
+        .bind(rowner_a_uuid)
+        .bind(rmarker_id)
+        .bind(Uuid::new_v4())
+        .bind(png.len() as i32)
+        .bind(sha256_hex(&png))
+        .bind(f64::from(idx))
+        .execute(&race_admin_pool)
+        .await
+        .unwrap();
+    }
+    let (status, _, _) = race_env
+        .send_json(
+            Method::POST,
+            &format!("/api/markers/{rmarker_id}/image-uploads"),
+            json!({
+                "clientRequestId": Uuid::new_v4().to_string(),
+                "totalBytes": png.len(),
+                "sha256": sha256_hex(&png),
+            }),
+            Some(&rtoken_b),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let remaining_old_expired: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM marker_image_uploads WHERE upload_id = ANY($1)")
+            .bind(&old_expired_ids)
+            .fetch_one(&race_admin_pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining_old_expired, 3,
+        "MATERIALIZED 候选集必须严格将单次陈旧回执清理限制在 32 条（35 剩 3）"
+    );
+    // 清理测试专用非超级用户角色（先删对象授权再删角色，避免集群级残留）。
+    race_env.pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP OWNED BY \"{rls_role}\"")))
+        .execute(&race_admin_pool)
+        .await
+        .unwrap();
+    race_admin_pool.close().await;
+    drop(race_env);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP ROLE IF EXISTS \"{rls_role}\""
+    )))
+    .execute(&env.pool)
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

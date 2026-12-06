@@ -342,7 +342,7 @@ async fn pin_canonical_deparser_settings(
         "SELECT pg_catalog.set_config(
             'search_path',
             (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(s), ', ' ORDER BY ord)
-             FROM unnest($1::text[]) WITH ORDINALITY AS t(s, ord)),
+             FROM pg_catalog.unnest($1::text[]) WITH ORDINALITY AS t(s, ord)),
             true
         )",
     )

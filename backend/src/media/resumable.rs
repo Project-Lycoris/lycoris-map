@@ -323,14 +323,20 @@ async fn start(
     let expire_result: std::result::Result<(), sqlx::Error> = async {
         let mut cleanup_tx = state.db.begin().await?;
         let expired_ids: Vec<Uuid> = sqlx::query_scalar(
-            "UPDATE marker_image_uploads
-             SET status='EXPIRED', staged_bytes=''::bytea
-             WHERE upload_id IN (
-                 SELECT upload_id FROM marker_image_uploads
+            "WITH candidates AS MATERIALIZED (
+                 SELECT upload_id
+                 FROM marker_image_uploads
                  WHERE status='UPLOADING' AND expires_at <= now()
-                 ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
+                 ORDER BY expires_at
+                 LIMIT 32
+                 FOR UPDATE SKIP LOCKED
              )
-             RETURNING upload_id",
+             UPDATE marker_image_uploads u
+             SET status='EXPIRED', staged_bytes=''::bytea
+             FROM candidates c
+             WHERE u.upload_id = c.upload_id
+               AND u.status = 'UPLOADING'
+             RETURNING u.upload_id",
         )
         .fetch_all(&mut *cleanup_tx)
         .await?;
@@ -347,12 +353,18 @@ async fn start(
         tracing::warn!(code = ?error.as_database_error().and_then(|e| e.code()), "opportunistic upload expiry failed");
     }
     if let Err(error) = sqlx::query(
-        "DELETE FROM marker_image_uploads
-         WHERE upload_id IN (
-            SELECT upload_id FROM marker_image_uploads
+        "WITH candidates AS MATERIALIZED (
+            SELECT upload_id
+            FROM marker_image_uploads
             WHERE status='EXPIRED' AND expires_at <= now() - interval '30 days'
-            ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
-         )",
+            ORDER BY expires_at
+            LIMIT 32
+            FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM marker_image_uploads u
+         USING candidates c
+         WHERE u.upload_id = c.upload_id
+           AND u.status = 'EXPIRED'",
     )
     .execute(&state.db)
     .await
