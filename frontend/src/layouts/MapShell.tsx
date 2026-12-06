@@ -22,6 +22,7 @@ import { HeadingPermission } from '@/features/map/HeadingPermission'
 import { MapSourcePicker } from '@/features/map/MapSourcePicker'
 import { FigmaIcon, type FigmaIconName } from '@/shared/ui/figma-icon'
 import {
+    CheckIcon,
     ClockIcon,
     ContrastIcon,
     CrosshairIcon,
@@ -418,26 +419,79 @@ export function MapShell({
         !!browse &&
         !picking &&
         !(mobile && (snap === 'full' || panel === 'details' || contributionOpen))
+    const firstFilterChipRef = useRef<HTMLButtonElement>(null)
+    const [filterAnnouncement, setFilterAnnouncement] = useState('')
+    const announcedFilterId = useRef(0)
+    useEffect(() => {
+        const event = browse?.filterEvent
+        if (!event || event.id === announcedFilterId.current) return
+        if (browse.state.pending) return
+        announcedFilterId.current = event.id
+        if (event.kind === 'clear' || !browse.hasActiveFilters) {
+            setFilterAnnouncement(ui.text('Filters cleared'))
+        } else {
+            setFilterAnnouncement(
+                ui.text('Showing {count} matching places', { count: browse.markers.length }),
+            )
+        }
+    }, [
+        browse?.filterEvent,
+        browse?.state.pending,
+        browse?.hasActiveFilters,
+        browse?.markers.length,
+        ui,
+    ])
     const skipToSearch = (event: React.MouseEvent<HTMLAnchorElement>) => {
         event.preventDefault()
         if (mobile) {
-            if (snap === 'collapsed') setSnap('half')
-            requestAnimationFrame(() => document.getElementById('mobile-search-input')?.focus())
+            const focusMobileTarget = () => {
+                const target =
+                    document.getElementById('mobile-search-input') ??
+                    document.querySelector<HTMLElement>(
+                        '.mobile-sheet input:not([disabled]):not([type="hidden"])',
+                    ) ??
+                    document.querySelector<HTMLElement>('.mobile-sheet h1[tabindex="-1"]') ??
+                    document.querySelector<HTMLElement>('.mobile-sheet h2[tabindex="-1"]')
+                target?.focus({ preventScroll: true })
+            }
+            if (snap === 'collapsed') {
+                setSnap('half')
+                requestAnimationFrame(focusMobileTarget)
+            } else {
+                focusMobileTarget()
+            }
             return
         }
         if (panel === 'initial') {
             open('search', 'nav-search')
-            requestAnimationFrame(() => document.getElementById('desktop-search-input')?.focus())
+            requestAnimationFrame(() =>
+                document.getElementById('desktop-search-input')?.focus({ preventScroll: true }),
+            )
         } else {
             const panelEl = document.querySelector<HTMLElement>('.desktop-panel')
             const target =
-                panelEl?.querySelector<HTMLElement>('input, button, [tabindex="-1"]') ?? panelEl
-            target?.focus()
+                panelEl?.querySelector<HTMLElement>('input:not([disabled]):not([type="hidden"])') ??
+                panelEl?.querySelector<HTMLElement>('h2[tabindex="-1"]') ??
+                panelEl?.querySelector<HTMLElement>('h1[tabindex="-1"]') ??
+                panelEl
+            target?.focus({ preventScroll: true })
         }
     }
     const skipToControls = (event: React.MouseEvent<HTMLAnchorElement>) => {
         event.preventDefault()
-        document.getElementById('map-source')?.focus()
+        const focusControl = () => {
+            const target =
+                (picking
+                    ? document.querySelector<HTMLElement>('.contribution-pick-center')
+                    : null) ?? document.getElementById('map-source')
+            target?.focus({ preventScroll: true })
+        }
+        if (mobile && sheetTop < 142) {
+            setSnap('collapsed')
+            requestAnimationFrame(focusControl)
+            return
+        }
+        focusControl()
     }
     const filterBarRef = useRef<HTMLDivElement>(null)
     const noticesRef = useRef<HTMLDivElement>(null)
@@ -596,10 +650,13 @@ export function MapShell({
                                   onView: browse.onView,
                                   onSelect: handlePlaceSelect,
                                   onCluster: handleClusterSelect,
+                                  openNowOnly: browse.openNowOnly,
                                   padding: {
                                       left: mobile ? 16 : hasDesktopPanel ? 596 : 256,
                                       right: mobile ? 64 : 80,
-                                      top: mobile ? 56 : 76,
+                                      top: mobile
+                                          ? Math.max(56, (overlayMetrics.filterHeight ?? 52) + 16)
+                                          : Math.max(76, (overlayMetrics.filterHeight ?? 52) + 28),
                                       bottom: mobile ? sheetHeight + 16 : 44,
                                   },
                               }
@@ -612,27 +669,6 @@ export function MapShell({
                     <div className="desktop-nav-header">
                         <div className="desktop-logo">{ui.text('Lycoris Maps')}</div>
                         <p className="desktop-tagline">{ui.text('Accessible places map')}</p>
-                        {!sample && (
-                            <div className="quick-utilities">
-                                <DesignButton
-                                    className="quick-utility-pill"
-                                    aria-label={`${ui.text('Switch language')}: ${ui.language === 'zh' ? 'EN' : '中文'}`}
-                                    onClick={toggleLanguage}
-                                >
-                                    <GlobeIcon size={16} />
-                                    <span>{ui.language === 'zh' ? 'EN' : '中文'}</span>
-                                </DesignButton>
-                                <DesignButton
-                                    className="quick-utility-pill"
-                                    aria-label={ui.text('High contrast mode')}
-                                    aria-pressed={preferences.highContrast}
-                                    onClick={toggleHighContrast}
-                                >
-                                    <ContrastIcon size={16} />
-                                    <span>{ui.text('High contrast')}</span>
-                                </DesignButton>
-                            </div>
-                        )}
                     </div>
                     <nav>
                         {navigation
@@ -668,6 +704,27 @@ export function MapShell({
                             })}
                     </nav>
                     <div className="desktop-nav-footer">
+                        {!sample && (
+                            <div className="quick-utilities">
+                                <DesignButton
+                                    className="quick-utility-pill"
+                                    aria-label={`${ui.text('Switch language')}: ${ui.language === 'zh' ? 'EN' : '中文'}`}
+                                    onClick={toggleLanguage}
+                                >
+                                    <GlobeIcon size={16} />
+                                    <span>{ui.language === 'zh' ? 'EN' : '中文'}</span>
+                                </DesignButton>
+                                <DesignButton
+                                    className="quick-utility-pill"
+                                    aria-label={ui.text('High contrast mode')}
+                                    aria-pressed={preferences.highContrast}
+                                    onClick={toggleHighContrast}
+                                >
+                                    <ContrastIcon size={16} />
+                                    <span>{ui.text('High contrast')}</span>
+                                </DesignButton>
+                            </div>
+                        )}
                         {!sample ? (
                             <AccountEntry />
                         ) : (
@@ -713,19 +770,21 @@ export function MapShell({
                 <div
                     ref={filterBarRef}
                     className="map-filter-bar"
-                    role="toolbar"
+                    role="group"
                     aria-label={ui.text('Filter map places')}
                 >
-                    {mapFilterCategories.map(({ category, label, ariaLabel, badge }) => {
+                    {mapFilterCategories.map(({ category, label, ariaLabel, badge }, index) => {
                         const pressed = browse.categoryFilters.includes(category)
                         return (
                             <DesignButton
                                 key={category}
+                                ref={index === 0 ? firstFilterChipRef : undefined}
                                 className={`map-filter-chip chip-${badge}`}
                                 aria-label={ui.text(ariaLabel)}
                                 aria-pressed={pressed}
                                 onClick={() => browse.toggleCategoryFilter(category)}
                             >
+                                {pressed && <CheckIcon size={14} />}
                                 {badge === 'toilet' ? (
                                     <WheelchairIcon size={16} />
                                 ) : badge === 'nursing' ? (
@@ -743,13 +802,17 @@ export function MapShell({
                         aria-pressed={browse.openNowOnly}
                         onClick={browse.toggleOpenNow}
                     >
+                        {browse.openNowOnly && <CheckIcon size={14} />}
                         <ClockIcon size={16} />
                         <span>{ui.text('Open now')}</span>
                     </DesignButton>
                     {browse.hasActiveFilters && (
                         <DesignButton
                             className="map-filter-chip chip-clear"
-                            onClick={browse.clearFilters}
+                            onClick={() => {
+                                browse.clearFilters()
+                                firstFilterChipRef.current?.focus({ preventScroll: true })
+                            }}
                         >
                             <span>{ui.text('Clear filters')}</span>
                         </DesignButton>
@@ -757,22 +820,54 @@ export function MapShell({
                     {browse.canSearchNearbyHere && (
                         <DesignButton
                             className="map-filter-chip chip-search-area"
-                            onClick={browse.refreshNearbyHere}
+                            onClick={() => {
+                                browse.refreshNearbyHere()
+                                firstFilterChipRef.current?.focus({ preventScroll: true })
+                            }}
                         >
                             <span>{ui.text('Search this area')}</span>
                         </DesignButton>
                     )}
                 </div>
             )}
-            {!sample && browse && (
-                <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-                    {browse.hasActiveFilters
-                        ? ui.text('Showing {count} matching places', {
-                              count: browse.markers.length,
-                          })
-                        : ''}
-                </div>
-            )}
+            <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+                {filterAnnouncement}
+            </div>
+            <div
+                className="sr-only"
+                data-live-region="session"
+                aria-live="assertive"
+                aria-atomic="true"
+            >
+                {sessionNotice ? ui.message(sessionNotice) : ''}
+            </div>
+            <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+                {[
+                    editNotice ? ui.message(editNotice) : '',
+                    sourceFailure
+                        ? sourceFailure.exhausted
+                            ? ui.text(
+                                  'Map sources are unavailable. Check your connection and try again.',
+                              )
+                            : ui.text('Map could not load. Switched to {source}.', {
+                                  source: mapSourceNames[preferences.source],
+                              })
+                        : '',
+                    browse && (browse.location.error || browse.location.pending)
+                        ? ui.message(
+                              browse.location.pending
+                                  ? 'Finding your location…'
+                                  : browse.location.error!,
+                          )
+                        : '',
+                    browse?.state.loading ? ui.text('Loading places…') : '',
+                    browse && (browse.state.error || browse.detailState.error)
+                        ? ui.message((browse.detailState.error || browse.state.error)!)
+                        : '',
+                ]
+                    .filter(Boolean)
+                    .join(' ')}
+            </div>
             {mobile && !picking && (
                 <MobileSheet
                     showBookmarks={showBookmarks}
@@ -1008,7 +1103,7 @@ function MapNotice({
     }, [autoDismissMs, onDismiss])
     if (dismissed) return null
     return (
-        <div className="map-notice" role="status" aria-live="polite">
+        <div className="map-notice">
             <div className="map-notice-content">
                 <span>{ui.message(message)}</span>
                 {onRetry && (

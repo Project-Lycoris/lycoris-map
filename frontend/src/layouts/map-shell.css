@@ -244,8 +244,16 @@
 }
 .desktop-nav-footer {
     flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
     padding-top: 12px;
     border-top: 1px solid var(--ui-border-subtle);
+}
+.desktop-nav-footer .quick-utilities {
+    margin-top: 0;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--ui-border-subtle);
 }
 .desktop-account {
     width: 100%;
@@ -324,6 +332,10 @@
     color: var(--ui-text-primary);
     font: 600 1.3125rem/1.3 var(--ui-font-heading);
     overflow-wrap: anywhere;
+}
+.panel-header h1:focus {
+    outline: none;
+    box-shadow: none;
 }
 .panel-header-actions {
     display: flex;
@@ -564,11 +576,14 @@
     right: 84px;
     z-index: var(--z-map-controls);
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
     align-items: center;
     gap: 8px;
     padding: 4px 2px;
-    pointer-events: none;
+    pointer-events: auto;
+    scrollbar-width: thin;
 }
 .map-shell[data-mobile='false'][data-has-panel='true'] .map-filter-bar {
     left: calc(var(--shell-nav-w) + var(--shell-panel-w) + 16px);
@@ -689,6 +704,12 @@
 }
 .map-shell .leaflet-control-attribution a {
     color: var(--ui-brand-deep);
+}
+.map-shell[data-mobile='false'] .leaflet-control-attribution {
+    max-width: calc(100vw - var(--shell-nav-w) - 12px);
+}
+.map-shell[data-mobile='false'][data-has-panel='true'] .leaflet-control-attribution {
+    max-width: calc(100vw - var(--shell-nav-w) - var(--shell-panel-w) - 12px);
 }
 .map-shell[data-mobile='false'] .leaflet-bottom.leaflet-right {
     right: 0;

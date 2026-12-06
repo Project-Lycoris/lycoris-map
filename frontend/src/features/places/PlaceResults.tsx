@@ -254,6 +254,7 @@ function ResultList({
                                                 <PlaceHours
                                                     place={place}
                                                     language={browse.language}
+                                                    showUnknownBadge={browse.openNowOnly}
                                                 />
                                             </span>
                                         </span>

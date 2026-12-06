@@ -58,8 +58,10 @@ export function PlaceGallery({ place, mobile }: { place: Marker; mobile: boolean
                     >
                         <DesignButton
                             aria-label={ui.text('Previous photo')}
-                            disabled={index === 0}
-                            onClick={() => setSelected(index - 1)}
+                            available={index > 0}
+                            onClick={() => {
+                                if (index > 0) setSelected(index - 1)
+                            }}
                         >
                             ‹
                         </DesignButton>
@@ -68,8 +70,10 @@ export function PlaceGallery({ place, mobile }: { place: Marker; mobile: boolean
                         </span>
                         <DesignButton
                             aria-label={ui.text('Next photo')}
-                            disabled={index === photos.length - 1}
-                            onClick={() => setSelected(index + 1)}
+                            available={index < photos.length - 1}
+                            onClick={() => {
+                                if (index < photos.length - 1) setSelected(index + 1)
+                            }}
                         >
                             ›
                         </DesignButton>
@@ -89,11 +93,19 @@ export function PlaceGallery({ place, mobile }: { place: Marker; mobile: boolean
                             .querySelector<HTMLElement>('.photo-lightbox-close')
                             ?.focus({ preventScroll: true })
                     }}
+                    onKeyDown={(event) => {
+                        if (photos.length <= 1) return
+                        if (event.key === 'ArrowLeft' && index > 0) {
+                            event.preventDefault()
+                            setSelected(index - 1)
+                        } else if (event.key === 'ArrowRight' && index < photos.length - 1) {
+                            event.preventDefault()
+                            setSelected(index + 1)
+                        }
+                    }}
                     onEscapeKeyDown={(event) => event.stopPropagation()}
                 >
-                    <Dialog.Title className="sr-only">
-                        {ui.text('Full-size photo')}: {photoAlt}
-                    </Dialog.Title>
+                    <Dialog.Title className="sr-only">{ui.text('Full-size photo')}</Dialog.Title>
                     <Dialog.Close asChild>
                         <DesignButton
                             className="photo-lightbox-close"
@@ -107,8 +119,10 @@ export function PlaceGallery({ place, mobile }: { place: Marker; mobile: boolean
                         <div className="photo-lightbox-controls">
                             <DesignButton
                                 aria-label={ui.text('Previous photo')}
-                                disabled={index === 0}
-                                onClick={() => setSelected(index - 1)}
+                                available={index > 0}
+                                onClick={() => {
+                                    if (index > 0) setSelected(index - 1)
+                                }}
                             >
                                 ‹
                             </DesignButton>
@@ -117,8 +131,10 @@ export function PlaceGallery({ place, mobile }: { place: Marker; mobile: boolean
                             </span>
                             <DesignButton
                                 aria-label={ui.text('Next photo')}
-                                disabled={index === photos.length - 1}
-                                onClick={() => setSelected(index + 1)}
+                                available={index < photos.length - 1}
+                                onClick={() => {
+                                    if (index < photos.length - 1) setSelected(index + 1)
+                                }}
                             >
                                 ›
                             </DesignButton>

@@ -34,13 +34,22 @@ export const defaultPreferences: Preferences = {
     textScale: 'default',
 }
 
-type StoredPreferences = Omit<Preferences, 'source'> & { source?: MapSource }
+type StoredPreferences = Omit<Preferences, 'source' | 'highContrast'> & {
+    source?: MapSource
+    highContrast?: boolean
+}
 const storedDefaults: StoredPreferences = {
     radius: 1000,
     category: 'accessible_toilet',
     theme: 'system',
-    highContrast: false,
     textScale: 'default',
+}
+function readOsMoreContrast(): boolean {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+    const query = '(prefers-contrast: more)'
+    const media = window.matchMedia(query)
+    // Ignore catch-all test stubs that omit `media`.
+    return media.media === query && media.matches
 }
 function parseStoredPreferences(raw: string | null): StoredPreferences {
     try {
@@ -64,10 +73,9 @@ function parseStoredPreferences(raw: string | null): StoredPreferences {
                 (value.theme === 'system' || value.theme === 'light' || value.theme === 'dark')
                     ? value.theme
                     : 'system',
-            highContrast:
-                'highContrast' in value && typeof value.highContrast === 'boolean'
-                    ? value.highContrast
-                    : false,
+            ...('highContrast' in value && typeof value.highContrast === 'boolean'
+                ? { highContrast: value.highContrast }
+                : {}),
             textScale:
                 'textScale' in value &&
                 (value.textScale === 'default' || value.textScale === 'large')
@@ -85,7 +93,11 @@ function parseStoredPreferences(raw: string | null): StoredPreferences {
 }
 export function parsePreferences(raw: string | null, language: Language = 'en'): Preferences {
     const stored = parseStoredPreferences(raw)
-    return { ...stored, source: stored.source ?? mapSourceOrder(language)[0]! }
+    return {
+        ...stored,
+        highContrast: stored.highContrast ?? readOsMoreContrast(),
+        source: stored.source ?? mapSourceOrder(language)[0]!,
+    }
 }
 function readPreferences(): StoredPreferences {
     try {
@@ -106,7 +118,18 @@ const Context = createContext({
 export function PreferencesProvider({ children }: { children: ReactNode }) {
     const language = useOptionalLanguage()?.language ?? 'en'
     const [stored, setStored] = useState(readPreferences)
+    const [osHighContrast, setOsHighContrast] = useState(readOsMoreContrast)
     const [revision, setRevision] = useState(0)
+    useEffect(() => {
+        if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+        const query = '(prefers-contrast: more)'
+        const media = window.matchMedia(query)
+        if (media.media !== query) return
+        const sync = () => setOsHighContrast(media.matches)
+        sync()
+        media.addEventListener?.('change', sync)
+        return () => media.removeEventListener?.('change', sync)
+    }, [])
     const requested = stored.source ?? mapSourceOrder(language)[0]!
     const sourceAttempt = `${language}/${requested}/${revision}`
     const latestAttempt = useRef(sourceAttempt)
@@ -118,13 +141,18 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     const failed = recovery.key === sourceAttempt ? recovery.failed : []
     const order = [requested, ...mapSourceOrder(language).filter((source) => source !== requested)]
     const available = order.find((source) => !failed.includes(source))
-    const preferences: Preferences = { ...stored, source: available ?? failed.at(-1) ?? requested }
+    const preferences: Preferences = {
+        ...stored,
+        highContrast: stored.highContrast ?? osHighContrast,
+        source: available ?? failed.at(-1) ?? requested,
+    }
     useEffect(() => {
         if (typeof document === 'undefined') return
         const root = document.documentElement
         if (preferences.theme === 'system') root.removeAttribute('data-theme')
         else root.setAttribute('data-theme', preferences.theme)
-        if (preferences.highContrast) root.setAttribute('data-contrast', 'high')
+        if (stored.highContrast === true) root.setAttribute('data-contrast', 'high')
+        else if (stored.highContrast === false) root.setAttribute('data-contrast', 'standard')
         else root.removeAttribute('data-contrast')
         if (preferences.textScale === 'large') root.setAttribute('data-text-scale', 'large')
         else root.removeAttribute('data-text-scale')
@@ -133,7 +161,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
             root.removeAttribute('data-contrast')
             root.removeAttribute('data-text-scale')
         }
-    }, [preferences.theme, preferences.highContrast, preferences.textScale])
+    }, [preferences.theme, stored.highContrast, preferences.textScale])
     const sourceFailure: SourceFailure = failed.length
         ? { exhausted: !available, id: `${sourceAttempt}/${failed.length}` }
         : null

@@ -91,6 +91,16 @@ export function PlaceDetails({
                                 {ui.text('Closing soon')}
                             </span>
                         )}
+                        {hours === 'unknown' && (
+                            <span className="place-tag hours-unknown-tag">
+                                {ui.text('Hours unknown')}
+                            </span>
+                        )}
+                        {hours === 'scheduled' && browse.openNowOnly && (
+                            <span className="place-tag hours-check-tag">
+                                {ui.text('Check hours')}
+                            </span>
+                        )}
                     </div>
                     <div className="place-meta">
                         {distance && (

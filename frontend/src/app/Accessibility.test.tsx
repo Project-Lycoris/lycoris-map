@@ -99,14 +99,23 @@ function mountMapPage(
     return { ...view, fetcher }
 }
 
-it('renders skip links that move focus, quick language toggle, and high-contrast toggle', () => {
+it('renders skip links that move focus, quick language toggle, and high-contrast toggle above login', async () => {
     mountMapPage('/?lang=en')
     const skipControls = screen.getByRole('link', { name: 'Skip to map controls' })
-    expect(screen.getByRole('link', { name: 'Skip to search and places' })).toBeInTheDocument()
+    const skipSearch = screen.getByRole('link', { name: 'Skip to search and places' })
+    expect(skipSearch).toBeInTheDocument()
     fireEvent.click(skipControls)
     expect(document.getElementById('map-source')).toHaveFocus()
 
-    const contrastButton = screen.getByRole('button', { name: 'High contrast mode' })
+    // Skip to search on initial desktop opens Search and focuses the search input.
+    fireEvent.click(skipSearch)
+    await waitFor(() => expect(document.getElementById('desktop-search-input')).toHaveFocus())
+
+    // Quick toggles live inside desktop-nav-footer right above the login area.
+    const footer = document.querySelector('.desktop-nav-footer')!
+    const contrastButton = within(footer as HTMLElement).getByRole('button', {
+        name: 'High contrast mode',
+    })
     expect(contrastButton).toHaveAttribute('aria-pressed', 'false')
     fireEvent.click(contrastButton)
     expect(contrastButton).toHaveAttribute('aria-pressed', 'true')
@@ -114,6 +123,29 @@ it('renders skip links that move focus, quick language toggle, and high-contrast
     expect(JSON.parse(localStorage.getItem(PREFERENCES_KEY)!)).toMatchObject({
         highContrast: true,
     })
+
+    // Turning high contrast back off writes explicit 'standard' so OS prefers-contrast: more can be overridden.
+    fireEvent.click(contrastButton)
+    expect(contrastButton).toHaveAttribute('aria-pressed', 'false')
+    expect(document.documentElement.getAttribute('data-contrast')).toBe('standard')
+})
+
+it('skip links focus panel heading on desktop details and collapse mobile full sheet for map controls', async () => {
+    mountMapPage('/maps?panel=details&markerId=1&lang=en')
+    const heading = await screen.findByRole('heading', { name: 'Metro Restroom' })
+    // Move focus away first, then click Skip to search and places — must land on heading, not Edit/Close.
+    document.getElementById('map-source')!.focus()
+    fireEvent.click(screen.getByRole('link', { name: 'Skip to search and places' }))
+    expect(heading).toHaveFocus()
+
+    cleanup()
+    mountMapPage('/?lang=en&snap=full', true)
+    expect(document.getElementById('map-shell')).toHaveAttribute('data-snap', 'full')
+    fireEvent.click(screen.getByRole('link', { name: 'Skip to map controls' }))
+    await waitFor(() =>
+        expect(document.getElementById('map-shell')).toHaveAttribute('data-snap', 'collapsed'),
+    )
+    await waitFor(() => expect(document.getElementById('map-source')).toHaveFocus())
 })
 
 it('applies dark theme, large text scale, and accessible switch labeling in Display settings', () => {
@@ -140,10 +172,13 @@ it('applies dark theme, large text scale, and accessible switch labeling in Disp
     expect(document.documentElement.getAttribute('data-contrast')).toBe('high')
 })
 
-it('filters map markers by category, announces outside toolbar, and handles empty filter reset', async () => {
+it('filters map markers by category, announces outside group, and retains focus on Clear filters', async () => {
     mountMapPage('/?lang=en')
     await waitFor(() => expect(document.querySelector('#map-place-1')).not.toBeNull())
     expect(document.querySelector('#map-place-2')).not.toBeNull()
+
+    const filterGroup = screen.getByRole('group', { name: 'Filter map places' })
+    expect(filterGroup).toBeInTheDocument()
 
     const toiletFilter = screen.getByRole('button', { name: 'Filter: Accessible Toilets' })
     fireEvent.click(toiletFilter)
@@ -151,20 +186,24 @@ it('filters map markers by category, announces outside toolbar, and handles empt
     await waitFor(() => expect(document.querySelector('#map-place-2')).toBeNull())
     expect(document.querySelector('#map-place-1')).not.toBeNull()
 
-    const status = screen.getByText('Showing 1 matching places')
-    expect(status.closest('[role="toolbar"]')).toBeNull()
+    const status = await screen.findByText('Showing 1 matching places')
+    expect(status.closest('[role="group"]')).toBeNull()
 
-    // Select a category with zero matching markers and verify clear resets.
+    // Select a category with zero matching markers and verify clear resets & moves focus cleanly.
     fireEvent.click(toiletFilter)
     fireEvent.click(screen.getByRole('button', { name: 'Filter: Medical Institutions' }))
     await waitFor(() => expect(document.querySelector('#map-place-1')).toBeNull())
-    expect(screen.getByText('Showing 0 matching places')).toBeInTheDocument()
+    expect(await screen.findByText('Showing 0 matching places')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
+    const clearButton = screen.getByRole('button', { name: 'Clear filters' })
+    clearButton.focus()
+    fireEvent.click(clearButton)
+    expect(toiletFilter).toHaveFocus()
     await waitFor(() => expect(document.querySelector('#map-place-2')).not.toBeNull())
+    expect(await screen.findByText('Filters cleared')).toBeInTheDocument()
 })
 
-it('Open now filter excludes confirmed-closed places while retaining hours-note and timezone-less places', async () => {
+it('Open now filter excludes confirmed-closed places and labels unknown/scheduled hours clearly', async () => {
     // 14:00 Asia/Shanghai (06:00 UTC): 08:00-20:00 is open, 01:00-02:00 is closed.
     vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-06T06:00:00Z') })
     const places = [
@@ -196,6 +235,13 @@ it('Open now filter excludes confirmed-closed places while retaining hours-note 
             openTimeEnd: '20:00',
             hoursTimezone: undefined,
         }),
+        syntheticPlace({
+            id: 14,
+            title: 'Unknown Hours Restroom',
+            openTimeStart: null,
+            openTimeEnd: null,
+            openingHoursNote: null,
+        }),
     ]
     mountMapPage('/?lang=en', false, places)
     await waitFor(() => expect(document.querySelector('#map-place-11')).not.toBeNull())
@@ -205,6 +251,14 @@ it('Open now filter excludes confirmed-closed places while retaining hours-note 
     expect(document.querySelector('#map-place-10')).not.toBeNull()
     expect(document.querySelector('#map-place-12')).not.toBeNull()
     expect(document.querySelector('#map-place-13')).not.toBeNull()
+    expect(document.querySelector('#map-place-14')).toHaveAttribute(
+        'aria-label',
+        expect.stringContaining('Hours unknown'),
+    )
+    expect(document.querySelector('#map-place-12')).toHaveAttribute(
+        'aria-label',
+        expect.stringContaining('Check hours'),
+    )
 })
 
 it('gives every pin category a distinct interior symbol and distinct target pin', () => {
@@ -232,7 +286,7 @@ it('shows single-category badge, updated date, and descriptive photo alt text', 
     expect(img).toBeInTheDocument()
 })
 
-it('opens lightbox, closes on Escape, and restores focus to the expand button', async () => {
+it('opens lightbox, keeps focus on aria-disabled Next, supports Arrow keys, and restores focus on Escape', async () => {
     const place = syntheticPlace({
         title: 'East Gate Restroom',
         photos: [
@@ -248,14 +302,24 @@ it('opens lightbox, closes on Escape, and restores focus to the expand button', 
     expect(screen.getByRole('group', { name: 'Photos' })).toBeInTheDocument()
     const expandButton = screen.getByRole('button', { name: 'View full-size photo' })
     fireEvent.click(expandButton)
-    const dialog = await screen.findByRole('dialog')
+    const dialog = await screen.findByRole('dialog', { name: 'Full-size photo' })
     expect(within(dialog).getByRole('button', { name: 'Close full-size photo' })).toHaveFocus()
     expect(
         within(dialog).getByRole('img', { name: 'Photo of East Gate Restroom (1 of 2)' }),
     ).toBeInTheDocument()
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Next photo' }))
+    const nextButton = within(dialog).getByRole('button', { name: 'Next photo' })
+    nextButton.focus()
+    fireEvent.click(nextButton)
     expect(
         within(dialog).getByRole('img', { name: 'Photo of East Gate Restroom (2 of 2)' }),
+    ).toBeInTheDocument()
+    // Next uses aria-disabled so keyboard focus stays put instead of falling out of the modal.
+    expect(nextButton).toHaveAttribute('aria-disabled', 'true')
+    expect(nextButton).toHaveFocus()
+    // ArrowLeft navigates back inside the lightbox.
+    fireEvent.keyDown(dialog, { key: 'ArrowLeft' })
+    expect(
+        within(dialog).getByRole('img', { name: 'Photo of East Gate Restroom (1 of 2)' }),
     ).toBeInTheDocument()
     fireEvent.keyDown(dialog, { key: 'Escape' })
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
@@ -302,7 +366,7 @@ it('supports clean password reveal button without conflicting aria-pressed and 2
 
     cleanup()
     const onChange = vi.fn()
-    render(
+    const { rerender } = render(
         <UiLanguage language="en">
             <ContributionForm
                 draft={emptyContributionDraft}
@@ -312,7 +376,8 @@ it('supports clean password reveal button without conflicting aria-pressed and 2
             />
         </UiLanguage>,
     )
-    fireEvent.click(screen.getByRole('button', { name: 'Open 24 hours' }))
+    const open24h = screen.getByRole('button', { name: 'Open 24 hours' })
+    fireEvent.click(open24h)
     expect(onChange).toHaveBeenCalledWith(
         expect.objectContaining({
             openingHour: '00',
@@ -321,6 +386,39 @@ it('supports clean password reveal button without conflicting aria-pressed and 2
             closingMinute: '00',
         }),
     )
+    const filledDraft = {
+        ...emptyContributionDraft,
+        openingHour: '00',
+        openingMinute: '00',
+        closingHour: '00',
+        closingMinute: '00',
+    }
+    rerender(
+        <UiLanguage language="en">
+            <ContributionForm
+                draft={filledDraft}
+                onChange={onChange}
+                close={() => {}}
+                point={{ lat: 31.23, lng: 121.47 }}
+            />
+        </UiLanguage>,
+    )
+    // Open 24 hours toggles off when already active.
+    onChange.mockClear()
+    fireEvent.click(open24h)
+    expect(onChange).toHaveBeenCalledWith(
+        expect.objectContaining({
+            openingHour: '',
+            openingMinute: '',
+            closingHour: '',
+            closingMinute: '',
+        }),
+    )
+    // Clear hours moves focus back to Open 24 hours before unmounting.
+    const clearHours = screen.getByRole('button', { name: 'Clear hours' })
+    clearHours.focus()
+    fireEvent.click(clearHours)
+    expect(open24h).toHaveFocus()
 })
 
 it('keeps mobile notices mounted when the sheet is expanded to full', () => {
@@ -406,17 +504,17 @@ it('shows and dismisses the session-expired notice when /api/me transitions to 4
     )
     await waitFor(() => expect(meCalls).toBeGreaterThanOrEqual(1))
     await waitFor(() => expect(document.querySelector('#map-place-1')).not.toBeNull())
+    // Persistent assertive live region is mounted before expiry so screen readers announce updates reliably.
+    const alertRegion = document.querySelector('[data-live-region="session"]')!
+    expect(alertRegion).toHaveAttribute('aria-live', 'assertive')
+    expect(alertRegion).toHaveTextContent('')
     authed = false
     window.dispatchEvent(new Event('focus'))
-    expect(
-        await screen.findByText('Your session expired. Please log in again.'),
-    ).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Dismiss notification' }))
     await waitFor(() =>
-        expect(
-            screen.queryByText('Your session expired. Please log in again.'),
-        ).not.toBeInTheDocument(),
+        expect(alertRegion).toHaveTextContent('Your session expired. Please log in again.'),
     )
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss notification' }))
+    await waitFor(() => expect(alertRegion).toHaveTextContent(''))
 })
 
 it('tracks wrapped filter bar height and mobile notice clearance to avoid obscured focus', async () => {
