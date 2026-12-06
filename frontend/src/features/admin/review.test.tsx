@@ -413,6 +413,71 @@ it('keeps the captured version when the queue refreshes while Modify and approve
     )
 })
 
+it('keeps the captured version when the queue refreshes while Reject is open', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        pendingMarker({ id: 1, title: 'Version 7 place', version: 7 }),
+    ])
+    mount()
+    await screen.findByRole('heading', { name: 'Version 7 place' })
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    fireEvent.change(screen.getByLabelText('Reason (optional)'), {
+        target: { value: 'Written for v7' },
+    })
+
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        pendingMarker({ id: 1, title: 'Version 8 place', version: 8 }),
+    ])
+    await act(async () => {
+        await client.invalidateQueries()
+    })
+    await screen.findByRole('heading', { name: 'Version 8 place' })
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm reject' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.moderate).toHaveBeenLastCalledWith(
+        'markers',
+        1,
+        'reject',
+        'zh',
+        expect.any(AbortSignal),
+        { reason: 'Written for v7', expectedVersion: 7 },
+    )
+})
+
+it('keeps the captured marker version for bulk selection when the queue refreshes', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        pendingMarker({ id: 1, title: 'Bulk place v7', version: 7 }),
+    ])
+    vi.mocked(api.batchModerate).mockResolvedValue({
+        results: [{ kind: 'marker', id: 1, ok: false, status: 409, message: 'stale' }],
+    })
+    mount()
+    await screen.findByRole('heading', { name: 'Bulk place v7' })
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Bulk place v7' }))
+
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        pendingMarker({ id: 1, title: 'Bulk place v8', version: 8 }),
+    ])
+    await act(async () => {
+        await client.invalidateQueries()
+    })
+    await screen.findByRole('heading', { name: 'Bulk place v8' })
+
+    const bulk = screen.getByRole('region', { name: 'Bulk actions' })
+    vi.useFakeTimers()
+    fireEvent.click(within(bulk).getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.batchModerate).toHaveBeenCalledWith(
+        [{ kind: 'marker', id: 1, decision: 'approve', expectedVersion: 7 }],
+        expect.any(AbortSignal),
+    )
+})
+
 it('batches three approvals and restores only the failed result', async () => {
     const one = pendingMarker({ id: 1, title: 'One' })
     const two = pendingMarker({ id: 2, title: 'Two' })

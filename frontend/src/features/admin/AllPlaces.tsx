@@ -163,9 +163,16 @@ export function AllPlaces() {
         }
     }
 
-    const decide = (marker: api.AdminMarker, decision: 'approve' | 'reject', reason?: string) => {
+    const decide = (
+        marker: api.AdminMarker,
+        decision: 'approve' | 'reject',
+        reason?: string,
+        expectedVersion?: number,
+    ) => {
+        const versioned =
+            expectedVersion !== undefined ? { ...marker, version: expectedVersion } : marker
         setRemoved((previous) => new Set([...previous, marker.id]))
-        undo.schedule({ items: [markerItem(marker)], decision, reason })
+        undo.schedule({ items: [markerItem(versioned)], decision, reason })
         setRejecting(false)
     }
 
@@ -331,7 +338,9 @@ export function AllPlaces() {
                             busy={work.busy || toggling}
                             onReject={() => setRejecting(true)}
                             onCancelReject={() => setRejecting(false)}
-                            onRejectConfirm={(reason) => decide(selected, 'reject', reason)}
+                            onRejectConfirm={(reason, expectedVersion) =>
+                                decide(selected, 'reject', reason, expectedVersion)
+                            }
                             onApprove={() => decide(selected, 'approve')}
                             onEdit={() => setEditing(true)}
                             onCloseEdit={() => setEditing(false)}
@@ -397,7 +406,7 @@ function AllPlaceDetail({
     busy: boolean
     onReject: () => void
     onCancelReject: () => void
-    onRejectConfirm: (reason: string) => void
+    onRejectConfirm: (reason: string, expectedVersion?: number) => void
     onApprove: () => void
     onEdit: () => void
     onCloseEdit: () => void

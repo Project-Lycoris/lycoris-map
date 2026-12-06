@@ -3,11 +3,14 @@
 --
 -- 设计要点：
 --   1. 首批游标 `last_id IS NULL` 无下界，完整覆盖历史显式导入的 `id <= 0` 行；
---   2. 先修复 `map_markers.categories` 与 `marker_edit_proposals.categories`，且使用 `coalesce(... = ANY(...), false)`
---      防止数组含 NULL 元素时三值逻辑丢失 `'accessible_toilet'`；
+--   2. 先清洗 `map_markers.categories` 与 `marker_edit_proposals.categories`：
+--      * 先去除数组内所有 NULL 元素（防止生产 SQLx `Vec<String>` 解码失败或 `ANY(...)` 三值逻辑漏判）；
+--      * 若去空后为空数组则回退为 `ARRAY[category]`；若去空后超过 4 项且 `venue_type IS NOT NULL`
+--        且 `'accessible_toilet'` 在第 5 位及之后，则保留前 3 项并拼入 `'accessible_toilet'`；
+--      * 同一 UPDATE 内若 `venue_type IS NOT NULL` 但清洗后不再含 `'accessible_toilet'`（例如历史尾部 NULL
+--        使旧 CHECK 评估为 UNKNOWN 放行），同步将 `venue_type` 置为 NULL，保证升级与运行时一致合法；
 --   3. 再回填 `map_markers.reviewed_at`：所有审计表子查询均以 `marker_id = m.id` 命中 `moderation_events_marker_idx`，
---      并覆盖旧 0013 经管理员直编（`target_kind='marker', action='edit'`）或审批编辑提案
---      （`target_kind='edit', action IN ('approve', 'approve_with_changes')`）首次/再次通过点位的历史场景。
+--      并覆盖旧 0013 经管理员直编或审批编辑提案首次/再次通过点位的历史场景。
 DO $$
 DECLARE
     last_id bigint;
@@ -15,29 +18,48 @@ DECLARE
     batch_count integer;
     updated_count integer;
 BEGIN
-    -- 1. 分批修复 map_markers.categories（确保满足 cardinality BETWEEN 1 AND 4 与 ck_map_markers_venue_type）。
+    -- 1. 分批清洗并修复 map_markers.categories 与 venue_type。
     last_id := NULL;
     LOOP
         WITH batch AS (
-            SELECT id
-            FROM public.map_markers
-            WHERE (last_id IS NULL OR id > last_id)
-              AND (cardinality(categories) = 0 OR cardinality(categories) > 4)
-            ORDER BY id
+            SELECT
+                m.id,
+                CASE
+                    WHEN cardinality(non_null.arr) = 0 THEN ARRAY[m.category::text]
+                    WHEN cardinality(non_null.arr) > 4
+                        AND m.venue_type IS NOT NULL
+                        AND 'accessible_toilet' = ANY(non_null.arr)
+                        AND NOT ('accessible_toilet' = ANY(non_null.arr[1:4]))
+                    THEN non_null.arr[1:3] || ARRAY['accessible_toilet'::text]
+                    WHEN cardinality(non_null.arr) > 4 THEN non_null.arr[1:4]
+                    ELSE non_null.arr
+                END AS repaired_categories
+            FROM public.map_markers m
+            CROSS JOIN LATERAL (
+                SELECT coalesce(
+                    array_agg(elem ORDER BY ord) FILTER (WHERE elem IS NOT NULL),
+                    ARRAY[]::text[]
+                ) AS arr
+                FROM unnest(m.categories) WITH ORDINALITY AS u(elem, ord)
+            ) non_null
+            WHERE (last_id IS NULL OR m.id > last_id)
+              AND (
+                  cardinality(m.categories) = 0
+                  OR cardinality(m.categories) > 4
+                  OR array_position(m.categories, NULL) IS NOT NULL
+              )
+            ORDER BY m.id
             LIMIT 1000
         ),
         updated AS (
             UPDATE public.map_markers m
-            SET categories = CASE
-                WHEN cardinality(m.categories) = 0 THEN ARRAY[m.category::text]
-                WHEN cardinality(m.categories) > 4
-                    AND m.venue_type IS NOT NULL
-                    AND coalesce('accessible_toilet' = ANY(m.categories), false)
-                    AND NOT coalesce('accessible_toilet' = ANY(m.categories[1:4]), false)
-                THEN m.categories[1:3] || ARRAY['accessible_toilet'::text]
-                WHEN cardinality(m.categories) > 4 THEN m.categories[1:4]
-                ELSE m.categories
-            END
+            SET categories = b.repaired_categories,
+                venue_type = CASE
+                    WHEN m.venue_type IS NOT NULL
+                        AND NOT ('accessible_toilet' = ANY(b.repaired_categories))
+                    THEN NULL
+                    ELSE m.venue_type
+                END
             FROM batch b
             WHERE m.id = b.id
             RETURNING m.id
@@ -53,29 +75,48 @@ BEGIN
         last_id := next_id;
     END LOOP;
 
-    -- 2. 分批修复 marker_edit_proposals.categories。
+    -- 2. 分批清洗并修复 marker_edit_proposals.categories 与 venue_type。
     last_id := NULL;
     LOOP
         WITH batch AS (
-            SELECT id
-            FROM public.marker_edit_proposals
-            WHERE (last_id IS NULL OR id > last_id)
-              AND (cardinality(categories) = 0 OR cardinality(categories) > 4)
-            ORDER BY id
+            SELECT
+                p.id,
+                CASE
+                    WHEN cardinality(non_null.arr) = 0 THEN ARRAY[p.category::text]
+                    WHEN cardinality(non_null.arr) > 4
+                        AND p.venue_type IS NOT NULL
+                        AND 'accessible_toilet' = ANY(non_null.arr)
+                        AND NOT ('accessible_toilet' = ANY(non_null.arr[1:4]))
+                    THEN non_null.arr[1:3] || ARRAY['accessible_toilet'::text]
+                    WHEN cardinality(non_null.arr) > 4 THEN non_null.arr[1:4]
+                    ELSE non_null.arr
+                END AS repaired_categories
+            FROM public.marker_edit_proposals p
+            CROSS JOIN LATERAL (
+                SELECT coalesce(
+                    array_agg(elem ORDER BY ord) FILTER (WHERE elem IS NOT NULL),
+                    ARRAY[]::text[]
+                ) AS arr
+                FROM unnest(p.categories) WITH ORDINALITY AS u(elem, ord)
+            ) non_null
+            WHERE (last_id IS NULL OR p.id > last_id)
+              AND (
+                  cardinality(p.categories) = 0
+                  OR cardinality(p.categories) > 4
+                  OR array_position(p.categories, NULL) IS NOT NULL
+              )
+            ORDER BY p.id
             LIMIT 1000
         ),
         updated AS (
             UPDATE public.marker_edit_proposals p
-            SET categories = CASE
-                WHEN cardinality(p.categories) = 0 THEN ARRAY[p.category::text]
-                WHEN cardinality(p.categories) > 4
-                    AND p.venue_type IS NOT NULL
-                    AND coalesce('accessible_toilet' = ANY(p.categories), false)
-                    AND NOT coalesce('accessible_toilet' = ANY(p.categories[1:4]), false)
-                THEN p.categories[1:3] || ARRAY['accessible_toilet'::text]
-                WHEN cardinality(p.categories) > 4 THEN p.categories[1:4]
-                ELSE p.categories
-            END
+            SET categories = b.repaired_categories,
+                venue_type = CASE
+                    WHEN p.venue_type IS NOT NULL
+                        AND NOT ('accessible_toilet' = ANY(b.repaired_categories))
+                    THEN NULL
+                    ELSE p.venue_type
+                END
             FROM batch b
             WHERE p.id = b.id
             RETURNING p.id

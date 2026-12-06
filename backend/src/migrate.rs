@@ -11,7 +11,6 @@ use sqlx::AssertSqlSafe;
 use sqlx::Connection as _;
 use sqlx::Executor as _;
 use sqlx::PgConnection;
-use sqlx::PgExecutor;
 use sqlx::PgPool;
 use sqlx::Row as _;
 use sqlx::migrate::{Migrate as _, Migration, Migrator};
@@ -267,7 +266,7 @@ async fn run_locked(connection: &mut PgConnection) -> Result<(), MigrationError>
         .run(&mut *connection)
         .await
         .map_err(MigrationError::from)?;
-    verify_managed_indexes_valid(&mut *connection).await?;
+    verify_managed_indexes_valid_on_conn(connection).await?;
     let _ = connection.unlock().await;
     Ok(())
 }
@@ -328,17 +327,29 @@ async fn recover_managed_concurrent_indexes(
         if applied_ok.contains(&spec.version) {
             continue;
         }
-        let existing: Option<(String, bool, bool, bool, String)> = sqlx::query_as(
-            "SELECT t.relname::text, i.indisunique, i.indisvalid, i.indisready, pg_get_indexdef(i.indexrelid)
-             FROM pg_index i
-             JOIN pg_class c ON c.oid = i.indexrelid
-             JOIN pg_class t ON t.oid = i.indrelid
-             JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = 'public' AND c.relname = $1",
-        )
-        .bind(spec.name)
-        .fetch_optional(&mut *connection)
-        .await?;
+        let existing: Option<(String, bool, bool, bool, String)> = {
+            let mut tx = connection.begin().await?;
+            // 固定 deparser 展示参数，避免会话开启 quote_all_identifiers=on 或自定义 search_path 导致误报定义不符。
+            sqlx::query("SET LOCAL quote_all_identifiers = off")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET LOCAL search_path = public, pg_catalog")
+                .execute(&mut *tx)
+                .await?;
+            let row = sqlx::query_as(
+                "SELECT t.relname::text, i.indisunique, i.indisvalid, i.indisready, pg_get_indexdef(i.indexrelid)
+                 FROM pg_index i
+                 JOIN pg_class c ON c.oid = i.indexrelid
+                 JOIN pg_class t ON t.oid = i.indrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'public' AND c.relname = $1",
+            )
+            .bind(spec.name)
+            .fetch_optional(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            row
+        };
 
         let Some((table_name, is_unique, is_valid, is_ready, actual_def)) = existing else {
             continue;
@@ -398,12 +409,27 @@ struct ManagedIndexState {
     indexdef: Option<String>,
 }
 
-/// 统一校验：所有托管并发索引必须存在、`indisvalid = true`、`indisready = true`，且表名与定义精确匹配。
-/// 同时用于 `migrate::run` 收尾与服务启动只读校验 `verify_applied`，防止缺失、无效或被替换索引带病上线。
-async fn verify_managed_indexes_valid<'e, E>(executor: E) -> Result<(), MigrationError>
-where
-    E: PgExecutor<'e>,
-{
+/// 在固定 deparser 参数（`quote_all_identifiers = off`、`search_path = public, pg_catalog`）的短只读事务中
+/// 校验所有托管并发索引均存在、`indisvalid = true`、`indisready = true`，且表名与定义精确匹配。
+async fn verify_managed_indexes_valid_on_conn(
+    connection: &mut PgConnection,
+) -> Result<(), MigrationError> {
+    let mut tx = connection.begin().await?;
+    let result = verify_managed_indexes_valid_in_tx(&mut tx).await;
+    let _ = tx.rollback().await;
+    result
+}
+
+async fn verify_managed_indexes_valid_on_pool(pool: &PgPool) -> Result<(), MigrationError> {
+    let mut tx = pool.begin().await?;
+    let result = verify_managed_indexes_valid_in_tx(&mut tx).await;
+    let _ = tx.rollback().await;
+    result
+}
+
+async fn verify_managed_indexes_valid_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), MigrationError> {
     let managed_names: Vec<&'static str> = MANAGED_CONCURRENT_INDEXES
         .iter()
         .map(|spec| spec.name)
@@ -411,6 +437,12 @@ where
     if managed_names.is_empty() {
         return Ok(());
     }
+    sqlx::query("SET LOCAL quote_all_identifiers = off")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SET LOCAL search_path = public, pg_catalog")
+        .execute(&mut **tx)
+        .await?;
     let rows: Vec<ManagedIndexState> = sqlx::query_as(
         "SELECT t.name, idx.table_name, idx.indisunique, idx.indisvalid, idx.indisready, idx.indexdef
          FROM unnest($1::text[]) AS t(name)
@@ -430,7 +462,7 @@ where
          ) idx ON idx.relname = t.name",
     )
     .bind(&managed_names)
-    .fetch_all(executor)
+    .fetch_all(&mut **tx)
     .await?;
 
     let by_name: HashMap<String, ManagedIndexState> = rows
@@ -548,7 +580,7 @@ pub async fn verify_applied(pool: &PgPool) -> Result<(), MigrationError> {
     }
 
     // 与 migrate::run 共用同一左连接校验器：缺失、无效或定义被替换的托管并发索引均拒绝启动。
-    verify_managed_indexes_valid(pool).await
+    verify_managed_indexes_valid_on_pool(pool).await
 }
 
 #[cfg(test)]

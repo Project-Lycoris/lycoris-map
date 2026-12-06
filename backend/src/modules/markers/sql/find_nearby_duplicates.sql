@@ -1,7 +1,9 @@
 -- 空间近距重复点位检查：返回半径内公开已审核点位，以及（已登录时）本人待审点位。
--- 兼容历史分类别名（去除首尾所有空白后转小写，与 Rust trim().to_ascii_lowercase() 一致，未知/旧值映射为 self_definition）
--- 以及 location IS NULL 的有限历史越界坐标：在有限值保护下以高精度 numeric 按 360° 约简并处理越极折回，
--- 再用同一规范化 WGS84 坐标同时计算球面距离与返回显示坐标，消除大角度浮点精度漂移并满足客户端 [-90,90]/[-180,180] 契约。
+-- 兼容历史分类别名（按 Unicode White_Space 全部 25 个码点去首尾空白后转小写，与 Rust str::trim() 完全等价，
+-- 未知/旧值映射为 self_definition）以及 location IS NULL 的有限历史越界坐标：
+-- 对 |coord| < 2^53 采用精确 IEEE-754 整数部分 `trunc::bigint % 360 + (x - trunc)` 约简（在 PG 17/18 上均零舍入误差，
+-- 例如 100000000000000.25 精确折回 -79.75），超大有限值回退 `mod(x::numeric, 360.0)`，处理越极经度翻转后
+-- 用同一规范化 WGS84 坐标同时计算球面距离与返回显示坐标。
 -- 参数：$1=lat, $2=lng, $3=radius_meters, $4=categories (nullable text[]), $5=caller_public_id (nullable text)
 WITH legacy_null_public AS (
     SELECT
@@ -18,10 +20,13 @@ WITH legacy_null_public AS (
                 ELSE lat_step.lat_180
             END AS norm_lat,
             CASE
-                WHEN lng_step.lng_rem IS NULL THEN NULL
-                WHEN lng_step.lng_rem > 180.0::double precision THEN lng_step.lng_rem - 360.0::double precision
-                WHEN lng_step.lng_rem < -180.0::double precision THEN lng_step.lng_rem + 360.0::double precision
-                ELSE lng_step.lng_rem
+                WHEN lat_step.lat_180 IS NULL OR lng_step.lng_180 IS NULL THEN NULL
+                WHEN lat_step.lat_180 > 90.0::double precision OR lat_step.lat_180 < -90.0::double precision THEN
+                    CASE
+                        WHEN lng_step.lng_180 > 0.0::double precision THEN lng_step.lng_180 - 180.0::double precision
+                        ELSE lng_step.lng_180 + 180.0::double precision
+                    END
+                ELSE lng_step.lng_180
             END AS norm_lng
         FROM (
             SELECT
@@ -37,26 +42,36 @@ WITH legacy_null_public AS (
                         AND m.lat < 'Infinity'::double precision
                         AND m.lng > '-Infinity'::double precision
                         AND m.lng < 'Infinity'::double precision
-                    THEN mod(m.lat::numeric, 360.0)::double precision
+                    THEN CASE
+                        WHEN abs(m.lat) < 9007199254740992.0::double precision
+                            THEN (trunc(m.lat)::bigint % 360)::double precision + (m.lat - trunc(m.lat))
+                        ELSE mod(m.lat::numeric, 360.0)::double precision
+                    END
                     ELSE NULL
                 END AS lat_mod
             ) lat_raw
         ) lat_step
         CROSS JOIN LATERAL (
-            SELECT CASE
-                WHEN lat_step.lat_180 IS NOT NULL
-                    AND m.lng > '-Infinity'::double precision
-                    AND m.lng < 'Infinity'::double precision
-                THEN mod(
-                    m.lng::numeric + CASE
-                        WHEN lat_step.lat_180 > 90.0::double precision OR lat_step.lat_180 < -90.0::double precision
-                            THEN 180.0
-                        ELSE 0.0
-                    END,
-                    360.0
-                )::double precision
-                ELSE NULL
-            END AS lng_rem
+            SELECT
+                CASE
+                    WHEN lng_mod IS NULL THEN NULL
+                    WHEN lng_mod > 180.0::double precision THEN lng_mod - 360.0::double precision
+                    WHEN lng_mod < -180.0::double precision THEN lng_mod + 360.0::double precision
+                    ELSE lng_mod
+                END AS lng_180
+            FROM (
+                SELECT CASE
+                    WHEN lat_step.lat_180 IS NOT NULL
+                        AND m.lng > '-Infinity'::double precision
+                        AND m.lng < 'Infinity'::double precision
+                    THEN CASE
+                        WHEN abs(m.lng) < 9007199254740992.0::double precision
+                            THEN (trunc(m.lng)::bigint % 360)::double precision + (m.lng - trunc(m.lng))
+                        ELSE mod(m.lng::numeric, 360.0)::double precision
+                    END
+                    ELSE NULL
+                END AS lng_mod
+            ) lng_raw
         ) lng_step
     ) norm
     WHERE m.is_public = true
@@ -74,9 +89,9 @@ WITH legacy_null_public AS (
                 FROM unnest(m.categories) AS cat
                 WHERE (
                     CASE
-                        WHEN lower(regexp_replace(cat, '^\s+|\s+$', '', 'g'))
+                        WHEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))
                             IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')
-                            THEN lower(regexp_replace(cat, '^\s+|\s+$', '', 'g'))
+                            THEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))
                         ELSE 'self_definition'
                     END
                 ) = ANY($4::text[])
@@ -105,10 +120,13 @@ own_pending_raw AS (
                 ELSE lat_step.lat_180
             END AS norm_lat,
             CASE
-                WHEN lng_step.lng_rem IS NULL THEN NULL
-                WHEN lng_step.lng_rem > 180.0::double precision THEN lng_step.lng_rem - 360.0::double precision
-                WHEN lng_step.lng_rem < -180.0::double precision THEN lng_step.lng_rem + 360.0::double precision
-                ELSE lng_step.lng_rem
+                WHEN lat_step.lat_180 IS NULL OR lng_step.lng_180 IS NULL THEN NULL
+                WHEN lat_step.lat_180 > 90.0::double precision OR lat_step.lat_180 < -90.0::double precision THEN
+                    CASE
+                        WHEN lng_step.lng_180 > 0.0::double precision THEN lng_step.lng_180 - 180.0::double precision
+                        ELSE lng_step.lng_180 + 180.0::double precision
+                    END
+                ELSE lng_step.lng_180
             END AS norm_lng
         FROM (
             SELECT
@@ -125,26 +143,36 @@ own_pending_raw AS (
                         AND m.lat < 'Infinity'::double precision
                         AND m.lng > '-Infinity'::double precision
                         AND m.lng < 'Infinity'::double precision
-                    THEN mod(m.lat::numeric, 360.0)::double precision
+                    THEN CASE
+                        WHEN abs(m.lat) < 9007199254740992.0::double precision
+                            THEN (trunc(m.lat)::bigint % 360)::double precision + (m.lat - trunc(m.lat))
+                        ELSE mod(m.lat::numeric, 360.0)::double precision
+                    END
                     ELSE NULL
                 END AS lat_mod
             ) lat_raw
         ) lat_step
         CROSS JOIN LATERAL (
-            SELECT CASE
-                WHEN lat_step.lat_180 IS NOT NULL
-                    AND m.lng > '-Infinity'::double precision
-                    AND m.lng < 'Infinity'::double precision
-                THEN mod(
-                    m.lng::numeric + CASE
-                        WHEN lat_step.lat_180 > 90.0::double precision OR lat_step.lat_180 < -90.0::double precision
-                            THEN 180.0
-                        ELSE 0.0
-                    END,
-                    360.0
-                )::double precision
-                ELSE NULL
-            END AS lng_rem
+            SELECT
+                CASE
+                    WHEN lng_mod IS NULL THEN NULL
+                    WHEN lng_mod > 180.0::double precision THEN lng_mod - 360.0::double precision
+                    WHEN lng_mod < -180.0::double precision THEN lng_mod + 360.0::double precision
+                    ELSE lng_mod
+                END AS lng_180
+            FROM (
+                SELECT CASE
+                    WHEN lat_step.lat_180 IS NOT NULL
+                        AND m.lng > '-Infinity'::double precision
+                        AND m.lng < 'Infinity'::double precision
+                    THEN CASE
+                        WHEN abs(m.lng) < 9007199254740992.0::double precision
+                            THEN (trunc(m.lng)::bigint % 360)::double precision + (m.lng - trunc(m.lng))
+                        ELSE mod(m.lng::numeric, 360.0)::double precision
+                    END
+                    ELSE NULL
+                END AS lng_mod
+            ) lng_raw
         ) lng_step
     ) norm
     WHERE $5::text IS NOT NULL
@@ -176,9 +204,9 @@ own_pending_raw AS (
                 FROM unnest(m.categories) AS cat
                 WHERE (
                     CASE
-                        WHEN lower(regexp_replace(cat, '^\s+|\s+$', '', 'g'))
+                        WHEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))
                             IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')
-                            THEN lower(regexp_replace(cat, '^\s+|\s+$', '', 'g'))
+                            THEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))
                         ELSE 'self_definition'
                     END
                 ) = ANY($4::text[])
@@ -213,9 +241,9 @@ candidates AS (
                 FROM unnest(m.categories) AS cat
                 WHERE (
                     CASE
-                        WHEN lower(regexp_replace(cat, '^\s+|\s+$', '', 'g'))
+                        WHEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))
                             IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')
-                            THEN lower(regexp_replace(cat, '^\s+|\s+$', '', 'g'))
+                            THEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))
                         ELSE 'self_definition'
                     END
                 ) = ANY($4::text[])

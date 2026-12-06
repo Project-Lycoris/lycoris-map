@@ -44,7 +44,7 @@ export function ReviewQueue() {
         [sort, setSort] = useState<SortOrder>('oldest'),
         [selected, setSelected] = useState<string | null>(() => params.get('item')),
         [removed, setRemoved] = useState<Set<string>>(() => new Set()),
-        [checked, setChecked] = useState<Set<string>>(() => new Set()),
+        [checked, setChecked] = useState<Map<string, ReviewItem>>(() => new Map()),
         [batchReject, setBatchReject] = useState(false),
         [batchReason, setBatchReason] = useState(''),
         [rejectRequest, setRejectRequest] = useState(0),
@@ -133,7 +133,7 @@ export function ReviewQueue() {
         (items: ReviewItem[]) => {
             setChecked((previous) => {
                 if (!items.some((item) => previous.has(item.key))) return previous
-                const next = new Set(previous)
+                const next = new Map(previous)
                 for (const item of items) next.delete(item.key)
                 return next
             })
@@ -178,8 +178,13 @@ export function ReviewQueue() {
     useEffect(() => {
         setChecked((previous) => {
             const keys = new Set(queue.map((item) => item.key))
-            const next = new Set([...previous].filter((key) => keys.has(key)))
-            return next.size === previous.size ? previous : next
+            let changed = false
+            const next = new Map<string, ReviewItem>()
+            for (const [key, captured] of previous) {
+                if (keys.has(key)) next.set(key, captured)
+                else changed = true
+            }
+            return changed ? next : previous
         })
     }, [queue])
 
@@ -195,7 +200,7 @@ export function ReviewQueue() {
         setRemoved((previous) => new Set([...previous, ...keys]))
         setChecked((previous) => {
             if (!items.some((item) => previous.has(item.key))) return previous
-            const nextChecked = new Set(previous)
+            const nextChecked = new Map(previous)
             for (const key of keys) nextChecked.delete(key)
             return nextChecked
         })
@@ -207,9 +212,13 @@ export function ReviewQueue() {
         removeAndSelectNext([item])
         undo.schedule({ items: [item], decision: 'approve' })
     }
-    const reject = (item: ReviewItem, reason: string) => {
-        removeAndSelectNext([item])
-        undo.schedule({ items: [item], decision: 'reject', reason })
+    const reject = (item: ReviewItem, reason: string, expectedVersion?: number) => {
+        const versioned =
+            item.kind === 'marker' && expectedVersion !== undefined
+                ? { ...item, marker: { ...item.marker, version: expectedVersion } }
+                : item
+        removeAndSelectNext([versioned])
+        undo.schedule({ items: [versioned], decision: 'reject', reason })
     }
     const approveWithChanges = async (
         item: ReviewItem,
@@ -234,7 +243,9 @@ export function ReviewQueue() {
         removeAndSelectNext([item])
         commit([item])
     }
-    const selectedItems = filtered.filter((item) => checked.has(item.key))
+    const selectedItems = filtered
+        .map((item) => checked.get(item.key))
+        .filter((item): item is ReviewItem => item !== undefined)
     const bulk = (decision: 'approve' | 'reject', reason?: string) => {
         if (!selectedItems.length) return
         const items =
@@ -248,16 +259,16 @@ export function ReviewQueue() {
         } else if (skipped) {
             undo.report({ ok: 0, failed: 0, failures: [], skipped })
         }
-        setChecked(new Set())
+        setChecked(new Map())
         setBatchReject(false)
         setBatchReason('')
     }
 
-    const toggleChecked = (key: string) =>
+    const toggleChecked = (item: ReviewItem) =>
         setChecked((previous) => {
-            const next = new Set(previous)
-            if (next.has(key)) next.delete(key)
-            else next.add(key)
+            const next = new Map(previous)
+            if (next.has(item.key)) next.delete(item.key)
+            else next.set(item.key, item)
             return next
         })
     const select = (key: string) => setSelected(key)
@@ -335,7 +346,7 @@ export function ReviewQueue() {
             }
             if (key === 'x' || key === 'X') {
                 event.preventDefault()
-                toggleChecked(selectedItem.key)
+                toggleChecked(selectedItem)
             }
         }
         window.addEventListener('keydown', keydown)
@@ -424,7 +435,7 @@ export function ReviewQueue() {
                     <DesignButton onClick={() => setBatchReject((value) => !value)}>
                         {ui.message('Reject')}
                     </DesignButton>
-                    <DesignButton onClick={() => setChecked(new Set())}>
+                    <DesignButton onClick={() => setChecked(new Map())}>
                         {ui.message('Clear selection')}
                     </DesignButton>
                     <label className="review-select-all">
@@ -434,8 +445,8 @@ export function ReviewQueue() {
                             onChange={() =>
                                 setChecked(
                                     allFilteredChecked
-                                        ? new Set()
-                                        : new Set(filtered.map((item) => item.key)),
+                                        ? new Map()
+                                        : new Map(filtered.map((item) => [item.key, item])),
                                 )
                             }
                         />
@@ -490,8 +501,8 @@ export function ReviewQueue() {
                             onChange={() =>
                                 setChecked(
                                     allFilteredChecked
-                                        ? new Set()
-                                        : new Set(filtered.map((item) => item.key)),
+                                        ? new Map()
+                                        : new Map(filtered.map((item) => [item.key, item])),
                                 )
                             }
                         />
@@ -530,7 +541,7 @@ export function ReviewQueue() {
                                         type="checkbox"
                                         aria-label={`${ui.message('Select')} ${title}`}
                                         checked={checked.has(item.key)}
-                                        onChange={() => toggleChecked(item.key)}
+                                        onChange={() => toggleChecked(item)}
                                     />
                                     <button
                                         type="button"

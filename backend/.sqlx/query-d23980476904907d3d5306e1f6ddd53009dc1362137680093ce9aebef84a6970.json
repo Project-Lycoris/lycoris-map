@@ -1,0 +1,322 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- 空间近距重复点位检查：返回半径内公开已审核点位，以及（已登录时）本人待审点位。\n-- 兼容历史分类别名（按 Unicode White_Space 全部 25 个码点去首尾空白后转小写，与 Rust str::trim() 完全等价，\n-- 未知/旧值映射为 self_definition）以及 location IS NULL 的有限历史越界坐标：\n-- 对 |coord| < 2^53 采用精确 IEEE-754 整数部分 `trunc::bigint % 360 + (x - trunc)` 约简（在 PG 17/18 上均零舍入误差，\n-- 例如 100000000000000.25 精确折回 -79.75），超大有限值回退 `mod(x::numeric, 360.0)`，处理越极经度翻转后\n-- 用同一规范化 WGS84 坐标同时计算球面距离与返回显示坐标。\n-- 参数：$1=lat, $2=lng, $3=radius_meters, $4=categories (nullable text[]), $5=caller_public_id (nullable text)\nWITH legacy_null_public AS (\n    SELECT\n        m.id,\n        norm.norm_lat,\n        norm.norm_lng\n    FROM public.map_markers m\n    CROSS JOIN LATERAL (\n        SELECT\n            CASE\n                WHEN lat_step.lat_180 IS NULL THEN NULL\n                WHEN lat_step.lat_180 > 90.0::double precision THEN 180.0::double precision - lat_step.lat_180\n                WHEN lat_step.lat_180 < -90.0::double precision THEN -180.0::double precision - lat_step.lat_180\n                ELSE lat_step.lat_180\n            END AS norm_lat,\n            CASE\n                WHEN lat_step.lat_180 IS NULL OR lng_step.lng_180 IS NULL THEN NULL\n                WHEN lat_step.lat_180 > 90.0::double precision OR lat_step.lat_180 < -90.0::double precision THEN\n                    CASE\n                        WHEN lng_step.lng_180 > 0.0::double precision THEN lng_step.lng_180 - 180.0::double precision\n                        ELSE lng_step.lng_180 + 180.0::double precision\n                    END\n                ELSE lng_step.lng_180\n            END AS norm_lng\n        FROM (\n            SELECT\n                CASE\n                    WHEN lat_mod IS NULL THEN NULL\n                    WHEN lat_mod > 180.0::double precision THEN lat_mod - 360.0::double precision\n                    WHEN lat_mod < -180.0::double precision THEN lat_mod + 360.0::double precision\n                    ELSE lat_mod\n                END AS lat_180\n            FROM (\n                SELECT CASE\n                    WHEN m.lat > '-Infinity'::double precision\n                        AND m.lat < 'Infinity'::double precision\n                        AND m.lng > '-Infinity'::double precision\n                        AND m.lng < 'Infinity'::double precision\n                    THEN CASE\n                        WHEN abs(m.lat) < 9007199254740992.0::double precision\n                            THEN (trunc(m.lat)::bigint % 360)::double precision + (m.lat - trunc(m.lat))\n                        ELSE mod(m.lat::numeric, 360.0)::double precision\n                    END\n                    ELSE NULL\n                END AS lat_mod\n            ) lat_raw\n        ) lat_step\n        CROSS JOIN LATERAL (\n            SELECT\n                CASE\n                    WHEN lng_mod IS NULL THEN NULL\n                    WHEN lng_mod > 180.0::double precision THEN lng_mod - 360.0::double precision\n                    WHEN lng_mod < -180.0::double precision THEN lng_mod + 360.0::double precision\n                    ELSE lng_mod\n                END AS lng_180\n            FROM (\n                SELECT CASE\n                    WHEN lat_step.lat_180 IS NOT NULL\n                        AND m.lng > '-Infinity'::double precision\n                        AND m.lng < 'Infinity'::double precision\n                    THEN CASE\n                        WHEN abs(m.lng) < 9007199254740992.0::double precision\n                            THEN (trunc(m.lng)::bigint % 360)::double precision + (m.lng - trunc(m.lng))\n                        ELSE mod(m.lng::numeric, 360.0)::double precision\n                    END\n                    ELSE NULL\n                END AS lng_mod\n            ) lng_raw\n        ) lng_step\n    ) norm\n    WHERE m.is_public = true\n      AND m.review_status = 'APPROVED'\n      AND m.deactivated = false\n      AND m.location IS NULL\n      AND m.lat > '-Infinity'::double precision\n      AND m.lat < 'Infinity'::double precision\n      AND m.lng > '-Infinity'::double precision\n      AND m.lng < 'Infinity'::double precision\n      AND (\n            $4::text[] IS NULL\n            OR EXISTS (\n                SELECT 1\n                FROM unnest(m.categories) AS cat\n                WHERE (\n                    CASE\n                        WHEN lower(btrim(cat, U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000'))\n                            IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')\n                            THEN lower(btrim(cat, U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000'))\n                        ELSE 'self_definition'\n                    END\n                ) = ANY($4::text[])\n            )\n          )\n),\nown_pending_raw AS (\n    SELECT\n        m.id,\n        m.location,\n        CASE\n            WHEN m.location IS NOT NULL THEN m.lat\n            ELSE norm.norm_lat\n        END AS norm_lat,\n        CASE\n            WHEN m.location IS NOT NULL THEN m.lng\n            ELSE norm.norm_lng\n        END AS norm_lng\n    FROM public.map_markers m\n    CROSS JOIN LATERAL (\n        SELECT\n            CASE\n                WHEN lat_step.lat_180 IS NULL THEN NULL\n                WHEN lat_step.lat_180 > 90.0::double precision THEN 180.0::double precision - lat_step.lat_180\n                WHEN lat_step.lat_180 < -90.0::double precision THEN -180.0::double precision - lat_step.lat_180\n                ELSE lat_step.lat_180\n            END AS norm_lat,\n            CASE\n                WHEN lat_step.lat_180 IS NULL OR lng_step.lng_180 IS NULL THEN NULL\n                WHEN lat_step.lat_180 > 90.0::double precision OR lat_step.lat_180 < -90.0::double precision THEN\n                    CASE\n                        WHEN lng_step.lng_180 > 0.0::double precision THEN lng_step.lng_180 - 180.0::double precision\n                        ELSE lng_step.lng_180 + 180.0::double precision\n                    END\n                ELSE lng_step.lng_180\n            END AS norm_lng\n        FROM (\n            SELECT\n                CASE\n                    WHEN lat_mod IS NULL THEN NULL\n                    WHEN lat_mod > 180.0::double precision THEN lat_mod - 360.0::double precision\n                    WHEN lat_mod < -180.0::double precision THEN lat_mod + 360.0::double precision\n                    ELSE lat_mod\n                END AS lat_180\n            FROM (\n                SELECT CASE\n                    WHEN m.location IS NULL\n                        AND m.lat > '-Infinity'::double precision\n                        AND m.lat < 'Infinity'::double precision\n                        AND m.lng > '-Infinity'::double precision\n                        AND m.lng < 'Infinity'::double precision\n                    THEN CASE\n                        WHEN abs(m.lat) < 9007199254740992.0::double precision\n                            THEN (trunc(m.lat)::bigint % 360)::double precision + (m.lat - trunc(m.lat))\n                        ELSE mod(m.lat::numeric, 360.0)::double precision\n                    END\n                    ELSE NULL\n                END AS lat_mod\n            ) lat_raw\n        ) lat_step\n        CROSS JOIN LATERAL (\n            SELECT\n                CASE\n                    WHEN lng_mod IS NULL THEN NULL\n                    WHEN lng_mod > 180.0::double precision THEN lng_mod - 360.0::double precision\n                    WHEN lng_mod < -180.0::double precision THEN lng_mod + 360.0::double precision\n                    ELSE lng_mod\n                END AS lng_180\n            FROM (\n                SELECT CASE\n                    WHEN lat_step.lat_180 IS NOT NULL\n                        AND m.lng > '-Infinity'::double precision\n                        AND m.lng < 'Infinity'::double precision\n                    THEN CASE\n                        WHEN abs(m.lng) < 9007199254740992.0::double precision\n                            THEN (trunc(m.lng)::bigint % 360)::double precision + (m.lng - trunc(m.lng))\n                        ELSE mod(m.lng::numeric, 360.0)::double precision\n                    END\n                    ELSE NULL\n                END AS lng_mod\n            ) lng_raw\n        ) lng_step\n    ) norm\n    WHERE $5::text IS NOT NULL\n      AND m.user_public_id = $5::text\n      AND m.review_status = 'PENDING'\n      AND m.deactivated = false\n      AND (\n            (\n                m.location IS NOT NULL\n                AND ST_DWithin(\n                    m.location,\n                    ST_SetSRID(ST_MakePoint($2::double precision, $1::double precision), 4326)::geography,\n                    $3::double precision,\n                    false\n                )\n            )\n            OR (\n                m.location IS NULL\n                AND m.lat > '-Infinity'::double precision\n                AND m.lat < 'Infinity'::double precision\n                AND m.lng > '-Infinity'::double precision\n                AND m.lng < 'Infinity'::double precision\n            )\n          )\n      AND (\n            $4::text[] IS NULL\n            OR EXISTS (\n                SELECT 1\n                FROM unnest(m.categories) AS cat\n                WHERE (\n                    CASE\n                        WHEN lower(btrim(cat, U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000'))\n                            IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')\n                            THEN lower(btrim(cat, U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000'))\n                        ELSE 'self_definition'\n                    END\n                ) = ANY($4::text[])\n            )\n          )\n),\ncandidates AS (\n    SELECT\n        m.id,\n        m.lat AS norm_lat,\n        m.lng AS norm_lng,\n        ST_Distance(\n            m.location,\n            ST_SetSRID(ST_MakePoint($2::double precision, $1::double precision), 4326)::geography,\n            false\n        ) AS distance\n    FROM public.map_markers m\n    WHERE m.is_public = true\n      AND m.review_status = 'APPROVED'\n      AND m.deactivated = false\n      AND m.location IS NOT NULL\n      AND ST_DWithin(\n            m.location,\n            ST_SetSRID(ST_MakePoint($2::double precision, $1::double precision), 4326)::geography,\n            $3::double precision,\n            false\n          )\n      AND (\n            $4::text[] IS NULL\n            OR EXISTS (\n                SELECT 1\n                FROM unnest(m.categories) AS cat\n                WHERE (\n                    CASE\n                        WHEN lower(btrim(cat, U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000'))\n                            IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')\n                            THEN lower(btrim(cat, U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000'))\n                        ELSE 'self_definition'\n                    END\n                ) = ANY($4::text[])\n            )\n          )\n    UNION ALL\n    SELECT\n        l.id,\n        l.norm_lat,\n        l.norm_lng,\n        CASE\n            WHEN l.norm_lat IS NOT NULL AND l.norm_lng IS NOT NULL THEN ST_Distance(\n                ST_SetSRID(ST_MakePoint(l.norm_lng, l.norm_lat), 4326)::geography,\n                ST_SetSRID(ST_MakePoint($2::double precision, $1::double precision), 4326)::geography,\n                false\n            )\n            ELSE NULL\n        END AS distance\n    FROM legacy_null_public l\n    UNION ALL\n    SELECT\n        p.id,\n        p.norm_lat,\n        p.norm_lng,\n        CASE\n            WHEN p.location IS NOT NULL THEN ST_Distance(\n                p.location,\n                ST_SetSRID(ST_MakePoint($2::double precision, $1::double precision), 4326)::geography,\n                false\n            )\n            WHEN p.norm_lat IS NOT NULL AND p.norm_lng IS NOT NULL THEN ST_Distance(\n                ST_SetSRID(ST_MakePoint(p.norm_lng, p.norm_lat), 4326)::geography,\n                ST_SetSRID(ST_MakePoint($2::double precision, $1::double precision), 4326)::geography,\n                false\n            )\n            ELSE NULL\n        END AS distance\n    FROM own_pending_raw p\n)\nSELECT\n    m.id,\n    m.version,\n    c.norm_lat AS \"lat!\",\n    c.norm_lng AS \"lng!\",\n    m.category, m.title, m.description,\n    m.source_language, m.is_public, m.username, m.user_public_id,\n    m.client_request_id, m.is_active, m.open_time_start, m.open_time_end,\n    m.review_status, m.last_edited_by, m.last_edited_by_public_id,\n    m.last_edited_by_owner, m.mark_image, m.venue_type, m.categories,\n    m.opening_hours_note, m.deactivated, m.created_at, m.updated_at\nFROM public.map_markers m\nJOIN candidates c ON c.id = m.id\nWHERE c.distance <= $3::double precision\nORDER BY c.distance ASC, m.id ASC\nLIMIT 10\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "lat!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "lng!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "category",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "category"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "title",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "source_language",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "source_language"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "is_public",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "is_public"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "username",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "username"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "user_public_id",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "user_public_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "client_request_id",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "client_request_id"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "is_active",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "is_active"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "open_time_start",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "open_time_start"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "open_time_end",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "open_time_end"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "review_status",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "review_status"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "last_edited_by",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "last_edited_by"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "last_edited_by_public_id",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "last_edited_by_public_id"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "last_edited_by_owner",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "last_edited_by_owner"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "mark_image",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "mark_image"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "venue_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "venue_type"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "categories",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "categories"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "opening_hours_note",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "opening_hours_note"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "deactivated",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "deactivated"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "map_markers",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Float8",
+        "Float8",
+        "Float8",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d23980476904907d3d5306e1f6ddd53009dc1362137680093ce9aebef84a6970"
+}

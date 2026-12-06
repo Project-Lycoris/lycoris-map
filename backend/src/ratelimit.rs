@@ -41,15 +41,19 @@ local count = redis.call('INCR', KEYS[1])
 local ttl = tonumber(ARGV[2])
 if count == 1 then
   redis.call('PEXPIRE', KEYS[1], ttl)
+  redis.call('SET', KEYS[2], '1', 'PX', ttl)
 else
   local remaining = redis.call('PTTL', KEYS[1])
   if remaining > 0 then
-    ttl = remaining
+    redis.call('SET', KEYS[2], '1', 'PX', remaining)
+  elseif remaining == 0 then
+    -- Counter is in its final expiry millisecond: preserve its original expiry
+    -- without renewing the full window, and do not write a lingering dedup key.
   else
     redis.call('PEXPIRE', KEYS[1], ttl)
+    redis.call('SET', KEYS[2], '1', 'PX', ttl)
   end
 end
-redis.call('SET', KEYS[2], '1', 'PX', ttl)
 return {0, 0}
 "#;
 

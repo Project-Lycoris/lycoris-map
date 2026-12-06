@@ -406,3 +406,51 @@ it('has no bulk image-cleanup action in all places', async () => {
     await screen.findByRole('button', { name: /Place one/ })
     expect(screen.queryByRole('button', { name: /clean|clear missing/i })).not.toBeInTheDocument()
 })
+
+it('keeps the captured version when All Places refreshes while Reject is open', async () => {
+    vi.mocked(api.searchMarkers).mockResolvedValue(
+        page([
+            adminMarker({
+                id: 2,
+                title: 'Pending v7',
+                version: 7,
+                reviewStatus: 'PENDING',
+            }),
+        ]),
+    )
+    mount('/admin/all?markerId=2')
+    await screen.findByRole('heading', { name: 'Pending v7' })
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    fireEvent.change(screen.getByLabelText('Reason (optional)'), {
+        target: { value: 'Stale v7 reason' },
+    })
+
+    vi.mocked(api.searchMarkers).mockResolvedValue(
+        page([
+            adminMarker({
+                id: 2,
+                title: 'Pending v8',
+                version: 8,
+                reviewStatus: 'PENDING',
+            }),
+        ]),
+    )
+    await act(async () => {
+        await client.invalidateQueries()
+    })
+    await screen.findByRole('heading', { name: 'Pending v8' })
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm reject' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.moderate).toHaveBeenLastCalledWith(
+        'markers',
+        2,
+        'reject',
+        'zh',
+        expect.any(AbortSignal),
+        { reason: 'Stale v7 reason', expectedVersion: 7 },
+    )
+})

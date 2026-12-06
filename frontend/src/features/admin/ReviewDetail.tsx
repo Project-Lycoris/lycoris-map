@@ -37,7 +37,7 @@ export function ReviewDetail({
 }: {
     item: ReviewItem | null
     onApprove: (item: ReviewItem) => void
-    onReject: (item: ReviewItem, reason: string) => void
+    onReject: (item: ReviewItem, reason: string, expectedVersion?: number) => void
     onApproveWithChanges: (
         item: ReviewItem,
         changes: MarkerText,
@@ -73,7 +73,7 @@ function DetailBody({
 }: {
     item: ReviewItem
     onApprove: (item: ReviewItem) => void
-    onReject: (item: ReviewItem, reason: string) => void
+    onReject: (item: ReviewItem, reason: string, expectedVersion?: number) => void
     onApproveWithChanges: (
         item: ReviewItem,
         changes: MarkerText,
@@ -187,9 +187,9 @@ function DetailBody({
                     item={item}
                     stale={stale}
                     close={closeReject}
-                    submit={(reason) => {
+                    submit={(reason, expectedVersion) => {
                         setRejecting(false)
-                        onReject(item, reason)
+                        onReject(item, reason, expectedVersion)
                     }}
                 />
             )}
@@ -427,9 +427,12 @@ export function RejectPanel({
     item: ReviewItem
     stale?: boolean
     close: () => void
-    submit: (reason: string) => void
+    submit: (reason: string, expectedVersion?: number) => void
 }) {
     const ui = useAdminUi(),
+        [baseVersion] = useState<number | undefined>(() =>
+            item.kind === 'marker' ? item.marker.version : undefined,
+        ),
         [quick, setQuick] = useState(stale ? STALE_REASON : ''),
         [text, setText] = useState(''),
         first = useRef<HTMLButtonElement>(null)
@@ -465,7 +468,7 @@ export function RejectPanel({
                     event.target instanceof HTMLTextAreaElement
                 ) {
                     event.preventDefault()
-                    if (reasonLength <= 500) submit(reason)
+                    if (reasonLength <= 500) submit(reason, baseVersion)
                 }
             }}
         >
@@ -495,7 +498,10 @@ export function RejectPanel({
                 {ui.message('Enter confirms; Shift+Enter adds a line.')} {reasonLength}/500
             </p>
             <div className="admin-actions">
-                <DesignButton disabled={reasonLength > 500} onClick={() => submit(reason)}>
+                <DesignButton
+                    disabled={reasonLength > 500}
+                    onClick={() => submit(reason, baseVersion)}
+                >
                     {ui.message('Confirm reject')}
                 </DesignButton>
                 <DesignButton onClick={close}>{ui.message('Cancel')}</DesignButton>
