@@ -4,11 +4,14 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::str::FromStr;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
-use common::{TempDatabase, connect_redis, test_redis_url, unique_cache_namespace};
+use common::{
+    TempDatabase, connect_redis, test_database_url, test_redis_url, unique_cache_namespace,
+};
 use fred::prelude::KeysInterface as _;
 use image::{ExtendedColorType, ImageEncoder};
 use lycoris_backend::app::{AppState, build_router};
@@ -25,11 +28,127 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 const ALLOWED_ORIGIN: &str = "https://app.lycoris.test";
+
+/// 集群级临时登录角色 RAII 清理守卫：在依赖它的 `TempDatabase` 释放后自动执行 `DROP ROLE`，
+/// 即使测试中途 panic 也不会在 PostgreSQL 集群遗留测试角色。
+struct TempRole {
+    admin_options: PgConnectOptions,
+    name: String,
+}
+
+impl TempRole {
+    fn new(name: String) -> Self {
+        let admin_options =
+            PgConnectOptions::from_str(&test_database_url()).expect("TEST_DATABASE_URL 格式非法");
+        Self {
+            admin_options,
+            name,
+        }
+    }
+}
+
+impl Drop for TempRole {
+    fn drop(&mut self) {
+        let admin_options = self.admin_options.clone();
+        let name = self.name.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                if let Ok(admin) = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(admin_options)
+                    .await
+                {
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DROP ROLE IF EXISTS \"{name}\""
+                    )))
+                    .execute(&admin)
+                    .await;
+                    admin.close().await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+/// 指定 ICU locale 的临时测试库（带 RAII `DROP DATABASE ... WITH (FORCE)` 清理）。
+struct TempIcuDatabase {
+    admin_options: PgConnectOptions,
+    name: String,
+}
+
+impl TempIcuDatabase {
+    async fn create(icu_locale: &str) -> (Self, PgPool) {
+        let admin_options =
+            PgConnectOptions::from_str(&test_database_url()).expect("TEST_DATABASE_URL 格式非法");
+        let name = format!("lycoris_icu_{}", Uuid::new_v4().simple());
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(admin_options.clone())
+            .await
+            .expect("连接测试管理库失败");
+        let create_sql = format!(
+            "CREATE DATABASE \"{name}\" TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE '{icu_locale}' ENCODING 'UTF8'"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(create_sql))
+            .execute(&admin)
+            .await
+            .expect("创建指定 ICU locale 临时库失败");
+        admin.close().await;
+        let db = Self {
+            admin_options: admin_options.clone(),
+            name: name.clone(),
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(admin_options.database(&name))
+            .await
+            .expect("连接 ICU 临时库失败");
+        (db, pool)
+    }
+}
+
+impl Drop for TempIcuDatabase {
+    fn drop(&mut self) {
+        let admin_options = self.admin_options.clone();
+        let name = self.name.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                if let Ok(admin) = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(admin_options)
+                    .await
+                {
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+                    )))
+                    .execute(&admin)
+                    .await;
+                    admin.close().await;
+                }
+            });
+        })
+        .join();
+    }
+}
 
 struct TestEnv {
     _temp: TempDatabase,
@@ -634,6 +753,57 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .await
     .unwrap();
 
+    // 为 5 分类存量点位 marker_id 插入两条 0013 PENDING 编辑提案：
+    // - matching_baseline_proposal_id：base_content 与升级前 5 分类快照一致；0021 修复 marker_id 时应同步更新其 base_content，
+    //   即使后续发生仅改照片的 version 递增，管理员仍可正常审批通过（不误报 409）；
+    // - stale_baseline_proposal_id：base_content 在升级前已与 marker_id 不一致，0021 不得误洗白，照片改版本后仍必须 409。
+    let matching_base_content = json!({
+        "category": "accessible_toilet",
+        "categories": ["accessible_toilet", "baby_room", "friendly_clinic", "self_definition", "extra_legacy"],
+        "opening_hours_note": Value::Null,
+        "title": "0013存量点位",
+        "description": Value::Null,
+        "source_language": "zh",
+        "lat": format!("{:016x}", 31.23_f64.to_bits()),
+        "lng": format!("{:016x}", 121.47_f64.to_bits()),
+        "is_public": true,
+        "is_active": true,
+        "open_time_start": Value::Null,
+        "open_time_end": Value::Null,
+        "venue_type": Value::Null,
+        "deactivated": false,
+        "last_deactivated_version": 0,
+    });
+    let matching_baseline_proposal_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.23, 121.47, '0013存量点位', 'accessible_toilet', ARRAY['accessible_toilet', 'baby_room'],
+            '0013升级后照片改版本仍可审批', true, true, 1, $3, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(marker_id)
+    .bind(&owner_str)
+    .bind(&matching_base_content)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let mut stale_base_content = matching_base_content.clone();
+    stale_base_content["categories"] = json!(["accessible_toilet"]);
+    let stale_baseline_proposal_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.23, 121.47, '0013存量点位', 'accessible_toilet', ARRAY['accessible_toilet'],
+            '升级前已过期提案', true, true, 1, $3, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(marker_id)
+    .bind(&owner_str)
+    .bind(&stale_base_content)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
     // P2 非 1-based 下界数组：'[0:1]={baby_room,friendly_clinic}' 在 0013 合法（旧触发器取 index 1 存入 category='friendly_clinic'），
     // 0021 规范化为 1-based 时必须保留原主类别 'friendly_clinic' 并可由 SQLx Vec<String> 解码。
     let zero_based_marker_id: i64 = sqlx::query_scalar(
@@ -647,6 +817,16 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .fetch_one(&pool)
     .await
     .unwrap();
+    let zero_based_marker_pre_cat: String =
+        sqlx::query_scalar("SELECT category FROM map_markers WHERE id = $1")
+            .bind(zero_based_marker_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        zero_based_marker_pre_cat, "friendly_clinic",
+        "升级前 0013 旧触发器应将 [0:1] subscript 1 ('friendly_clinic') 存为点位主类别"
+    );
 
     let zero_based_proposal_id: i64 = sqlx::query_scalar(
         "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
@@ -660,6 +840,16 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .fetch_one(&pool)
     .await
     .unwrap();
+    let zero_based_prop_pre_cat: String =
+        sqlx::query_scalar("SELECT category FROM marker_edit_proposals WHERE id = $1")
+            .bind(zero_based_proposal_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        zero_based_prop_pre_cat, "friendly_clinic",
+        "升级前 0013 旧触发器应将 [0:1] subscript 1 ('friendly_clinic') 存为提案主类别"
+    );
 
     // P2 负下界超 4 项数组：`[-3:1]={friendly_clinic,self_definition,safe_place,accessible_toilet,baby_room}`，
     // 旧触发器取 subscript 1('baby_room') 存入 category；0021 截断前必须先保留主类别 'baby_room'，不得在裁剪时丢弃。
@@ -728,6 +918,16 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .fetch_one(&pool)
     .await
     .unwrap();
+    let overflow_marker_pre_cat: String =
+        sqlx::query_scalar("SELECT category FROM map_markers WHERE id = $1")
+            .bind(overflow_zero_based_marker_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        overflow_marker_pre_cat, "baby_room",
+        "升级前 0013 旧触发器应将 65 字符 [0:1] subscript 1 ('baby_room') 存为点位主类别"
+    );
 
     let overflow_zero_based_proposal_id: i64 = sqlx::query_scalar(
         "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
@@ -742,6 +942,16 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .fetch_one(&pool)
     .await
     .unwrap();
+    let overflow_prop_pre_cat: String =
+        sqlx::query_scalar("SELECT category FROM marker_edit_proposals WHERE id = $1")
+            .bind(overflow_zero_based_proposal_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        overflow_prop_pre_cat, "baby_room",
+        "升级前 0013 旧触发器应将 65 字符 [0:1] subscript 1 ('baby_room') 存为提案主类别"
+    );
 
     // P1 Read Committed 并发编辑交错夹具：0021 等待行锁期间，在线事务把旧 5 分类数组改成合法类别并提交，0021 绝不得覆盖。
     let race_repair_marker_id: i64 = sqlx::query_scalar(
@@ -1378,6 +1588,32 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     assert_eq!(
         repaired_overflow_prop.categories,
         vec!["baby_room".to_string(), long_cat_65]
+    );
+
+    // 验证 0021 修复 marker_id 类别时已同步更新匹配旧快照的 PENDING 提案 base_content：
+    // 模拟仅改照片递增 marker_id.version 后，原匹配的提案仍可审批通过，原已过期的提案仍返回 409 Conflict。
+    sqlx::query(
+        "UPDATE map_markers SET mark_image = '/uploads/markers/photo_bump.jpg', version = version + 1 WHERE id = $1",
+    )
+    .bind(marker_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let check_admin = Actor::new("adm-check", "adm-check", true);
+    let stale_res = write_svc
+        .approve_edit_proposal(&check_admin, stale_baseline_proposal_id)
+        .await;
+    assert!(
+        matches!(stale_res, Err(WriteError::Conflict(_))),
+        "升级前已过期的提案在照片递增版本后必须继续返回 409，实际: {stale_res:?}"
+    );
+    let approved_after_photo_bump = write_svc
+        .approve_edit_proposal(&check_admin, matching_baseline_proposal_id)
+        .await
+        .expect("0021 同步基线后，仅改照片递增版本不得令原本有效的编辑提案误报 409");
+    assert_eq!(
+        approved_after_photo_bump.title,
+        "0013升级后照片改版本仍可审批"
     );
 
     // 验证 Read Committed 并发编辑交错中，0021 绝未覆盖在线已提交的新类别与新 venue_type。
@@ -2639,8 +2875,11 @@ async fn resumable_upload_uses_chunk_table_supports_legacy_flag_and_cleans_on_co
     // 1) 旧单语句 CTE 在 S0 下看不到该分片会残留 1 行，两语句同事务在持父行锁下取新快照 S1 必须删净（0 行）；
     // 2) MATERIALIZED 候选集严格保证单次过期清理最多处理 32 条（35 -> 32 EXPIRED + 3 剩余 UPLOADING）；
     // 3) 同样验证 30 天陈旧回执清理最多删除 32 条。
-    let (race_temp, race_admin_pool) = TempDatabase::create_migrated().await;
     let rls_role = format!("lyc_rls_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    // 声明顺序早于 race_env：无论正常退出还是中途 panic，Rust 按逆序先 drop race_env（含 TempDatabase FORCE 删库），
+    // 再 drop _temp_role 执行 DROP ROLE，确保集群级角色永不泄漏。
+    let _temp_role = TempRole::new(rls_role.clone());
+    let (race_temp, race_admin_pool) = TempDatabase::create_migrated().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE \"{rls_role}\" NOSUPERUSER NOBYPASSRLS LOGIN PASSWORD 'rls_test_pass'"
     )))
@@ -2935,20 +3174,85 @@ async fn resumable_upload_uses_chunk_table_supports_legacy_flag_and_cleans_on_co
         remaining_old_expired, 3,
         "MATERIALIZED 候选集必须严格将单次陈旧回执清理限制在 32 条（35 剩 3）"
     );
-    // 清理测试专用非超级用户角色（先删对象授权再删角色，避免集群级残留）。
+    // 关闭连接池后由 RAII 顺序依次 drop race_env（FORCE 删库）与 _temp_role（DROP ROLE）。
     race_env.pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP OWNED BY \"{rls_role}\"")))
-        .execute(&race_admin_pool)
-        .await
-        .unwrap();
     race_admin_pool.close().await;
-    drop(race_env);
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP ROLE IF EXISTS \"{rls_role}\""
-    )))
-    .execute(&env.pool)
+}
+
+#[tokio::test]
+async fn turkish_locale_preserves_ascii_role_check_and_duplicate_category_filter() {
+    let (_tr_db, pool) = TempIcuDatabase::create("tr").await;
+    let up_to_13 = Migrator::with_migrations(
+        MIGRATOR
+            .iter()
+            .filter(|m| m.version <= 13)
+            .cloned()
+            .collect(),
+    );
+    up_to_13.run(&pool).await.unwrap();
+
+    // 在真实土耳其语 ICU locale 数据库上插入小写 'admin' 角色与全大写 'FRIENDLY_CLINIC' 历史分类。
+    // 若使用区域敏感的 upper()/lower()，'admin' 会变成 'ADMİN' 导致 0022 校验失败，
+    // 'FRIENDLY_CLINIC' 会变成 'frıendly_clınıc' 被误归类为 'self_definition'。
+    let admin_uuid = Uuid::new_v4();
+    let password_hash = bcrypt::hash("SecretPass123!", 4).unwrap();
+    sqlx::query(
+        "INSERT INTO users (public_id, username, nickname, email, password, role, deleted, session_version, row_version)
+         VALUES ($1, 'tr-admin', 'tr-admin', 'tr-admin@example.com', $2, 'admin', false, 0, 0)",
+    )
+    .bind(admin_uuid)
+    .bind(password_hash)
+    .execute(&pool)
     .await
     .unwrap();
+
+    let clinic_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.23, 121.47, 'FRIENDLY_CLINIC', ARRAY['FRIENDLY_CLINIC'], '土耳其语locale诊所点',
+            true, true, 'APPROVED', 'tr-admin', $1, true, 0, now(), now())
+         RETURNING id",
+    )
+    .bind(admin_uuid.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    migrate::run(&pool).await.unwrap();
+    migrate::verify_applied(&pool).await.unwrap();
+
+    let repo = MarkerRepository::new(pool.clone());
+    let clinic_hits = repo
+        .find_nearby_duplicates(
+            31.23,
+            121.47,
+            50.0,
+            Some(&["friendly_clinic".to_string()]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        clinic_hits.iter().any(|m| m.id == clinic_id),
+        "土耳其语 ICU locale 下过滤 friendly_clinic 必须命中历史 FRIENDLY_CLINIC 点位"
+    );
+
+    let self_def_hits = repo
+        .find_nearby_duplicates(
+            31.23,
+            121.47,
+            50.0,
+            Some(&["self_definition".to_string()]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !self_def_hits.iter().any(|m| m.id == clinic_id),
+        "土耳其语 ICU locale 下 FRIENDLY_CLINIC 绝不得被误折叠为 self_definition"
+    );
+
+    pool.close().await;
 }
 
 #[tokio::test]

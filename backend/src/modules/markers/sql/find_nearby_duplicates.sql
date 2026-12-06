@@ -67,10 +67,10 @@ WITH legacy_null_public AS (
                 FROM unnest(m.categories) AS cat
                 WHERE (
                     CASE
-                        WHEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))
+                        WHEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') COLLATE "C")
                             IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')
-                            THEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))
-                        ELSE 'self_definition'
+                            THEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') COLLATE "C")
+                        ELSE 'self_definition' COLLATE "C"
                     END
                 ) = ANY($4::text[])
             )
@@ -166,10 +166,10 @@ own_pending_raw AS (
                 FROM unnest(m.categories) AS cat
                 WHERE (
                     CASE
-                        WHEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))
+                        WHEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') COLLATE "C")
                             IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')
-                            THEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))
-                        ELSE 'self_definition'
+                            THEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') COLLATE "C")
+                        ELSE 'self_definition' COLLATE "C"
                     END
                 ) = ANY($4::text[])
             )
@@ -203,10 +203,10 @@ candidates AS (
                 FROM unnest(m.categories) AS cat
                 WHERE (
                     CASE
-                        WHEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))
+                        WHEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') COLLATE "C")
                             IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')
-                            THEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'))
-                        ELSE 'self_definition'
+                            THEN lower(btrim(cat, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') COLLATE "C")
+                        ELSE 'self_definition' COLLATE "C"
                     END
                 ) = ANY($4::text[])
             )

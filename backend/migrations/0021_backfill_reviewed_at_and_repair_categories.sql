@@ -17,8 +17,11 @@ DECLARE
     next_id bigint;
     batch_count integer;
     updated_count integer;
+    repairs_json jsonb;
 BEGIN
-    -- 1. 分批先锁行并直接从锁定行投影清洗 map_markers.categories 与 venue_type。
+    -- 1. 分批先锁行并直接从锁定行投影清洗 map_markers.categories 与 venue_type，
+    --    提交释放 map_markers 锁后再单独事务更新匹配旧快照的 PENDING 编辑提案 base_content，
+    --    既避免照片更新递增 version 后合法提案误判 409 过期，又不跨表持锁杜绝与审核路径的锁序死锁。
     last_id := NULL;
     LOOP
         WITH locked AS (
@@ -42,6 +45,8 @@ BEGIN
         repaired AS (
             SELECT
                 l.id,
+                l.category AS locked_category,
+                l.categories AS locked_categories,
                 l.venue_type AS locked_venue_type,
                 CASE
                     WHEN cardinality(safe_primary.arr) > 4
@@ -80,15 +85,61 @@ BEGIN
                 END
             FROM repaired r
             WHERE m.id = r.id
-            RETURNING m.id
+            RETURNING
+                m.id,
+                r.locked_category::text AS old_category,
+                to_jsonb(r.locked_categories) AS old_categories,
+                r.locked_venue_type::text AS old_venue_type,
+                m.category::text AS new_category,
+                to_jsonb(m.categories) AS new_categories,
+                m.venue_type::text AS new_venue_type
         )
         SELECT
             (SELECT count(*)::integer FROM locked),
             (SELECT max(id) FROM locked),
-            (SELECT count(*)::integer FROM updated)
-        INTO batch_count, next_id, updated_count;
+            (SELECT jsonb_agg(to_jsonb(u)) FROM updated u)
+        INTO batch_count, next_id, repairs_json;
 
         COMMIT;
+
+        IF repairs_json IS NOT NULL THEN
+            WITH target_proposals AS (
+                SELECT
+                    p.id,
+                    r.new_category,
+                    r.new_categories,
+                    r.new_venue_type
+                FROM public.marker_edit_proposals p
+                JOIN jsonb_to_recordset(repairs_json) AS r(
+                    id bigint,
+                    old_category text,
+                    old_categories jsonb,
+                    old_venue_type text,
+                    new_category text,
+                    new_categories jsonb,
+                    new_venue_type text
+                ) ON p.marker_id = r.id
+                WHERE p.status = 'PENDING'
+                  AND p.base_content IS NOT NULL
+                  AND p.base_content->'categories' = r.old_categories
+                  AND (p.base_content->>'category') IS NOT DISTINCT FROM r.old_category
+                  AND p.base_content ? 'venue_type'
+                  AND (p.base_content->>'venue_type') IS NOT DISTINCT FROM r.old_venue_type
+                ORDER BY p.id
+                FOR UPDATE OF p
+            )
+            UPDATE public.marker_edit_proposals p
+            SET base_content = p.base_content || jsonb_build_object(
+                'category', t.new_category,
+                'categories', t.new_categories,
+                'venue_type', t.new_venue_type
+            )
+            FROM target_proposals t
+            WHERE p.id = t.id;
+
+            COMMIT;
+        END IF;
+
         EXIT WHEN batch_count = 0 OR next_id IS NULL;
         last_id := next_id;
     END LOOP;

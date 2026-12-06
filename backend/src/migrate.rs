@@ -276,7 +276,7 @@ async fn validate_history_before_recovery(
     connection: &mut PgConnection,
 ) -> Result<HashSet<i64>, MigrationError> {
     let history_exists: bool =
-        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        sqlx::query_scalar("SELECT pg_catalog.to_regclass('_sqlx_migrations') IS NOT NULL")
             .fetch_one(&mut *connection)
             .await?;
     if !history_exists {
@@ -335,9 +335,10 @@ async fn pin_canonical_deparser_settings(
     .fetch_all(&mut **tx)
     .await?;
     let mut search_path = Vec::with_capacity(ext_schemas.len() + 2);
+    // 必须把 pg_catalog 放在最前，杜绝其它 schema 中同名对象遮蔽系统目录视图与函数。
+    search_path.push("pg_catalog".to_string());
     search_path.push("public".to_string());
     search_path.extend(ext_schemas);
-    search_path.push("pg_catalog".to_string());
     sqlx::query(
         "SELECT pg_catalog.set_config(
             'search_path',
@@ -368,11 +369,11 @@ async fn recover_managed_concurrent_indexes(
             let mut tx = connection.begin().await?;
             pin_canonical_deparser_settings(&mut tx).await?;
             let row = sqlx::query_as(
-                "SELECT t.relname::text, i.indisunique, i.indisvalid, i.indisready, pg_get_indexdef(i.indexrelid)
-                 FROM pg_index i
-                 JOIN pg_class c ON c.oid = i.indexrelid
-                 JOIN pg_class t ON t.oid = i.indrelid
-                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                "SELECT t.relname::text, i.indisunique, i.indisvalid, i.indisready, pg_catalog.pg_get_indexdef(i.indexrelid)
+                 FROM pg_catalog.pg_index i
+                 JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+                 JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
                  WHERE n.nspname = 'public' AND c.relname = $1",
             )
             .bind(spec.name)
@@ -471,7 +472,7 @@ async fn verify_managed_indexes_valid_in_tx(
     pin_canonical_deparser_settings(tx).await?;
     let rows: Vec<ManagedIndexState> = sqlx::query_as(
         "SELECT t.name, idx.table_name, idx.indisunique, idx.indisvalid, idx.indisready, idx.indexdef
-         FROM unnest($1::text[]) AS t(name)
+         FROM pg_catalog.unnest($1::text[]) AS t(name)
          LEFT JOIN (
              SELECT
                  c.relname::text AS relname,
@@ -479,11 +480,11 @@ async fn verify_managed_indexes_valid_in_tx(
                  i.indisunique,
                  i.indisvalid,
                  i.indisready,
-                 pg_get_indexdef(i.indexrelid) AS indexdef
-             FROM pg_index i
-             JOIN pg_class c ON c.oid = i.indexrelid
-             JOIN pg_class tbl ON tbl.oid = i.indrelid
-             JOIN pg_namespace n ON n.oid = c.relnamespace
+                 pg_catalog.pg_get_indexdef(i.indexrelid) AS indexdef
+             FROM pg_catalog.pg_index i
+             JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+             JOIN pg_catalog.pg_class tbl ON tbl.oid = i.indrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = 'public'
          ) idx ON idx.relname = t.name",
     )
