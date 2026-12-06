@@ -413,11 +413,19 @@
     color: var(--ui-text-primary);
     font: 400 0.9375rem/1.47 var(--ui-font-body);
 }
+.design-search input:focus,
+.design-search input:focus-visible {
+    outline: none;
+    box-shadow: none;
+    border-color: transparent;
+}
 .design-search:focus-within {
     border-color: var(--ui-focus-ring);
-    outline: 3px solid var(--ui-focus-ring);
-    outline-offset: 2px;
-    box-shadow: 0 0 0 5px var(--ui-focus-halo);
+    outline: 2px solid transparent;
+    outline-offset: 0;
+    box-shadow:
+        inset 0 0 0 1px var(--ui-focus-ring),
+        0 0 0 3px color-mix(in srgb, var(--ui-focus-ring) 26%, transparent);
 }
 .design-search input::placeholder {
     color: var(--ui-placeholder);
