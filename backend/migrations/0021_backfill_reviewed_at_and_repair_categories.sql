@@ -3,17 +3,19 @@
 --
 -- 设计要点：
 --   1. 首批游标 `last_id IS NULL` 无下界，完整覆盖历史显式导入的 `id <= 0` 行；
---   2. 步骤 1 先修复 `marker_edit_proposals.categories` 与 `venue_type`，保证后续更新提案 `base_content`
---      时绝不触发 0017 新增的 `NOT VALID` CHECK（23514）；
+--   2. 步骤 1 先修复 `marker_edit_proposals.categories`/`venue_type` 并规范化可识别的混合大小写状态
+--      （`'pending'`/`'approved'`/`'rejected'` -> 全大写），同时在步骤 1b 规范化 `marker_image_proposals.status`，
+--      确保步骤 1.5 与步骤 3 能准确匹配所有 `PENDING` 提案且 0017/0018/0022 CHECK 校验全部通过；
 --   3. 步骤 1.5 在修改任何 `map_markers` 行之前，先按 `p.id` 分批（`LIMIT 1000 FOR UPDATE OF p`，不锁 `map_markers`）
 --      把指向待修复点位、版本已落后（`p.base_marker_version < m.version`）且旧快照与点位当前值不符的
 --      `PENDING` 提案 `base_content` 置空：彻底杜绝步骤 2 裁剪点位后（乃至中断窗口内、旧 0013 实例上）
---      原本已过期的提案因裁剪重合而被误审批；
---   4. 步骤 2 分批锁行清洗 `map_markers.categories` 与 `venue_type`（重排首位与锁定主类别不一致时先保留
---      `l.category` 再截断），并在同一事务内将修复映射原子写入持久化暂存表 `public._lycoris_0021_marker_repairs`；
---   5. 步骤 3 单遍按 `p.id` 分页扫描 `marker_edit_proposals` 关联暂存表主键（避免按点位逐个全表扫提案，
---      每批严格 `LIMIT 1000 FOR UPDATE OF p`），并在同一事务内持久化推进 `public._lycoris_0021_cursor.last_proposal_id`，
---      既不跨表持锁杜绝与审核路径的锁序死锁，又保证任意页中断重试均可精确续跑；
+--      原本已过期的提案（含原混合大小写 `'pending'`）因裁剪重合而被误审批；
+--   4. 步骤 2 分批锁行清洗 `map_markers.categories`/`venue_type` 并规范化可识别的混合大小写 `review_status`
+--      （重排首位与锁定主类别不一致时先保留 `l.category` 再截断），仅对类别/场所实际变动的点位在同一事务内
+--      将修复映射原子写入持久化暂存表 `public._lycoris_0021_marker_repairs`；
+--   5. 步骤 3 单遍按 `p.id` 分页扫描 `marker_edit_proposals` 关联暂存表主键（首页独立查询，后续页使用无条件
+--      `p.id > last_id` 范围谓词保证通用计划可走主键索引定位；每批严格 `LIMIT 1000 FOR UPDATE OF p`），
+--      并在同一事务内持久化推进 `public._lycoris_0021_cursor.last_proposal_id`；
 --   6. 步骤 4 回填 `map_markers.reviewed_at`，步骤 5 清理两张内部暂存表保持最终库表零冗余。
 DO $$
 DECLARE
@@ -38,12 +40,12 @@ BEGIN
     );
     COMMIT;
 
-    -- 1. 先分批锁行清洗 marker_edit_proposals.categories 与 venue_type，
-    --    确保后续更新 PENDING 提案的 base_content 时，提案自身已满足 0017 的 categories CHECK。
+    -- 1. 先分批锁行清洗 marker_edit_proposals.categories/venue_type 并规范化可识别的混合大小写 status，
+    --    确保步骤 1.5/3 更新 PENDING 提案 base_content 时绝不漏过混合大小写 'pending' 或触发 0017 CHECK（23514）。
     last_id := NULL;
     LOOP
         WITH locked AS (
-            SELECT p.id, p.category, p.categories, p.venue_type
+            SELECT p.id, p.category, p.categories, p.venue_type, p.status
             FROM public.marker_edit_proposals p
             WHERE (last_id IS NULL OR p.id > last_id)
               AND (
@@ -55,6 +57,10 @@ BEGIN
                       WHEN array_ndims(p.categories) = 1 THEN array_position(p.categories, NULL) IS NOT NULL
                       ELSE true
                   END
+                  OR (
+                      upper(p.status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
+                      AND p.status <> upper(p.status COLLATE "C")
+                  )
               )
             ORDER BY p.id
             LIMIT 1000
@@ -64,6 +70,11 @@ BEGIN
             SELECT
                 l.id,
                 l.venue_type AS locked_venue_type,
+                CASE
+                    WHEN upper(l.status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
+                        THEN upper(l.status COLLATE "C")
+                    ELSE l.status
+                END AS repaired_status,
                 CASE
                     WHEN cardinality(safe_primary.arr) > 4
                         AND l.venue_type IS NOT NULL
@@ -98,7 +109,8 @@ BEGIN
                         AND NOT coalesce('accessible_toilet' = ANY(r.repaired_categories), false)
                     THEN NULL
                     ELSE r.locked_venue_type
-                END
+                END,
+                status = r.repaired_status
             FROM repaired r
             WHERE p.id = r.id
             RETURNING p.id
@@ -114,8 +126,39 @@ BEGIN
         last_id := next_id;
     END LOOP;
 
+    -- 1b. 规范化 marker_image_proposals 可识别的混合大小写 status，兼容 0018/0022 CHECK 验证。
+    last_id := NULL;
+    LOOP
+        WITH locked AS (
+            SELECT ip.id, ip.status
+            FROM public.marker_image_proposals ip
+            WHERE (last_id IS NULL OR ip.id > last_id)
+              AND upper(ip.status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
+              AND ip.status <> upper(ip.status COLLATE "C")
+            ORDER BY ip.id
+            LIMIT 1000
+            FOR UPDATE
+        ),
+        updated AS (
+            UPDATE public.marker_image_proposals ip
+            SET status = upper(l.status COLLATE "C")
+            FROM locked l
+            WHERE ip.id = l.id
+            RETURNING ip.id
+        )
+        SELECT
+            (SELECT count(*)::integer FROM locked),
+            (SELECT max(id) FROM locked),
+            (SELECT count(*)::integer FROM updated)
+        INTO batch_count, next_id, updated_count;
+
+        COMMIT;
+        EXIT WHEN batch_count = 0 OR next_id IS NULL;
+        last_id := next_id;
+    END LOOP;
+
     -- 1.5 在修改 map_markers 之前，先锁定并置空指向待修复点位且升级前即已过期的 PENDING 提案 base_content：
-    --     0015 已阻止任何新写入产生越界/异常数组，因此所有待修复点位均为既有存量；
+    --     0015 已阻止任何新写入产生越界/异常数组，且步骤 1 已将可识别混合大小写状态规范化为全大写 'PENDING'，
     --     提前置空可彻底关闭步骤 2 裁剪点位后（包括中断窗口及旧 0013 实例上）裁剪碰撞导致的误审批窗口。
     last_id := NULL;
     LOOP
@@ -165,11 +208,12 @@ BEGIN
         last_id := next_id;
     END LOOP;
 
-    -- 2. 分批锁行清洗 map_markers.categories 与 venue_type，并在同一事务原子持久化修复映射到暂存表。
+    -- 2. 分批锁行清洗 map_markers.categories/venue_type 与可识别混合大小写 review_status，
+    --    仅对类别/场所实际发生修复的点位在同一事务内原子持久化修复映射到暂存表。
     last_id := NULL;
     LOOP
         WITH locked AS (
-            SELECT m.id, m.category, m.categories, m.venue_type
+            SELECT m.id, m.category, m.categories, m.venue_type, m.review_status
             FROM public.map_markers m
             WHERE (last_id IS NULL OR m.id > last_id)
               AND (
@@ -181,6 +225,10 @@ BEGIN
                       WHEN array_ndims(m.categories) = 1 THEN array_position(m.categories, NULL) IS NOT NULL
                       ELSE true
                   END
+                  OR (
+                      upper(m.review_status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
+                      AND m.review_status <> upper(m.review_status COLLATE "C")
+                  )
               )
             ORDER BY m.id
             LIMIT 1000
@@ -192,6 +240,21 @@ BEGIN
                 l.category AS locked_category,
                 l.categories AS locked_categories,
                 l.venue_type AS locked_venue_type,
+                CASE
+                    WHEN upper(l.review_status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
+                        THEN upper(l.review_status COLLATE "C")
+                    ELSE l.review_status
+                END AS repaired_review_status,
+                (
+                    cardinality(l.categories) = 0
+                    OR cardinality(l.categories) > 4
+                    OR array_ndims(l.categories) IS DISTINCT FROM 1
+                    OR array_lower(l.categories, 1) IS DISTINCT FROM 1
+                    OR CASE
+                        WHEN array_ndims(l.categories) = 1 THEN array_position(l.categories, NULL) IS NOT NULL
+                        ELSE true
+                    END
+                ) AS categories_need_repair,
                 CASE
                     WHEN cardinality(safe_primary.arr) > 4
                         AND l.venue_type IS NOT NULL
@@ -220,17 +283,23 @@ BEGIN
         ),
         updated AS (
             UPDATE public.map_markers m
-            SET categories = r.repaired_categories,
+            SET categories = CASE
+                    WHEN r.categories_need_repair THEN r.repaired_categories
+                    ELSE r.locked_categories
+                END,
                 venue_type = CASE
-                    WHEN r.locked_venue_type IS NOT NULL
+                    WHEN r.categories_need_repair
+                        AND r.locked_venue_type IS NOT NULL
                         AND NOT coalesce('accessible_toilet' = ANY(r.repaired_categories), false)
                     THEN NULL
                     ELSE r.locked_venue_type
-                END
+                END,
+                review_status = r.repaired_review_status
             FROM repaired r
             WHERE m.id = r.id
             RETURNING
                 m.id AS marker_id,
+                r.categories_need_repair,
                 r.locked_category::text AS old_category,
                 to_jsonb(r.locked_categories) AS old_categories,
                 r.locked_venue_type::text AS old_venue_type,
@@ -257,6 +326,7 @@ BEGIN
                 u.new_categories,
                 u.new_venue_type
             FROM updated u
+            WHERE u.categories_need_repair
             ON CONFLICT (marker_id) DO UPDATE SET
                 old_category = EXCLUDED.old_category,
                 old_categories = EXCLUDED.old_categories,
@@ -278,8 +348,8 @@ BEGIN
     END LOOP;
 
     -- 3. 单遍按 proposal.id 分页（单批严格 <= 1000 行）关联暂存表主键同步匹配旧快照的 PENDING 提案：
-    --    无需按修复点位逐一重复扫描提案表，且在同一事务内持久化推进 _lycoris_0021_cursor.last_proposal_id，
-    --    任意页遭遇锁超时或断连重试均可从上一已提交页精确续跑。
+    --    首页与后续页拆分为独立 SQL 语句，使后续页的无条件 `p.id > last_id` 在 PL/pgSQL 通用计划下
+    --    始终可直接走主键索引范围扫描（不回扫已处理前缀），并在同事务推进持久化游标。
     IF EXISTS (SELECT 1 FROM public._lycoris_0021_marker_repairs LIMIT 1) THEN
         SELECT last_proposal_id
         INTO last_id
@@ -287,46 +357,88 @@ BEGIN
         WHERE id = 1;
 
         LOOP
-            WITH batch_props AS (
-                SELECT
-                    p.id,
-                    p.base_content,
-                    r.old_category,
-                    r.old_categories,
-                    r.old_venue_type,
-                    r.new_category,
-                    r.new_categories,
-                    r.new_venue_type
-                FROM public.marker_edit_proposals p
-                JOIN public._lycoris_0021_marker_repairs r
-                  ON r.marker_id = p.marker_id
-                WHERE (last_id IS NULL OR p.id > last_id)
-                  AND p.status = 'PENDING'
-                  AND p.base_content IS NOT NULL
-                ORDER BY p.id
-                LIMIT 1000
-                FOR UPDATE OF p
-            ),
-            updated_props AS (
-                UPDATE public.marker_edit_proposals p
-                SET base_content = b.base_content || jsonb_build_object(
-                    'category', b.new_category,
-                    'categories', b.new_categories,
-                    'venue_type', b.new_venue_type
+            IF last_id IS NULL THEN
+                WITH batch_props AS (
+                    SELECT
+                        p.id,
+                        p.base_content,
+                        r.old_category,
+                        r.old_categories,
+                        r.old_venue_type,
+                        r.new_category,
+                        r.new_categories,
+                        r.new_venue_type
+                    FROM public.marker_edit_proposals p
+                    JOIN public._lycoris_0021_marker_repairs r
+                      ON r.marker_id = p.marker_id
+                    WHERE p.status = 'PENDING'
+                      AND p.base_content IS NOT NULL
+                    ORDER BY p.id
+                    LIMIT 1000
+                    FOR UPDATE OF p
+                ),
+                updated_props AS (
+                    UPDATE public.marker_edit_proposals p
+                    SET base_content = b.base_content || jsonb_build_object(
+                        'category', b.new_category,
+                        'categories', b.new_categories,
+                        'venue_type', b.new_venue_type
+                    )
+                    FROM batch_props b
+                    WHERE p.id = b.id
+                      AND b.base_content->'categories' = b.old_categories
+                      AND (b.base_content->>'category') IS NOT DISTINCT FROM b.old_category
+                      AND b.base_content ? 'venue_type'
+                      AND (b.base_content->>'venue_type') IS NOT DISTINCT FROM b.old_venue_type
+                    RETURNING p.id
                 )
-                FROM batch_props b
-                WHERE p.id = b.id
-                  AND b.base_content->'categories' = b.old_categories
-                  AND (b.base_content->>'category') IS NOT DISTINCT FROM b.old_category
-                  AND b.base_content ? 'venue_type'
-                  AND (b.base_content->>'venue_type') IS NOT DISTINCT FROM b.old_venue_type
-                RETURNING p.id
-            )
-            SELECT
-                (SELECT count(*)::integer FROM batch_props),
-                (SELECT max(id) FROM batch_props),
-                (SELECT count(*)::integer FROM updated_props)
-            INTO batch_count, next_id, updated_count;
+                SELECT
+                    (SELECT count(*)::integer FROM batch_props),
+                    (SELECT max(id) FROM batch_props),
+                    (SELECT count(*)::integer FROM updated_props)
+                INTO batch_count, next_id, updated_count;
+            ELSE
+                WITH batch_props AS (
+                    SELECT
+                        p.id,
+                        p.base_content,
+                        r.old_category,
+                        r.old_categories,
+                        r.old_venue_type,
+                        r.new_category,
+                        r.new_categories,
+                        r.new_venue_type
+                    FROM public.marker_edit_proposals p
+                    JOIN public._lycoris_0021_marker_repairs r
+                      ON r.marker_id = p.marker_id
+                    WHERE p.id > last_id
+                      AND p.status = 'PENDING'
+                      AND p.base_content IS NOT NULL
+                    ORDER BY p.id
+                    LIMIT 1000
+                    FOR UPDATE OF p
+                ),
+                updated_props AS (
+                    UPDATE public.marker_edit_proposals p
+                    SET base_content = b.base_content || jsonb_build_object(
+                        'category', b.new_category,
+                        'categories', b.new_categories,
+                        'venue_type', b.new_venue_type
+                    )
+                    FROM batch_props b
+                    WHERE p.id = b.id
+                      AND b.base_content->'categories' = b.old_categories
+                      AND (b.base_content->>'category') IS NOT DISTINCT FROM b.old_category
+                      AND b.base_content ? 'venue_type'
+                      AND (b.base_content->>'venue_type') IS NOT DISTINCT FROM b.old_venue_type
+                    RETURNING p.id
+                )
+                SELECT
+                    (SELECT count(*)::integer FROM batch_props),
+                    (SELECT max(id) FROM batch_props),
+                    (SELECT count(*)::integer FROM updated_props)
+                INTO batch_count, next_id, updated_count;
+            END IF;
 
             IF batch_count = 0 OR next_id IS NULL THEN
                 COMMIT;

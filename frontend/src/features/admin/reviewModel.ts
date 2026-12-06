@@ -84,17 +84,20 @@ export type CurrentMarkerBaseline = {
     reviewStatus?: string | undefined
 }
 
-export function editNeedsFreshVerdict(
+export function editVerdictMismatch(
     edit: EditProposal,
     currentMarker: CurrentMarkerBaseline | null | undefined,
-): boolean {
-    if (!currentMarker) return false
-    if (currentMarker.reviewStatus === 'REJECTED') return false
-    if (edit.baseContentCurrent !== true || edit.currentMarkerVersion == null) return false
-    return (
-        currentMarker.version !== edit.currentMarkerVersion &&
-        currentMarker.version !== edit.baseMarkerVersion
-    )
+): 'list' | 'detail' | null {
+    if (!currentMarker) return null
+    if (currentMarker.reviewStatus === 'REJECTED') return null
+    if (edit.baseContentCurrent !== true || edit.currentMarkerVersion == null) return null
+    if (
+        currentMarker.version === edit.currentMarkerVersion ||
+        currentMarker.version === edit.baseMarkerVersion
+    ) {
+        return null
+    }
+    return currentMarker.version > edit.currentMarkerVersion ? 'list' : 'detail'
 }
 
 export function isEditProposalStale(

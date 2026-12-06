@@ -11,11 +11,11 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
-        IF NEW.review_status <> 'PENDING' AND NEW.reviewed_at IS NULL THEN
+        IF upper(NEW.review_status COLLATE "C") <> 'PENDING' AND NEW.reviewed_at IS NULL THEN
             NEW.reviewed_at := coalesce(NEW.updated_at, now());
         END IF;
-    ELSIF NEW.review_status IS DISTINCT FROM OLD.review_status THEN
-        IF NEW.review_status = 'PENDING' THEN
+    ELSIF upper(NEW.review_status COLLATE "C") IS DISTINCT FROM upper(OLD.review_status COLLATE "C") THEN
+        IF upper(NEW.review_status COLLATE "C") = 'PENDING' THEN
             NEW.reviewed_at := NULL;
         ELSIF NEW.reviewed_at IS NOT DISTINCT FROM OLD.reviewed_at THEN
             NEW.reviewed_at := now();

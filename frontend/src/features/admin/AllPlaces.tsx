@@ -119,7 +119,10 @@ export function AllPlaces() {
     const missing = query.isError && api.isMissingRoute(query.error)
     const items = useMemo(() => query.data?.items ?? [], [query.data])
     const visible = useMemo(() => items.filter((item) => !removed.has(item.id)), [items, removed])
-    const selectedId = Number(params.get('markerId') ?? '') || null
+    const rawMarkerId = params.get('markerId')
+    const parsedMarkerId =
+        rawMarkerId != null && /^-?(?:0|[1-9]\d*)$/.test(rawMarkerId) ? Number(rawMarkerId) : NaN
+    const selectedId = Number.isSafeInteger(parsedMarkerId) ? parsedMarkerId : null
     const selected = visible.find((item) => item.id === selectedId) ?? null
     const totalPages = Math.max(1, query.data?.totalPages ?? 1)
 

@@ -454,3 +454,11 @@ it('keeps the captured version when All Places refreshes while Reject is open', 
         { reason: 'Stale v7 reason', expectedVersion: 7 },
     )
 })
+
+it('selects imported marker ID 0 in All Places instead of coercing 0 to null', async () => {
+    vi.mocked(api.searchMarkers).mockResolvedValue(
+        page([adminMarker({ id: 0, title: 'Imported zero-id place' })]),
+    )
+    mount('/admin/all?markerId=0')
+    await screen.findByRole('heading', { name: 'Imported zero-id place' })
+})

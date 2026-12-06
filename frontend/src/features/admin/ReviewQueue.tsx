@@ -12,7 +12,7 @@ import { ReviewDetail } from './ReviewDetail'
 import { fullTime, relativeTime } from './time'
 import {
     editItem,
-    editNeedsFreshVerdict,
+    editVerdictMismatch,
     imageItem,
     isEditProposalStale,
     itemMatches,
@@ -93,25 +93,59 @@ export function ReviewQueue() {
                 work.run((s) => readAccountPlace(String(item.markerId), 'zh', s), signal),
         })),
     })
-    const [refetchedVersions, setRefetchedVersions] = useState<Map<string, number>>(() => new Map())
-    const refetchingVersions = useRef<Map<string, number>>(new Map())
+    const [refetchedListVersions, setRefetchedListVersions] = useState<Map<string, number>>(
+        () => new Map(),
+    )
+    const [failedListVersions, setFailedListVersions] = useState<Map<string, number>>(
+        () => new Map(),
+    )
+    const [refetchedDetailVersions, setRefetchedDetailVersions] = useState<Map<string, number>>(
+        () => new Map(),
+    )
+    const [failedDetailVersions, setFailedDetailVersions] = useState<Map<string, number>>(
+        () => new Map(),
+    )
+    const refetchingListVersions = useRef<Map<string, number>>(new Map())
+    const refetchingDetailVersions = useRef<Map<string, number>>(new Map())
     const staleKeys = new Set<string>()
     const verifyingKeys = new Set<string>()
     const blockedApproveKeys = new Set<string>()
-    const pendingVerdictRefetches: [string, number][] = []
+    const pendingListRefetches: [string, number][] = []
+    const pendingDetailRefetches: [string, number, number][] = []
     editBaselines.forEach((item, index) => {
         const baseline = baselineQueries[index]
         if (!baseline || baseline.isPending || baseline.isError) {
             blockedApproveKeys.add(item.key)
             return
         }
-        if (editNeedsFreshVerdict(item.edit, baseline.data)) {
+        const mismatch = editVerdictMismatch(item.edit, baseline.data)
+        if (mismatch === 'list') {
             const seenVersion = baseline.data!.version
-            if (refetchedVersions.get(item.key) !== seenVersion) {
+            if (failedListVersions.get(item.key) === seenVersion) {
                 verifyingKeys.add(item.key)
                 blockedApproveKeys.add(item.key)
-                if (refetchingVersions.current.get(item.key) !== seenVersion) {
-                    pendingVerdictRefetches.push([item.key, seenVersion])
+                return
+            }
+            if (refetchedListVersions.get(item.key) !== seenVersion) {
+                verifyingKeys.add(item.key)
+                blockedApproveKeys.add(item.key)
+                if (refetchingListVersions.current.get(item.key) !== seenVersion) {
+                    pendingListRefetches.push([item.key, seenVersion])
+                }
+                return
+            }
+        } else if (mismatch === 'detail') {
+            const listVersion = item.edit.currentMarkerVersion!
+            if (failedDetailVersions.get(item.key) === listVersion) {
+                verifyingKeys.add(item.key)
+                blockedApproveKeys.add(item.key)
+                return
+            }
+            if (refetchedDetailVersions.get(item.key) !== listVersion) {
+                verifyingKeys.add(item.key)
+                blockedApproveKeys.add(item.key)
+                if (refetchingDetailVersions.current.get(item.key) !== listVersion) {
+                    pendingDetailRefetches.push([item.key, listVersion, index])
                 }
                 return
             }
@@ -121,21 +155,69 @@ export function ReviewQueue() {
             blockedApproveKeys.add(item.key)
         }
     })
-    const refetchSignature = pendingVerdictRefetches.map(([k, v]) => `${k}:${v}`).join(',')
+    const listRefetchSignature = pendingListRefetches.map(([k, v]) => `${k}:${v}`).join(',')
     useEffect(() => {
-        if (!pendingVerdictRefetches.length) return
-        const batch = [...pendingVerdictRefetches]
-        for (const [key, version] of batch) refetchingVersions.current.set(key, version)
-        void query.refetch().finally(() => {
-            setRefetchedVersions((previous) => {
+        if (!pendingListRefetches.length) return
+        const batch = [...pendingListRefetches]
+        for (const [key, version] of batch) refetchingListVersions.current.set(key, version)
+        void query.refetch().then((result) => {
+            if (result.isError) {
+                for (const [key] of batch) refetchingListVersions.current.delete(key)
+                setFailedListVersions((previous) => {
+                    const next = new Map(previous)
+                    for (const [key, version] of batch) next.set(key, version)
+                    return next
+                })
+                return
+            }
+            setRefetchedListVersions((previous) => {
                 const next = new Map(previous)
                 for (const [key, version] of batch) next.set(key, version)
                 return next
             })
         })
-        // Trigger once per distinct (item, observedVersion) disagreement signature.
+        // Trigger once per distinct (item, observedDetailVersion) disagreement signature.
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [refetchSignature])
+    }, [listRefetchSignature])
+    const detailRefetchSignature = pendingDetailRefetches.map(([k, v]) => `${k}:${v}`).join(',')
+    useEffect(() => {
+        if (!pendingDetailRefetches.length) return
+        const batch = [...pendingDetailRefetches]
+        for (const [key, version] of batch) refetchingDetailVersions.current.set(key, version)
+        for (const [key, version, index] of batch) {
+            const baseline = baselineQueries[index]
+            if (!baseline) continue
+            void baseline.refetch().then((result) => {
+                if (result.isError) {
+                    refetchingDetailVersions.current.delete(key)
+                    setFailedDetailVersions((previous) => {
+                        const next = new Map(previous)
+                        next.set(key, version)
+                        return next
+                    })
+                    return
+                }
+                setRefetchedDetailVersions((previous) => {
+                    const next = new Map(previous)
+                    next.set(key, version)
+                    return next
+                })
+            })
+        }
+        // Trigger once per distinct (item, observedListVersion) disagreement signature.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [detailRefetchSignature])
+
+    const handleRefresh = () => {
+        refetchingListVersions.current.clear()
+        refetchingDetailVersions.current.clear()
+        setRefetchedListVersions(new Map())
+        setFailedListVersions(new Map())
+        setRefetchedDetailVersions(new Map())
+        setFailedDetailVersions(new Map())
+        void query.refetch()
+        void client.invalidateQueries({ queryKey: [...work.prefix, 'current'] })
+    }
     const queue = useMemo(() => all.filter((item) => !removed.has(item.key)), [all, removed])
     const counts = useMemo(() => {
         const searched = queue.filter((item) => itemMatches(item, search))
@@ -456,7 +538,7 @@ export function ReviewQueue() {
                             <option value="newest">{ui.message('Newest first')}</option>
                         </select>
                     </label>
-                    <DesignButton disabled={query.isFetching} onClick={() => void query.refetch()}>
+                    <DesignButton disabled={query.isFetching} onClick={handleRefresh}>
                         {ui.message('Refresh')}
                     </DesignButton>
                 </div>

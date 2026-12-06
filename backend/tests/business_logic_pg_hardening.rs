@@ -1846,6 +1846,22 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .fetch_one(&retry_pool)
     .await
     .unwrap();
+    // P1 混合大小写 'pending' Case B 提案（自身 categories 合法、status='pending'）：
+    // 步骤 1 必须先将其规范化为 'PENDING'，步骤 1.5 再置空其 base_content，
+    // 确保即便在步骤 2 提交后的中断窗口内，旧 0013 实例（eq_ignore_ascii_case）也绝不能审批通过，且 0022 验证通过。
+    let retry_mixed_case_trunc_prop_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.241, 121.481, '0021中断窗口防洗白点', 'accessible_toilet', ARRAY['accessible_toilet'],
+            '混合大小写pending中断窗口不得误审批', true, true, 1, $3, 'pending', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(retry_trunc_marker_id)
+    .bind(&owner_str)
+    .bind(&retry_trunc_v1_base)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
     up_to_20.run(&retry_pool).await.unwrap();
 
     // 锁住第 1,001 条提案并给 0021 设置短 lock_timeout：
@@ -1894,6 +1910,13 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     assert!(
         matches!(mid_window_approve, Err(WriteError::Conflict(_))),
         "步骤 2 提交后的中断窗口内，Case B 过期提案也必须立刻拒绝审批（409），实际: {mid_window_approve:?}"
+    );
+    let mid_window_mixed_case_approve = retry_write
+        .approve_edit_proposal(&check_admin, retry_mixed_case_trunc_prop_id)
+        .await;
+    assert!(
+        matches!(mid_window_mixed_case_approve, Err(WriteError::Conflict(_))),
+        "步骤 2 提交后的中断窗口内，原混合大小写 'pending' 的 Case B 过期提案也必须立刻返回 409，实际: {mid_window_mixed_case_approve:?}"
     );
     // 2) 游标表已持久记录第 1 页游标 = 第 1,000 条提案 ID；第 1 条已同步为 4 项，第 1,001 条仍为 5 项。
     let persisted_cursor: Option<i64> =
@@ -1961,14 +1984,18 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         .expect("重试后应查到第 1,001 条待审提案");
     assert!(retry_row.base_content_current);
     assert_eq!(retry_row.current_marker_version, 2);
-    let retry_approved = retry_write
-        .approve_edit_proposal(&check_admin, retry_prop_1001)
-        .await
-        .expect("0021 从持久化游标续跑后必须同步第 1,001 条基线，照片改版本后仍可审批通过");
-    assert_eq!(retry_approved.title, "0021分页重试提案-1001");
-
-    // 驳回底层点位后（即便内容字段未改、base_content 仍相等），pending_edit_proposals 必须标记
-    // base_content_current=false（禁止审批，保留驳回入口）。
+    // 严格隔离验证底层点位 REJECTED 门禁：
+    // 先断言未改动任何内容字段前的 retry_prop_first 为 base_content_current=true，
+    // 随后仅将点位 review_status 改为 'REJECTED' 并递增 version（内容快照完全未变），
+    // 再断言同一条 retry_prop_first 立刻变为 base_content_current=false（移除 SQL 门禁必失败）。
+    let pre_reject_first = retry_pending
+        .iter()
+        .find(|p| p.id == retry_prop_first)
+        .expect("驳回前应查到第 1 条待审提案");
+    assert!(
+        pre_reject_first.base_content_current,
+        "驳回底层点位前，同一条 retry_prop_first 必须先确认 base_content_current=true"
+    );
     sqlx::query(
         "UPDATE map_markers SET review_status = 'REJECTED', version = version + 1 WHERE id = $1",
     )
@@ -1986,8 +2013,21 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         .expect("驳回点位后待审提案仍需留在列表以便管理员驳回");
     assert!(
         !rejected_marker_prop.base_content_current,
-        "底层点位已 REJECTED 时，待审编辑提案必须标记 base_content_current=false"
+        "仅变更底层点位 review_status='REJECTED'（内容快照不变）后，同一条提案必须标记 base_content_current=false"
     );
+    // 恢复点位为 APPROVED（内容仍未改）后，第 1,001 条提案依然可通过（同时验证照片+游标续跑端到端闭环）。
+    sqlx::query(
+        "UPDATE map_markers SET review_status = 'APPROVED', version = version + 1 WHERE id = $1",
+    )
+    .bind(retry_marker_id)
+    .execute(&retry_pool)
+    .await
+    .unwrap();
+    let retry_approved = retry_write
+        .approve_edit_proposal(&check_admin, retry_prop_1001)
+        .await
+        .expect("0021 从持久化游标续跑后必须同步第 1,001 条基线，照片改版本后仍可审批通过");
+    assert_eq!(retry_approved.title, "0021分页重试提案-1001");
     retry_pool.close().await;
     drop(retry_temp);
 

@@ -91,7 +91,7 @@ function DetailBody({
     const ui = useAdminUi(),
         work = useAdminWork()
     const current = useQuery({
-        queryKey: [...work.prefix, 'current', item.kind === 'edit' ? item.markerId : 0, 'zh'],
+        queryKey: [...work.prefix, 'current', item.kind === 'edit' ? item.markerId : null, 'zh'],
         enabled: item.kind === 'edit',
         gcTime: 0,
         retry: false,
@@ -198,6 +198,7 @@ function DetailBody({
             {editing && (
                 <ApproveWithChanges
                     item={item}
+                    disabled={approveDisabled}
                     close={() => setEditing(false)}
                     submit={(changes, expectedVersion) =>
                         onApproveWithChanges(item, changes, expectedVersion)
@@ -514,10 +515,12 @@ export function RejectPanel({
 
 function ApproveWithChanges({
     item,
+    disabled = false,
     close,
     submit,
 }: {
     item: ReviewItem
+    disabled?: boolean
     close: () => void
     submit: (changes: MarkerText, expectedVersion?: number) => Promise<void>
 }) {
@@ -538,6 +541,7 @@ function ApproveWithChanges({
             <form
                 onSubmit={(event) => {
                     event.preventDefault()
+                    if (disabled || sending) return
                     const result = markerTextSchema.safeParse(draft)
                     if (!result.success) {
                         setError('Check the title and both opening times.')
@@ -581,7 +585,7 @@ function ApproveWithChanges({
                     </select>
                 </label>
                 <div className="admin-actions">
-                    <DesignButton type="submit" disabled={sending}>
+                    <DesignButton type="submit" disabled={sending || disabled}>
                         {ui.message('Approve with changes')}
                     </DesignButton>
                     <DesignButton onClick={close}>{ui.message('Cancel')}</DesignButton>

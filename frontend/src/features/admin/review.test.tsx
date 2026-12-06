@@ -974,6 +974,169 @@ it('disables approval and keeps rejection available when the underlying marker i
     expect(screen.getByRole('button', { name: 'Reject' })).toBeEnabled()
 })
 
+it('refetches the detail baseline when a toolbar refresh advances the list version past the cached detail', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits)
+        .mockResolvedValueOnce([
+            editProposal({
+                id: 52,
+                markerId: 9,
+                markerTitle: 'Toolbar refresh place',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 2,
+                baseContentCurrent: true,
+            }),
+        ])
+        .mockResolvedValue([
+            editProposal({
+                id: 52,
+                markerId: 9,
+                markerTitle: 'Toolbar refresh place',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 3,
+                baseContentCurrent: true,
+            }),
+        ])
+    vi.mocked(privatePlaces.readAccountPlace)
+        .mockResolvedValueOnce(
+            syntheticPlace({ id: 9, title: 'Place v2', version: 2, reviewStatus: 'APPROVED' }),
+        )
+        .mockResolvedValue(
+            syntheticPlace({ id: 9, title: 'Place v3', version: 3, reviewStatus: 'APPROVED' }),
+        )
+    mount('/admin?item=edit-52')
+    await screen.findByRole('heading', { name: 'Place v2' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await screen.findByRole('heading', { name: 'Place v3' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+    expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeEnabled()
+    expect(screen.queryByText('Out of date')).not.toBeInTheDocument()
+})
+
+it('keeps approval blocked without falsely labeling stale when a verdict refetch fails, and retries on Refresh', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits)
+        .mockResolvedValueOnce([
+            editProposal({
+                id: 53,
+                markerId: 9,
+                markerTitle: 'Transient refetch failure place',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 2,
+                baseContentCurrent: true,
+            }),
+        ])
+        .mockRejectedValueOnce(new Error('network hiccup'))
+        .mockResolvedValue([
+            editProposal({
+                id: 53,
+                markerId: 9,
+                markerTitle: 'Transient refetch failure place',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 3,
+                baseContentCurrent: true,
+            }),
+        ])
+    vi.mocked(privatePlaces.readAccountPlace).mockResolvedValue(
+        syntheticPlace({ id: 9, title: 'Place v3', version: 3, reviewStatus: 'APPROVED' }),
+    )
+    mount('/admin?item=edit-53')
+    await screen.findByRole('heading', { name: 'Place v3' })
+    await waitFor(() => expect(api.readEdits).toHaveBeenCalledTimes(2))
+    // Failed refetch must keep Approve disabled WITHOUT tagging the item Out of date
+    // or preselecting the stale-proposal shortcut in the Reject panel.
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+    expect(screen.queryByText('Out of date')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    expect(screen.queryByRole('button', { name: /Proposal is out of date/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    // Manual Refresh clears the failed check and retries cleanly, enabling Approve once v3 arrives.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(api.readEdits).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+})
+
+it('disables an already-open Modify and approve form if a refresh reports the underlying marker REJECTED', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits)
+        .mockResolvedValueOnce([
+            editProposal({
+                id: 54,
+                markerId: 9,
+                markerTitle: 'Open editor place',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 1,
+                baseContentCurrent: true,
+            }),
+        ])
+        .mockResolvedValue([
+            editProposal({
+                id: 54,
+                markerId: 9,
+                markerTitle: 'Open editor place',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 2,
+                baseContentCurrent: false,
+            }),
+        ])
+    vi.mocked(privatePlaces.readAccountPlace)
+        .mockResolvedValueOnce(
+            syntheticPlace({ id: 9, title: 'Open editor place', version: 1, reviewStatus: 'APPROVED' }),
+        )
+        .mockResolvedValue(
+            syntheticPlace({ id: 9, title: 'Open editor place', version: 2, reviewStatus: 'REJECTED' }),
+        )
+    mount('/admin?item=edit-54')
+    await screen.findByRole('heading', { name: 'Open editor place' })
+    await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeEnabled(),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Modify and approve' }))
+    const submitButton = await screen.findByRole('button', { name: 'Approve with changes' })
+    expect(submitButton).toBeEnabled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Approve with changes' })).toBeDisabled(),
+    )
+})
+
+it('loads and enables approval for an edit targeting imported marker ID 0 through the real readAccountPlace parser', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits).mockResolvedValue([
+        editProposal({
+            id: 55,
+            markerId: 0,
+            markerTitle: 'Imported marker zero',
+            baseMarkerVersion: 1,
+            currentMarkerVersion: 1,
+            baseContentCurrent: true,
+        }),
+    ])
+    vi.mocked(privatePlaces.readAccountPlace).mockRestore()
+    const fetcher = vi.fn().mockResolvedValue(
+        new Response(
+            JSON.stringify(syntheticPlace({ id: 0, title: 'Imported marker zero', version: 1 })),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    try {
+        mount('/admin?item=edit-55')
+        await screen.findByRole('heading', { name: 'Imported marker zero' })
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+        expect(fetcher).toHaveBeenCalledWith(
+            '/api/markers/0?lang=zh',
+            expect.objectContaining({ credentials: 'include', cache: 'no-store' }),
+        )
+    } finally {
+        vi.unstubAllGlobals()
+    }
+})
+
 it('translates stored shortcut reasons in the moderation timeline', async () => {
     vi.mocked(api.readPendingMarkers).mockResolvedValue([])
     vi.mocked(api.readEdits).mockResolvedValue([editProposal()])

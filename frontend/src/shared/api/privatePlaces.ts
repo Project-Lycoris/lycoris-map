@@ -26,8 +26,13 @@ export async function readCreatedPlaces(language: Language, signal: AbortSignal)
         }),
     )
 }
+function parseSafeSignedId(value: string): string | null {
+    if (!/^-?(?:0|[1-9]\d*)$/.test(value)) return null
+    return Number.isSafeInteger(Number(value)) ? value : null
+}
+
 export async function readAccountPlace(id: string, language: Language, signal: AbortSignal) {
-    if (!parseMarkerId(id)) throw new Error('Invalid marker ID')
+    if (!parseSafeSignedId(id)) throw new Error('Invalid marker ID')
     return markerSchema.parse(
         await request(`/api/markers/${id}`, {
             query: { lang: language },
