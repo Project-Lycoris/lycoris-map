@@ -853,6 +853,56 @@ it('skips out-of-date proposals during a bulk approval and reports how many', as
     expect(screen.getByText(/Skipped 1/)).toBeInTheDocument()
 })
 
+it('allows approving and bulk-approving an edit proposal after a photo-only version bump when server confirms baseContentCurrent', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    const photoBumped = editProposal({
+        id: 42,
+        markerId: 9,
+        markerTitle: 'Photo bumped place',
+        baseMarkerVersion: 1,
+        currentMarkerVersion: 2,
+        baseContentCurrent: true,
+        createdAt: '2026-10-18T06:00:00Z',
+    })
+    const trulyStale = editProposal({
+        id: 43,
+        markerId: 10,
+        markerTitle: 'Truly stale place',
+        baseMarkerVersion: 1,
+        currentMarkerVersion: 2,
+        baseContentCurrent: false,
+        createdAt: '2026-10-18T07:00:00Z',
+    })
+    vi.mocked(api.readEdits).mockResolvedValue([photoBumped, trulyStale])
+    vi.mocked(privatePlaces.readAccountPlace).mockImplementation(async (value) =>
+        syntheticPlace({ id: Number(value), title: `Place ${value}`, version: 2 }),
+    )
+    vi.mocked(api.batchModerate).mockResolvedValue({
+        results: [{ kind: 'edit', id: 42, ok: true }],
+    })
+    mount('/admin?item=edit-42')
+    await screen.findByRole('heading', { name: 'Place 9' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+    expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeEnabled()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    // Only edit-43 (baseContentCurrent=false) should carry the Out of date badge.
+    await waitFor(() => expect(screen.getAllByText('Out of date')).toHaveLength(1))
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Photo bumped place' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Truly stale place' }))
+    const bulk = screen.getByRole('region', { name: 'Bulk actions' })
+    vi.useFakeTimers()
+    fireEvent.click(within(bulk).getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.batchModerate).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.batchModerate).mock.calls[0]![0]).toEqual([
+        { kind: 'edit', id: 42, decision: 'approve' },
+    ])
+    expect(screen.getByText(/Skipped 1/)).toBeInTheDocument()
+})
+
 it('translates stored shortcut reasons in the moderation timeline', async () => {
     vi.mocked(api.readPendingMarkers).mockResolvedValue([])
     vi.mocked(api.readEdits).mockResolvedValue([editProposal()])

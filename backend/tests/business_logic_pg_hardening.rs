@@ -10,7 +10,8 @@ use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
 use common::{
-    TempDatabase, connect_redis, test_database_url, test_redis_url, unique_cache_namespace,
+    TempDatabase, assert_pg_loopback, connect_redis, test_database_url, test_redis_url,
+    unique_cache_namespace,
 };
 use fred::prelude::KeysInterface as _;
 use image::{ExtendedColorType, ImageEncoder};
@@ -35,26 +36,36 @@ use uuid::Uuid;
 
 const ALLOWED_ORIGIN: &str = "https://app.lycoris.test";
 
-/// 集群级临时登录角色 RAII 清理守卫：在依赖它的 `TempDatabase` 释放后自动执行 `DROP ROLE`，
-/// 即使测试中途 panic 也不会在 PostgreSQL 集群遗留测试角色。
+/// 集群级临时登录角色 RAII 清理守卫：声明早于依赖它的 `TempDatabase` 以确保先删库再删角色，
+/// 且仅在 `CREATE ROLE` 成功后通过 [`Self::arm`] 激活所有权，避免创建失败时误删已有角色。
 struct TempRole {
     admin_options: PgConnectOptions,
     name: String,
+    armed: bool,
 }
 
 impl TempRole {
     fn new(name: String) -> Self {
         let admin_options =
             PgConnectOptions::from_str(&test_database_url()).expect("TEST_DATABASE_URL 格式非法");
+        assert_pg_loopback(&admin_options);
         Self {
             admin_options,
             name,
+            armed: false,
         }
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
     }
 }
 
 impl Drop for TempRole {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let admin_options = self.admin_options.clone();
         let name = self.name.clone();
         let _ = std::thread::spawn(move || {
@@ -62,20 +73,29 @@ impl Drop for TempRole {
                 .enable_all()
                 .build()
             else {
+                eprintln!("[warn] 清理临时测试角色 {name} 失败: 无法创建运行时");
                 return;
             };
             runtime.block_on(async move {
-                if let Ok(admin) = PgPoolOptions::new()
+                match PgPoolOptions::new()
                     .max_connections(1)
                     .connect_with(admin_options)
                     .await
                 {
-                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "DROP ROLE IF EXISTS \"{name}\""
-                    )))
-                    .execute(&admin)
-                    .await;
-                    admin.close().await;
+                    Ok(admin) => {
+                        if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "DROP ROLE IF EXISTS \"{name}\""
+                        )))
+                        .execute(&admin)
+                        .await
+                        {
+                            eprintln!("[warn] 清理临时测试角色 {name} 失败: {error}");
+                        }
+                        admin.close().await;
+                    }
+                    Err(error) => {
+                        eprintln!("[warn] 清理临时测试角色 {name} 连接失败: {error}");
+                    }
                 }
             });
         })
@@ -83,7 +103,7 @@ impl Drop for TempRole {
     }
 }
 
-/// 指定 ICU locale 的临时测试库（带 RAII `DROP DATABASE ... WITH (FORCE)` 清理）。
+/// 指定 ICU locale 的临时测试库（强制回环地址守卫 + RAII `DROP DATABASE ... WITH (FORCE)` 清理）。
 struct TempIcuDatabase {
     admin_options: PgConnectOptions,
     name: String,
@@ -93,6 +113,7 @@ impl TempIcuDatabase {
     async fn create(icu_locale: &str) -> (Self, PgPool) {
         let admin_options =
             PgConnectOptions::from_str(&test_database_url()).expect("TEST_DATABASE_URL 格式非法");
+        assert_pg_loopback(&admin_options);
         let name = format!("lycoris_icu_{}", Uuid::new_v4().simple());
         let admin = PgPoolOptions::new()
             .max_connections(1)
@@ -129,20 +150,29 @@ impl Drop for TempIcuDatabase {
                 .enable_all()
                 .build()
             else {
+                eprintln!("[warn] 清理 ICU 临时测试库 {name} 失败: 无法创建运行时");
                 return;
             };
             runtime.block_on(async move {
-                if let Ok(admin) = PgPoolOptions::new()
+                match PgPoolOptions::new()
                     .max_connections(1)
                     .connect_with(admin_options)
                     .await
                 {
-                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
-                    )))
-                    .execute(&admin)
-                    .await;
-                    admin.close().await;
+                    Ok(admin) => {
+                        if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+                        )))
+                        .execute(&admin)
+                        .await
+                        {
+                            eprintln!("[warn] 清理 ICU 临时测试库 {name} 失败: {error}");
+                        }
+                        admin.close().await;
+                    }
+                    Err(error) => {
+                        eprintln!("[warn] 清理 ICU 临时测试库 {name} 连接失败: {error}");
+                    }
                 }
             });
         })
@@ -754,9 +784,11 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .unwrap();
 
     // 为 5 分类存量点位 marker_id 插入两条 0013 PENDING 编辑提案：
-    // - matching_baseline_proposal_id：base_content 与升级前 5 分类快照一致；0021 修复 marker_id 时应同步更新其 base_content，
+    // - matching_baseline_proposal_id：同时自身带 5 个分类且 base_content 与升级前 5 分类快照一致；
+    //   验证 0021 先修提案自身分类（避免触发 0017 NOT VALID CHECK 23514）再同步 base_content，
     //   即使后续发生仅改照片的 version 递增，管理员仍可正常审批通过（不误报 409）；
-    // - stale_baseline_proposal_id：base_content 在升级前已与 marker_id 不一致，0021 不得误洗白，照片改版本后仍必须 409。
+    // - stale_baseline_proposal_id：升级前 base_marker_version=0 (< version=1) 且 base_content 已过期，
+    //   0021 不得误洗白，升级后仍必须返回 409。
     let matching_base_content = json!({
         "category": "accessible_toilet",
         "categories": ["accessible_toilet", "baby_room", "friendly_clinic", "self_definition", "extra_legacy"],
@@ -777,7 +809,8 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     let matching_baseline_proposal_id: i64 = sqlx::query_scalar(
         "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
             is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
-         VALUES ($1, 31.23, 121.47, '0013存量点位', 'accessible_toilet', ARRAY['accessible_toilet', 'baby_room'],
+         VALUES ($1, 31.23, 121.47, '0013存量点位', 'accessible_toilet',
+            ARRAY['accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition', 'extra_prop_cat'],
             '0013升级后照片改版本仍可审批', true, true, 1, $3, 'PENDING', 'legacy-u', $2, true, now())
          RETURNING id",
     )
@@ -794,12 +827,57 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
             is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
          VALUES ($1, 31.23, 121.47, '0013存量点位', 'accessible_toilet', ARRAY['accessible_toilet'],
-            '升级前已过期提案', true, true, 1, $3, 'PENDING', 'legacy-u', $2, true, now())
+            '升级前已过期提案', true, true, 0, $3, 'PENDING', 'legacy-u', $2, true, now())
          RETURNING id",
     )
     .bind(marker_id)
     .bind(&owner_str)
     .bind(&stale_base_content)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // P2 裁剪防洗白场景：点位 v1 为 4 分类（提案在 v1 捕获 4 分类基线），v2 追加了第 5 分类（升级前该提案已 409 过期）；
+    // 0021 将点位裁剪回前 4 分类时，必须识别出该提案在升级前已过期并保持 409，绝不得因裁剪重合而误放行。
+    let trunc_stale_marker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.2308, 121.4708, 'accessible_toilet',
+            ARRAY['accessible_toilet','baby_room','friendly_clinic','self_definition','extra_v2_added'],
+            '0013裁剪防洗白点', true, true, 'APPROVED', 'legacy-u', $1, true, 2, now() - interval '2 days', now() - interval '1 day')
+         RETURNING id",
+    )
+    .bind(&owner_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let trunc_stale_v1_base = json!({
+        "category": "accessible_toilet",
+        "categories": ["accessible_toilet", "baby_room", "friendly_clinic", "self_definition"],
+        "opening_hours_note": Value::Null,
+        "title": "0013裁剪防洗白点",
+        "description": Value::Null,
+        "source_language": "zh",
+        "lat": format!("{:016x}", 31.2308_f64.to_bits()),
+        "lng": format!("{:016x}", 121.4708_f64.to_bits()),
+        "is_public": true,
+        "is_active": true,
+        "open_time_start": Value::Null,
+        "open_time_end": Value::Null,
+        "venue_type": Value::Null,
+        "deactivated": false,
+        "last_deactivated_version": 0,
+    });
+    let trunc_stale_proposal_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.2308, 121.4708, '0013裁剪防洗白点', 'accessible_toilet', ARRAY['accessible_toilet'],
+            'v1已过期提案不得因裁剪变有效', true, true, 1, $3, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(trunc_stale_marker_id)
+    .bind(&owner_str)
+    .bind(&trunc_stale_v1_base)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -1591,7 +1669,9 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     );
 
     // 验证 0021 修复 marker_id 类别时已同步更新匹配旧快照的 PENDING 提案 base_content：
-    // 模拟仅改照片递增 marker_id.version 后，原匹配的提案仍可审批通过，原已过期的提案仍返回 409 Conflict。
+    // 模拟仅改照片递增 marker_id.version 后，原匹配的提案（自身也曾有 5 项分类并已被步骤 1 修复为 4 项）
+    // 在 pending_edit_proposals 中返回 base_content_current=true 且仍可审批通过；
+    // 原已过期提案与裁剪碰撞的 v1 过期提案均返回 base_content_current=false 且审批返回 409 Conflict。
     sqlx::query(
         "UPDATE map_markers SET mark_image = '/uploads/markers/photo_bump.jpg', version = version + 1 WHERE id = $1",
     )
@@ -1600,12 +1680,47 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .await
     .unwrap();
     let check_admin = Actor::new("adm-check", "adm-check", true);
+    let post_bump_edits = write_svc
+        .pending_edit_proposals(&check_admin)
+        .await
+        .unwrap();
+    let matching_row = post_bump_edits
+        .iter()
+        .find(|p| p.id == matching_baseline_proposal_id)
+        .expect("应能查到同步后的匹配提案");
+    assert_eq!(matching_row.categories.len(), 4);
+    assert_eq!(matching_row.current_marker_version, 2);
+    assert!(
+        matching_row.base_content_current,
+        "照片递增版本后，0021 已同步基线的提案必须由服务端标记 base_content_current=true"
+    );
+    let stale_row = post_bump_edits
+        .iter()
+        .find(|p| p.id == stale_baseline_proposal_id)
+        .expect("应能查到原过期提案");
+    assert!(!stale_row.base_content_current);
+    let trunc_stale_row = post_bump_edits
+        .iter()
+        .find(|p| p.id == trunc_stale_proposal_id)
+        .expect("应能查到裁剪防洗白提案");
+    assert!(
+        !trunc_stale_row.base_content_current,
+        "点位裁剪回 4 项后，原本 v1 过期的提案必须仍标记 base_content_current=false"
+    );
+
     let stale_res = write_svc
         .approve_edit_proposal(&check_admin, stale_baseline_proposal_id)
         .await;
     assert!(
         matches!(stale_res, Err(WriteError::Conflict(_))),
-        "升级前已过期的提案在照片递增版本后必须继续返回 409，实际: {stale_res:?}"
+        "升级前已过期的提案必须继续返回 409，实际: {stale_res:?}"
+    );
+    let trunc_stale_res = write_svc
+        .approve_edit_proposal(&check_admin, trunc_stale_proposal_id)
+        .await;
+    assert!(
+        matches!(trunc_stale_res, Err(WriteError::Conflict(_))),
+        "裁剪后意外与新快照重合的 v1 过期提案必须保持 409，实际: {trunc_stale_res:?}"
     );
     let approved_after_photo_bump = write_svc
         .approve_edit_proposal(&check_admin, matching_baseline_proposal_id)
@@ -1615,6 +1730,157 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         approved_after_photo_bump.title,
         "0013升级后照片改版本仍可审批"
     );
+
+    // 场景 G（P1）：0021 崩溃重试回归——步骤 2（点位修复 + 暂存表写入）提交后、步骤 3（同步提案基线）
+    // 遭遇提案行锁超时（55P03）中断；释放阻塞锁并重跑 migrate::run 后，暂存表被完整消费并删除，
+    // 照片递增 version 后该提案依然标记 base_content_current=true 且审批通过。
+    let retry_temp = TempDatabase::create().await;
+    let retry_pool = retry_temp.connect_pool().await;
+    up_to_13.run(&retry_pool).await.unwrap();
+    let retry_marker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.24, 121.48, 'accessible_toilet',
+            ARRAY['accessible_toilet','baby_room','friendly_clinic','self_definition','extra_retry'],
+            '0021重试点位', true, true, 'APPROVED', 'legacy-u', $1, true, 1, now() - interval '2 days', now() - interval '1 day')
+         RETURNING id",
+    )
+    .bind(&owner_str)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
+    let retry_base_content = json!({
+        "category": "accessible_toilet",
+        "categories": ["accessible_toilet", "baby_room", "friendly_clinic", "self_definition", "extra_retry"],
+        "opening_hours_note": Value::Null,
+        "title": "0021重试点位",
+        "description": Value::Null,
+        "source_language": "zh",
+        "lat": format!("{:016x}", 31.24_f64.to_bits()),
+        "lng": format!("{:016x}", 121.48_f64.to_bits()),
+        "is_public": true,
+        "is_active": true,
+        "open_time_start": Value::Null,
+        "open_time_end": Value::Null,
+        "venue_type": Value::Null,
+        "deactivated": false,
+        "last_deactivated_version": 0,
+    });
+    let retry_prop_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.24, 121.48, '0021重试点位', 'accessible_toilet', ARRAY['accessible_toilet', 'baby_room'],
+            '0021中断重试后仍可审批', true, true, 1, $3, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(retry_marker_id)
+    .bind(&owner_str)
+    .bind(&retry_base_content)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
+    up_to_20.run(&retry_pool).await.unwrap();
+
+    // 锁住提案行并给 0021 设置短 lock_timeout：步骤 2（点位修复与暂存）会成功提交，步骤 3 命中 55P03 中断。
+    let mut prop_blocker = retry_pool.begin().await.unwrap();
+    let _: i64 =
+        sqlx::query_scalar("SELECT id FROM marker_edit_proposals WHERE id = $1 FOR UPDATE")
+            .bind(retry_prop_id)
+            .fetch_one(&mut *prop_blocker)
+            .await
+            .unwrap();
+    let mut m21_conn = retry_pool.acquire().await.unwrap().detach();
+    sqlx::query("SET lock_timeout = '200ms'")
+        .execute(&mut m21_conn)
+        .await
+        .unwrap();
+    let m21_sql = MIGRATOR
+        .iter()
+        .find(|m| m.version == 21)
+        .unwrap()
+        .sql
+        .clone();
+    let m21_err = sqlx::raw_sql(m21_sql)
+        .execute(&mut m21_conn)
+        .await
+        .expect_err("步骤 3 在提案被锁定时应触发 55P03 中断");
+    assert_eq!(
+        m21_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("55P03"),
+        "应精确触发 lock_not_available(55P03)，实际: {m21_err}"
+    );
+    let _ = sqlx::Connection::close(m21_conn).await;
+
+    // 中断当下：点位已被步骤 2 修复为 4 项且暂存表持久化保留映射，提案基线尚未更新（仍是 5 项）。
+    let mid_cats: Vec<String> =
+        sqlx::query_scalar("SELECT categories FROM map_markers WHERE id = $1")
+            .bind(retry_marker_id)
+            .fetch_one(&retry_pool)
+            .await
+            .unwrap();
+    assert_eq!(mid_cats.len(), 4);
+    let staged_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public._lycoris_0021_marker_repairs WHERE marker_id = $1)",
+    )
+    .bind(retry_marker_id)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
+    assert!(
+        staged_exists,
+        "步骤 2 提交后中断时，修复映射必须持久留在 _lycoris_0021_marker_repairs 中等待重试"
+    );
+    let mid_prop_base_len: i32 = sqlx::query_scalar(
+        "SELECT jsonb_array_length(base_content->'categories') FROM marker_edit_proposals WHERE id = $1",
+    )
+    .bind(retry_prop_id)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
+    assert_eq!(mid_prop_base_len, 5);
+
+    // 释放阻塞锁后重跑 migrate::run：必须恢复消费暂存表、清理暂存表，且照片递增版本后仍可审批通过。
+    prop_blocker.rollback().await.unwrap();
+    migrate::run(&retry_pool).await.unwrap();
+    migrate::verify_applied(&retry_pool).await.unwrap();
+    let staging_dropped: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.to_regclass('public._lycoris_0021_marker_repairs') IS NULL",
+    )
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
+    assert!(staging_dropped, "0021 完成后必须清理暂存表");
+    sqlx::query(
+        "UPDATE map_markers SET mark_image = '/uploads/markers/retry_photo.jpg', version = version + 1 WHERE id = $1",
+    )
+    .bind(retry_marker_id)
+    .execute(&retry_pool)
+    .await
+    .unwrap();
+    let retry_write = MarkerWriteService::new(
+        retry_pool.clone(),
+        MarkerCache::new(connect_redis().await, false, unique_cache_namespace()),
+    );
+    let retry_pending = retry_write
+        .pending_edit_proposals(&check_admin)
+        .await
+        .unwrap();
+    let retry_row = retry_pending
+        .iter()
+        .find(|p| p.id == retry_prop_id)
+        .expect("重试后应查到待审提案");
+    assert!(retry_row.base_content_current);
+    assert_eq!(retry_row.current_marker_version, 2);
+    let retry_approved = retry_write
+        .approve_edit_proposal(&check_admin, retry_prop_id)
+        .await
+        .expect("0021 中断重试后必须完整同步提案基线，照片改版本后仍可审批通过");
+    assert_eq!(retry_approved.title, "0021中断重试后仍可审批");
+    retry_pool.close().await;
+    drop(retry_temp);
 
     // 验证 Read Committed 并发编辑交错中，0021 绝未覆盖在线已提交的新类别与新 venue_type。
     let live_edited_marker = repo
@@ -2877,8 +3143,8 @@ async fn resumable_upload_uses_chunk_table_supports_legacy_flag_and_cleans_on_co
     // 3) 同样验证 30 天陈旧回执清理最多删除 32 条。
     let rls_role = format!("lyc_rls_{}", &Uuid::new_v4().simple().to_string()[..12]);
     // 声明顺序早于 race_env：无论正常退出还是中途 panic，Rust 按逆序先 drop race_env（含 TempDatabase FORCE 删库），
-    // 再 drop _temp_role 执行 DROP ROLE，确保集群级角色永不泄漏。
-    let _temp_role = TempRole::new(rls_role.clone());
+    // 再 drop _temp_role 执行 DROP ROLE；且仅在 CREATE ROLE 成功后才 arm()，避免误删同名既有角色。
+    let mut temp_role = TempRole::new(rls_role.clone());
     let (race_temp, race_admin_pool) = TempDatabase::create_migrated().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE \"{rls_role}\" NOSUPERUSER NOBYPASSRLS LOGIN PASSWORD 'rls_test_pass'"
@@ -2886,6 +3152,7 @@ async fn resumable_upload_uses_chunk_table_supports_legacy_flag_and_cleans_on_co
     .execute(&race_admin_pool)
     .await
     .unwrap();
+    temp_role.arm();
     for grant_sql in [
         format!("GRANT USAGE ON SCHEMA public TO \"{rls_role}\""),
         format!("GRANT ALL ON ALL TABLES IN SCHEMA public TO \"{rls_role}\""),

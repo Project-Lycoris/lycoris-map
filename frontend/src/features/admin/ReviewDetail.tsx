@@ -15,7 +15,7 @@ import { ModerationTimeline } from './ModerationTimeline'
 import { fullTime, relativeTime } from './time'
 import { comparisonRows } from './comparison'
 import { moderationError } from './undoQueue'
-import { itemMarkerId, proposalDraft, type ReviewItem } from './reviewModel'
+import { isEditProposalStale, itemMarkerId, proposalDraft, type ReviewItem } from './reviewModel'
 import { QUICK_REASONS } from './reason'
 
 const quickReasons = [
@@ -96,11 +96,7 @@ function DetailBody({
                 signal,
             ),
     })
-    const stale =
-        item.kind === 'edit' &&
-        item.edit.baseMarkerVersion != null &&
-        current.data != null &&
-        current.data.version !== item.edit.baseMarkerVersion
+    const stale = item.kind === 'edit' && isEditProposalStale(item.edit, current.data?.version)
     const title = item.kind === 'edit' ? (current.data?.title ?? item.title) : item.title
     const approveDisabled = item.kind === 'edit' && (stale || current.isPending || current.isError)
     const [rejecting, setRejecting] = useState(false)

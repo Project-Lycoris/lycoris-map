@@ -13,6 +13,7 @@ import { fullTime, relativeTime } from './time'
 import {
     editItem,
     imageItem,
+    isEditProposalStale,
     itemMatches,
     kindLabel,
     markerItem,
@@ -76,7 +77,9 @@ export function ReviewQueue() {
         () =>
             all.filter(
                 (item): item is Extract<ReviewItem, { kind: 'edit' }> =>
-                    item.kind === 'edit' && item.edit.baseMarkerVersion != null,
+                    item.kind === 'edit' &&
+                    (item.edit.baseMarkerVersion != null ||
+                        item.edit.baseContentCurrent != null),
             ),
         [all],
     )
@@ -97,8 +100,7 @@ export function ReviewQueue() {
             blockedApproveKeys.add(item.key)
             return
         }
-        const version = baseline.data?.version
-        if (version != null && version !== item.edit.baseMarkerVersion) {
+        if (isEditProposalStale(item.edit, baseline.data?.version)) {
             staleKeys.add(item.key)
             blockedApproveKeys.add(item.key)
         }

@@ -62,8 +62,8 @@ const MARKER_KEYS: [&str; 29] = [
     "updatedAt",
 ];
 
-/// `pending-edits` 的字段（含新增提交者统计）。
-const EDIT_PROPOSAL_KEYS: [&str; 23] = [
+/// `pending-edits` 的字段（含提交者统计与快照口径基线状态）。
+const EDIT_PROPOSAL_KEYS: [&str; 25] = [
     "id",
     "markerId",
     "markerTitle",
@@ -85,6 +85,8 @@ const EDIT_PROPOSAL_KEYS: [&str; 23] = [
     "proposerIsOwner",
     "status",
     "baseMarkerVersion",
+    "currentMarkerVersion",
+    "baseContentCurrent",
     "createdAt",
     "proposerSubmissionStats",
 ];

@@ -64,6 +64,8 @@ export const editSchema = z.object({
     proposerIsOwner: z.boolean(),
     status: reviewStatusSchema,
     baseMarkerVersion: z.number().int().safe().nullable().optional(),
+    currentMarkerVersion: z.number().int().safe().nullable().optional(),
+    baseContentCurrent: z.boolean().optional(),
     createdAt: z.string(),
     proposerSubmissionStats: submissionStatsSchema.optional(),
 })

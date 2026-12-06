@@ -28,7 +28,7 @@ use crate::modules::markers::write_model::{
     Actor, DEFAULT_VENUE_TYPE, EditProposalRow, MSG_MARK_IMAGE_UPLOAD_ONLY, MSG_MARKER_NOT_FOUND,
     MSG_PROPOSAL_ALREADY_HANDLED, MSG_PROPOSAL_NOT_FOUND, MSG_RELATED_MARKER_NOT_FOUND,
     MSG_STALE_VERSION, MSG_VENUE_TYPE_INVALID, MarkerCreateRequest, MarkerUpdateRequest,
-    VENUE_TYPES, WriteError, db_len, utf16_len,
+    PendingEditProposalRow, VENUE_TYPES, WriteError, db_len, utf16_len,
 };
 
 /// 数据库 `varchar` 列的字符上限（PostgreSQL `char_length` 语义）。
@@ -624,10 +624,10 @@ impl MarkerWriteService {
     pub async fn pending_edit_proposals(
         &self,
         actor: &Actor,
-    ) -> Result<Vec<EditProposalRow>, WriteError> {
+    ) -> Result<Vec<PendingEditProposalRow>, WriteError> {
         ensure_admin(actor)?;
         sqlx::query_file_as!(
-            EditProposalRow,
+            PendingEditProposalRow,
             "src/modules/markers/sql/list_pending_edits.sql"
         )
         .fetch_all(&self.pool)
