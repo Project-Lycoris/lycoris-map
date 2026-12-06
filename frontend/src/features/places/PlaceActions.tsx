@@ -31,8 +31,8 @@ export function PlaceActions({
     const [status, setStatus] = useState<{ id: number; text: string } | null>(null)
     const [menuOpen, setMenuOpen] = useState(false)
     const share = async () => {
-        const url = placeShareUrl(window.location.origin, place.id, language)
         try {
+            const url = placeShareUrl(window.location.origin, place.id, language)
             if (navigator.share) await navigator.share({ title: place.title, url })
             else if (navigator.clipboard?.writeText) {
                 await navigator.clipboard.writeText(url)
@@ -92,7 +92,7 @@ export function PlaceActions({
                 </Popover.Root>
                 {children}
             </div>
-            {status?.id === place.id && (
+            {status && Object.is(status.id, place.id) && (
                 <p className="place-action-status" role="status">
                     {ui.message(status.text)}
                 </p>

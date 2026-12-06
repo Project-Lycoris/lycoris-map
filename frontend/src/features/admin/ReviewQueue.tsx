@@ -252,13 +252,13 @@ export function ReviewQueue() {
                 for (const item of items) next.delete(item.key)
                 return next
             })
-            void refreshModeration(client, work.prefix, work.session.scope)
+            return refreshModeration(client, work.prefix, work.session.scope)
         },
         [client, work.prefix, work.session.scope],
     )
     const handleConflict = useCallback(() => {
         resetVerdictTrackers()
-        void refreshModeration(client, work.prefix, work.session.scope)
+        return refreshModeration(client, work.prefix, work.session.scope)
     }, [client, resetVerdictTrackers, work.prefix, work.session.scope])
     // This view is keyed by account, so the owner is fixed for its lifetime.
     const owner = useRef(work.session.scope).current
@@ -362,7 +362,7 @@ export function ReviewQueue() {
                 ),
             )
         } catch (error) {
-            if (error instanceof ApiError && error.status === 409) handleConflict()
+            if (error instanceof ApiError && error.status === 409) await handleConflict()
             throw error
         }
         removeAndSelectNext([item])
@@ -377,12 +377,21 @@ export function ReviewQueue() {
             decision === 'approve'
                 ? selectedItems.filter((item) => !blockedApproveKeys.has(item.key))
                 : selectedItems
-        const skipped = selectedItems.length - items.length
+        const skipped =
+            decision === 'approve'
+                ? selectedItems.filter((item) => staleKeys.has(item.key)).length
+                : 0
+        const skippedUnverified =
+            decision === 'approve'
+                ? selectedItems.filter(
+                      (item) => !staleKeys.has(item.key) && blockedApproveKeys.has(item.key),
+                  ).length
+                : 0
         if (items.length) {
             removeAndSelectNext(items)
-            undo.schedule({ items, decision, reason, skipped, batch: true })
-        } else if (skipped) {
-            undo.report({ ok: 0, failed: 0, failures: [], skipped })
+            undo.schedule({ items, decision, reason, skipped, skippedUnverified, batch: true })
+        } else if (skipped || skippedUnverified) {
+            undo.report({ ok: 0, failed: 0, failures: [], skipped, skippedUnverified })
         }
         setChecked(new Map())
         setBatchReject(false)

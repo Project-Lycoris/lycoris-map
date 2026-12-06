@@ -3,7 +3,7 @@ import { request } from './transport'
 import { ApiError } from './ApiError'
 import type { Language } from '@/shared/i18n'
 
-const id = z.number().int().positive().safe()
+const id = z.number().int().safe()
 export const submissionSchema = z.object({
     kind: z.enum(['marker', 'edit', 'image']),
     id,

@@ -84,6 +84,13 @@ export function UndoNotifications({
                                         {ui.message('out-of-date proposals')}
                                     </>
                                 )}
+                                {(entry.summary.skippedUnverified ?? 0) > 0 && (
+                                    <>
+                                        {' · '}
+                                        {ui.message('Skipped')} {entry.summary.skippedUnverified}{' '}
+                                        {ui.message('unverified proposals (refresh to retry)')}
+                                    </>
+                                )}
                             </span>
                             {entry.summary.failures.length > 0 && (
                                 <details>

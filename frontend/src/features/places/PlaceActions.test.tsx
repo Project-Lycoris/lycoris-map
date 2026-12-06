@@ -130,3 +130,28 @@ it('keeps sharing unchanged alongside the navigation chooser', async () => {
     expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/maps?markerId=1&lang=en`)
     expect(screen.getByRole('button', { name: 'Navigate' })).toBeInTheDocument()
 })
+
+it('shares signed imported marker IDs and reports a caught error for unsafe IDs', async () => {
+    measuredLayout()
+    const writeText = vi.fn(async () => {})
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const { rerender } = render(
+        <UiLanguage language="en">
+            <PlaceActions place={syntheticPlace({ id: 0, title: 'Zero place' })} language="en" />
+        </UiLanguage>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }))
+    expect(await screen.findByText('Link copied.')).toBeInTheDocument()
+    expect(writeText).toHaveBeenLastCalledWith(`${window.location.origin}/maps?markerId=0&lang=en`)
+
+    rerender(
+        <UiLanguage language="en">
+            <PlaceActions
+                place={syntheticPlace({ id: Number.NaN, title: 'Bad place' })}
+                language="en"
+            />
+        </UiLanguage>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }))
+    expect(await screen.findByText('Could not share this link. Try again.')).toBeInTheDocument()
+})

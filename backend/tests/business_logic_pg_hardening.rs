@@ -2065,12 +2065,36 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .execute(&retry_pool)
     .await
     .unwrap();
+    // 进一步模拟点位标题在迁移完成后被管理员修改，版本号从 2 递增到 3（追上原提案的 base_marker_version=3）：
+    // 步骤 1.5 已同时置空 base_marker_version 与 base_content，因此该提案必须继续标记
+    // base_content_current=false 且审批返回 409，绝不可借版本号巧合覆盖新标题。
+    sqlx::query(
+        "UPDATE map_markers SET title = '迁移后管理员新标题', version = version + 1 WHERE id = $1",
+    )
+    .bind(retry_trunc_marker_id)
+    .execute(&retry_pool)
+    .await
+    .unwrap();
+    let after_v3_pending = retry_write
+        .pending_edit_proposals(&check_admin)
+        .await
+        .unwrap();
+    let higher_ver_row = after_v3_pending
+        .iter()
+        .find(|p| p.id == retry_higher_ver_trunc_prop_id)
+        .expect("应能查到被步骤 1.5 置空的原 v3 提案");
+    assert_eq!(higher_ver_row.base_marker_version, None);
+    assert_eq!(higher_ver_row.current_marker_version, 3);
+    assert!(
+        !higher_ver_row.base_content_current,
+        "点位版本追上原 base_marker_version=3 后，被步骤 1.5 失效的提案仍必须标记 base_content_current=false"
+    );
     let post_retry_higher_ver = retry_write
         .approve_edit_proposal(&check_admin, retry_higher_ver_trunc_prop_id)
         .await;
     assert!(
         matches!(post_retry_higher_ver, Err(WriteError::Conflict(_))),
-        "0021 重试完成后，base_marker_version=3 > m.version=2 的 Case B 提案仍必须返回 409，实际: {post_retry_higher_ver:?}"
+        "点位版本递增至 3 后，原 base_marker_version=3 > m.version=2 的 Case B 提案仍必须返回 409，实际: {post_retry_higher_ver:?}"
     );
     let retry_approved = retry_write
         .approve_edit_proposal(&check_admin, retry_prop_1001)

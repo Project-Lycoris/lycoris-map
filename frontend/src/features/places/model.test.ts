@@ -45,6 +45,13 @@ it('shares an ID and language, and navigates to the destination without includin
     expect(placeShareUrl('https://example.test/search?q=secret#local', 7, 'zh')).toBe(
         'https://example.test/maps?markerId=7&lang=zh',
     )
+    expect(placeShareUrl('https://example.test', 0, 'zh')).toBe(
+        'https://example.test/maps?markerId=0&lang=zh',
+    )
+    expect(placeShareUrl('https://example.test', -7, 'en')).toBe(
+        'https://example.test/maps?markerId=-7&lang=en',
+    )
+    expect(() => placeShareUrl('https://example.test', Number.NaN, 'en')).toThrow()
     const target = new URL(navigationUrl({ lat: 31.2, lng: 121.4 }))
     expect([...target.searchParams]).toEqual([
         ['api', '1'],

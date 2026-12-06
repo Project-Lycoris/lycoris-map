@@ -141,9 +141,10 @@ export function AllPlaces() {
         },
         [client, work.prefix, work.session.scope, restore],
     )
-    const handleConflict = useCallback(() => {
-        void refreshModeration(client, work.prefix, work.session.scope)
-    }, [client, work.prefix, work.session.scope])
+    const handleConflict = useCallback(
+        () => refreshModeration(client, work.prefix, work.session.scope),
+        [client, work.prefix, work.session.scope],
+    )
     // This view is keyed by account, so the owner is fixed for its lifetime.
     const owner = useRef(work.session.scope).current
     const undo = useUndoQueue({
@@ -485,11 +486,11 @@ function AllPlaceDetail({
                 <ModerationTimeline markerId={marker.id} />
             </div>
             <footer className="review-detail-actions">
-                {marker.reviewStatus === 'PENDING' && !marker.deactivated && (
-                    <>
-                        <DesignButton onClick={onApprove}>{ui.message('Approve')}</DesignButton>
-                        <DesignButton onClick={onReject}>{ui.message('Reject')}</DesignButton>
-                    </>
+                {!marker.deactivated && marker.reviewStatus !== 'APPROVED' && (
+                    <DesignButton onClick={onApprove}>{ui.message('Approve')}</DesignButton>
+                )}
+                {!marker.deactivated && marker.reviewStatus === 'PENDING' && (
+                    <DesignButton onClick={onReject}>{ui.message('Reject')}</DesignButton>
                 )}
                 <DesignButton onClick={onEdit} disabled={!!marker.deactivated}>
                     {ui.message('Edit')}

@@ -97,6 +97,7 @@ const messages = {
     'Confirm reject': '确认拒绝',
     'Modify and approve': '修改后通过',
     'Approve with changes': '修改后通过',
+    'Load latest changes': '载入最新内容',
     'Location preview': '位置预览',
     'Keyboard shortcuts': '键盘快捷键',
     'Next item': '下一条',
@@ -132,6 +133,7 @@ const messages = {
     'Pending review': '待审核',
     Skipped: '跳过',
     'out-of-date proposals': '条过期提案',
+    'unverified proposals (refresh to retry)': '条尚未完成校验的提案（请刷新后重试）',
 
     Records: '记录',
     'All statuses': '全部状态',

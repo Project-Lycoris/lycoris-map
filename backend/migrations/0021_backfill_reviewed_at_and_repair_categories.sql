@@ -8,9 +8,9 @@
 --      确保步骤 1.5 与步骤 3 能准确匹配所有 `PENDING` 提案且 0017/0018/0022 CHECK 校验全部通过；
 --   3. 步骤 1.5 在修改任何 `map_markers` 行之前，先按 `p.id` 分批（`LIMIT 1000 FOR UPDATE OF p`，不锁 `map_markers`）
 --      把指向待修复点位、版本与当前点位不一致（`p.base_marker_version IS NOT NULL AND p.base_marker_version <> m.version`）
---      且旧快照与点位当前值不符的 `PENDING` 提案 `base_content` 置空：彻底杜绝步骤 2 裁剪点位后（乃至中断窗口内、
---      旧 0013 实例上）原本已过期的提案（含原混合大小写 `'pending'` 及 `base_marker_version > m.version` 历史导入行）
---      因裁剪重合而被误审批；
+--      且旧快照与点位当前值不符的 `PENDING` 提案同时置空 `base_content` 与 `base_marker_version`：彻底杜绝步骤 2
+--      裁剪点位后（乃至中断窗口内、旧 0013 实例上，以及后续点位版本号推进追上历史导入 `base_marker_version > m.version`
+--      时）原本已过期的提案（含原混合大小写 `'pending'`）被误审批；
 --   4. 步骤 2 分批锁行清洗 `map_markers.categories`/`venue_type` 并规范化可识别的混合大小写 `review_status`
 --      （重排首位与锁定主类别不一致时先保留 `l.category` 再截断），仅对类别/场所实际变动的点位在同一事务内
 --      将修复映射原子写入持久化暂存表 `public._lycoris_0021_marker_repairs`；
@@ -277,7 +277,8 @@ BEGIN
         END IF;
 
         UPDATE public.marker_edit_proposals p
-        SET base_content = NULL
+        SET base_content = NULL,
+            base_marker_version = NULL
         WHERE p.id = ANY(batch_ids);
 
         COMMIT;

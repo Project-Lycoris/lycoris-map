@@ -536,3 +536,36 @@ it('refreshes All Places after a 409 conflict so an immediate retry sends the up
     )
     vi.useRealTimers()
 })
+
+it('allows reapproving a rejected marker in All Places without offering Reject again', async () => {
+    vi.mocked(api.searchMarkers).mockResolvedValue(
+        page([
+            adminMarker({
+                id: 3,
+                title: 'Corrected rejected place',
+                version: 4,
+                reviewStatus: 'REJECTED',
+                reviewNote: 'Wrong location',
+            }),
+        ]),
+    )
+    mount('/admin/all?markerId=3')
+    await screen.findByRole('heading', { name: 'Corrected rejected place' })
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument()
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.moderate).toHaveBeenLastCalledWith(
+        'markers',
+        3,
+        'approve',
+        'zh',
+        expect.any(AbortSignal),
+        { reason: undefined, expectedVersion: 4 },
+    )
+    vi.useRealTimers()
+})

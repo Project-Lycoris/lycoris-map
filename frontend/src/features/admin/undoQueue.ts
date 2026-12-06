@@ -11,11 +11,12 @@ export type QueueEntry = {
     decision: 'approve' | 'reject'
     reason: string | undefined
     skipped: number
+    skippedUnverified: number
     batch: boolean
     deadline: number
     status: 'pending' | 'sending' | 'failed' | 'done'
     error: string | undefined
-    summary: { ok: number; failed: number; failures: string[]; skipped: number } | undefined
+    summary: QueueSummary | undefined
 }
 
 export type ScheduleInput = {
@@ -24,11 +25,19 @@ export type ScheduleInput = {
     reason?: string | undefined
     /** Out-of-date proposals that were skipped before submission. */
     skipped?: number | undefined
+    /** Proposals skipped because baseline verification has not succeeded yet. */
+    skippedUnverified?: number | undefined
     /** Keep the batch endpoint even when only one item remains. */
     batch?: boolean | undefined
 }
 
-export type QueueSummary = { ok: number; failed: number; failures: string[]; skipped: number }
+export type QueueSummary = {
+    ok: number
+    failed: number
+    failures: string[]
+    skipped: number
+    skippedUnverified?: number | undefined
+}
 
 const plural: Record<ReviewItem['kind'], 'markers' | 'edits' | 'images'> = {
     marker: 'markers',
@@ -120,8 +129,8 @@ export function useUndoQueue({
     isCurrent: () => boolean
     language: Language
     onRestore: (items: ReviewItem[]) => void
-    onCommit: (items: ReviewItem[]) => void
-    onConflict?: () => void
+    onCommit: (items: ReviewItem[]) => Promise<unknown> | void
+    onConflict?: () => Promise<unknown> | void
 }) {
     const [version, setVersion] = useState(0)
     const entries = useRef<QueueEntry[]>([])
@@ -153,12 +162,18 @@ export function useUndoQueue({
             timers.current.delete(entry.id)
             entry.status = 'sending'
             bump()
-            const fail = (error: unknown) => {
+            const fail = async (error: unknown) => {
                 entry.status = 'failed'
                 entry.error = moderationError(error)
                 bump()
+                if (error instanceof ApiError && error.status === 409 && onConflict) {
+                    try {
+                        await onConflict()
+                    } catch {
+                        /* always restore even if the conflict refresh fails */
+                    }
+                }
                 onRestore(entry.items)
-                if (error instanceof ApiError && error.status === 409) onConflict?.()
             }
             if (entry.items.length === 1 && !entry.batch) {
                 const item = entry.items[0]!
@@ -181,9 +196,9 @@ export function useUndoQueue({
                         undefined,
                     )
                     drop(entry.id)
-                    onCommit(entry.items)
+                    void onCommit(entry.items)
                 } catch (error) {
-                    fail(error)
+                    await fail(error)
                 }
                 return
             }
@@ -248,17 +263,38 @@ export function useUndoQueue({
                     failed: failedItems.length,
                     failures,
                     skipped: entry.skipped,
+                    skippedUnverified: entry.skippedUnverified,
                 }
                 bump()
-                if (okItems.length) onCommit(okItems)
-                if (failedItems.length) onRestore(failedItems)
-                if (hadConflict && !okItems.length) onConflict?.()
+                if (okItems.length) {
+                    try {
+                        await onCommit(okItems)
+                    } catch {
+                        /* always restore failed items even if refresh fails */
+                    }
+                    if (failedItems.length) onRestore(failedItems)
+                } else if (hadConflict && onConflict) {
+                    try {
+                        await onConflict()
+                    } catch {
+                        /* always restore failed items even if conflict refresh fails */
+                    }
+                    if (failedItems.length) onRestore(failedItems)
+                } else if (failedItems.length) {
+                    onRestore(failedItems)
+                }
             } catch (error) {
                 entry.status = 'failed'
                 entry.error = moderationError(error)
                 bump()
+                if (error instanceof ApiError && error.status === 409 && onConflict) {
+                    try {
+                        await onConflict()
+                    } catch {
+                        /* always restore even if conflict refresh fails */
+                    }
+                }
                 onRestore(entry.items)
-                if (error instanceof ApiError && error.status === 409) onConflict?.()
             }
         },
         [bump, drop, onCommit, onConflict, onRestore],
@@ -274,6 +310,7 @@ export function useUndoQueue({
                 decision: input.decision,
                 reason: input.reason,
                 skipped: input.skipped ?? 0,
+                skippedUnverified: input.skippedUnverified ?? 0,
                 batch: input.batch ?? false,
                 deadline: Date.now() + 5000,
                 status: 'pending',
@@ -361,6 +398,7 @@ export function useUndoQueue({
                     decision: 'reject',
                     reason: undefined,
                     skipped: summary.skipped,
+                    skippedUnverified: summary.skippedUnverified ?? 0,
                     batch: false,
                     deadline: Date.now(),
                     status: 'done',

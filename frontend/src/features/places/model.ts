@@ -47,7 +47,7 @@ export function publicImageUrl(value: string | null): string | null {
     return value
 }
 export function placeShareUrl(origin: string, id: number, language: Language): string {
-    if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Invalid marker ID')
+    if (!Number.isSafeInteger(id)) throw new Error('Invalid marker ID')
     const url = new URL('/maps', origin)
     url.searchParams.set('markerId', String(id))
     url.searchParams.set('lang', language)

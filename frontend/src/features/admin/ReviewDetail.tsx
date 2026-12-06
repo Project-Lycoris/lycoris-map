@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, type UseQueryResult } from '@tanstack/react-query'
+import { ApiError } from '@/shared/api/ApiError'
 import { markerTextSchema, type MarkerText } from '@/shared/api/markerWrites'
 import { DesignButton } from '@/shared/ui/design-primitives'
 import { readAccountPlace } from '@/shared/api/privatePlaces'
@@ -534,7 +535,7 @@ function ApproveWithChanges({
     submit: (changes: MarkerText, expectedVersion?: number) => Promise<void>
 }) {
     const ui = useAdminUi(),
-        [baseVersion] = useState<number | undefined>(() =>
+        [baseVersion, setBaseVersion] = useState<number | undefined>(() =>
             item.kind === 'marker' ? item.marker.version : undefined,
         ),
         [draft, setDraft] = useState<MarkerText | null>(() => {
@@ -542,15 +543,22 @@ function ApproveWithChanges({
             return proposalDraft(item)
         }),
         [error, setError] = useState(''),
+        [conflicted, setConflicted] = useState(false),
         [sending, setSending] = useState(false)
     if (!draft) return null
+    const reloadLatest = () => {
+        setBaseVersion(item.kind === 'marker' ? item.marker.version : undefined)
+        setDraft(item.kind === 'marker' ? draftFromMarker(item.marker) : proposalDraft(item))
+        setConflicted(false)
+        setError('')
+    }
     return (
         <section className="review-editor" aria-label={ui.message('Modify and approve')}>
             <h3>{ui.message('Modify and approve')}</h3>
             <form
                 onSubmit={(event) => {
                     event.preventDefault()
-                    if (disabled || sending) return
+                    if (disabled || sending || conflicted) return
                     const result = markerTextSchema.safeParse(draft)
                     if (!result.success) {
                         setError('Check the title and both opening times.')
@@ -560,6 +568,8 @@ function ApproveWithChanges({
                     setSending(true)
                     submit(result.data, baseVersion)
                         .catch((reason: unknown) => {
+                            if (reason instanceof ApiError && reason.status === 409)
+                                setConflicted(true)
                             setError(moderationError(reason))
                         })
                         .finally(() => setSending(false))
@@ -594,9 +604,14 @@ function ApproveWithChanges({
                     </select>
                 </label>
                 <div className="admin-actions">
-                    <DesignButton type="submit" disabled={sending || disabled}>
+                    <DesignButton type="submit" disabled={sending || disabled || conflicted}>
                         {ui.message('Approve with changes')}
                     </DesignButton>
+                    {conflicted && !disabled && (
+                        <DesignButton onClick={reloadLatest}>
+                            {ui.message('Load latest changes')}
+                        </DesignButton>
+                    )}
                     <DesignButton onClick={close}>{ui.message('Cancel')}</DesignButton>
                 </div>
                 {error && <p role="alert">{ui.message(error)}</p>}

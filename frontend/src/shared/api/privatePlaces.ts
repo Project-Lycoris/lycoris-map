@@ -1,6 +1,5 @@
 import { request } from './transport'
 import { markerIdListSchema, markerListSchema, markerSchema } from './markers'
-import { parseMarkerId } from './markerReads'
 import type { Language } from '@/shared/query/keys'
 
 export async function readFavorites(signal: AbortSignal) {
@@ -42,6 +41,6 @@ export async function readAccountPlace(id: string, language: Language, signal: A
     )
 }
 export async function setFavorite(id: number, saved: boolean, signal: AbortSignal) {
-    if (!parseMarkerId(String(id))) throw new Error('Invalid marker ID')
+    if (!parseAccountMarkerId(String(id))) throw new Error('Invalid marker ID')
     await request(`/api/markers/${id}/favorite`, { method: saved ? 'POST' : 'DELETE', signal })
 }

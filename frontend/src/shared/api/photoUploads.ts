@@ -3,7 +3,7 @@ import { request } from './transport'
 const receiptSchema = z
     .object({
         uploadId: z.uuid(),
-        markerId: z.number().int().safe().positive(),
+        markerId: z.number().int().safe(),
         totalBytes: z
             .number()
             .int()
@@ -24,7 +24,7 @@ const receiptSchema = z
     )
 export type PhotoReceipt = z.infer<typeof receiptSchema>
 const path = (markerId: number, uploadId?: string) =>
-    `/api/markers/${z.number().int().positive().safe().parse(markerId)}/image-uploads${uploadId ? `/${z.uuid().parse(uploadId)}` : ''}`
+    `/api/markers/${z.number().int().safe().parse(markerId)}/image-uploads${uploadId ? `/${z.uuid().parse(uploadId)}` : ''}`
 export async function beginPhotoUpload(
     markerId: number,
     clientRequestId: string,
