@@ -97,7 +97,6 @@ function BaseMapLayers() {
             url={osmTileUrl}
             maxNativeZoom={19}
             maxZoom={19}
-            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
         />
     )
 }

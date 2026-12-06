@@ -5,7 +5,7 @@
 
 .leaflet-container a.site-filing-link,
 .site-filings-footer a {
-    color: #555;
+    color: var(--ui-text-secondary, #555);
     text-decoration: none;
 }
 

@@ -15,10 +15,9 @@ export const siteFilings = [
 ] as const
 
 // Leaflet owns this HTML; only fixed application data is interpolated here.
-export const mapAttributionPrefix = [
-    ...siteFilings.map(
+export const mapAttributionPrefix = siteFilings
+    .map(
         ({ label, href, icon }) =>
             `<a class="site-filing-link" href="${href}" target="_blank" rel="noopener noreferrer">${icon ? `<img src="${icon}" width="11" height="12" alt="" />` : ''}${label}</a>`,
-    ),
-    '<a href="https://leafletjs.com/" title="A JavaScript library for interactive maps">Leaflet</a>',
-].join(' · ')
+    )
+    .join(' · ')

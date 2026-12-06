@@ -593,15 +593,21 @@
 }
 .map-shell[data-mobile='true'] .map-filter-bar {
     top: 10px;
-    left: 12px;
-    right: auto;
-    width: fit-content;
-    max-width: calc(100% - 24px);
+    left: 0;
+    right: 0;
+    width: 100%;
+    max-width: none;
+    padding: 4px 12px;
+    scroll-padding-inline: 12px;
     flex-wrap: nowrap;
     overflow-x: auto;
+    overscroll-behavior-x: contain;
     pointer-events: auto;
     touch-action: pan-x pan-y;
-    scrollbar-width: thin;
+    scrollbar-width: none;
+}
+.map-shell[data-mobile='true'] .map-filter-bar::-webkit-scrollbar {
+    display: none;
 }
 .map-filter-chip {
     pointer-events: auto;
@@ -699,13 +705,19 @@
     font-family: var(--ui-font-body);
 }
 .map-shell .leaflet-control-attribution {
-    max-width: calc(100vw - 96px);
-    padding: 3px 8px;
+    max-width: calc(100vw - 12px);
+    padding: 4px 10px;
     background: var(--ui-popover-surface) !important;
     color: var(--ui-text-secondary) !important;
     font: 400 0.6875rem/1.36 var(--ui-font-body);
     text-align: right;
+    white-space: nowrap;
     border-top-left-radius: 8px;
+}
+.map-shell[data-mobile='true'] .leaflet-control-attribution {
+    max-width: 100vw;
+    padding: 4px 8px;
+    font-size: clamp(0.625rem, 2.75vw, 0.6875rem);
 }
 .map-shell .leaflet-control-attribution a {
     color: var(--ui-brand-deep);
