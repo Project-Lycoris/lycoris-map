@@ -1,5 +1,6 @@
 -- 空间近距重复点位检查：返回半径内公开已审核点位，以及（已登录时）本人待审点位。
--- 兼容历史分类别名（未知/旧值映射为 self_definition）以及 location IS NULL 的有限历史越界坐标。
+-- 兼容历史分类别名（trim+小写，未知/旧值映射为 self_definition）以及 location IS NULL 的有限历史越界坐标；
+-- 对越界历史坐标在返回投影中折叠回合法 WGS84 显示区间 [-90,90] / [-180,180]，避免破坏客户端坐标契约。
 -- 参数：$1=lat, $2=lng, $3=radius_meters, $4=categories (nullable text[]), $5=caller_public_id (nullable text)
 WITH candidates AS (
     SELECT
@@ -27,8 +28,8 @@ WITH candidates AS (
                 FROM unnest(m.categories) AS cat
                 WHERE (
                     CASE
-                        WHEN lower(cat) IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')
-                            THEN lower(cat)
+                        WHEN lower(btrim(cat)) IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')
+                            THEN lower(btrim(cat))
                         ELSE 'self_definition'
                     END
                 ) = ANY($4::text[])
@@ -63,8 +64,8 @@ WITH candidates AS (
                 FROM unnest(m.categories) AS cat
                 WHERE (
                     CASE
-                        WHEN lower(cat) IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')
-                            THEN lower(cat)
+                        WHEN lower(btrim(cat)) IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')
+                            THEN lower(btrim(cat))
                         ELSE 'self_definition'
                     END
                 ) = ANY($4::text[])
@@ -113,8 +114,8 @@ WITH candidates AS (
                 FROM unnest(m.categories) AS cat
                 WHERE (
                     CASE
-                        WHEN lower(cat) IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')
-                            THEN lower(cat)
+                        WHEN lower(btrim(cat)) IN ('accessible_toilet', 'baby_room', 'friendly_clinic', 'self_definition')
+                            THEN lower(btrim(cat))
                         ELSE 'self_definition'
                     END
                 ) = ANY($4::text[])
@@ -122,7 +123,29 @@ WITH candidates AS (
           )
 )
 SELECT
-    m.id, m.version, m.lat, m.lng, m.category, m.title, m.description,
+    m.id,
+    m.version,
+    CASE
+        WHEN m.location IS NOT NULL THEN m.lat
+        ELSE GREATEST(-90.0::double precision, LEAST(90.0::double precision,
+            degrees(asin(LEAST(1.0::double precision, GREATEST(-1.0::double precision, sin(radians(m.lat))))))
+        ))
+    END AS "lat!",
+    CASE
+        WHEN m.location IS NOT NULL THEN m.lng
+        ELSE GREATEST(-180.0::double precision, LEAST(180.0::double precision,
+            CASE
+                WHEN abs(m.lng + CASE WHEN cos(radians(m.lat)) < 0 THEN 180.0::double precision ELSE 0.0::double precision END) < 1e12::double precision
+                THEN (m.lng + CASE WHEN cos(radians(m.lat)) < 0 THEN 180.0::double precision ELSE 0.0::double precision END)
+                    - 360.0::double precision * floor(((m.lng + CASE WHEN cos(radians(m.lat)) < 0 THEN 180.0::double precision ELSE 0.0::double precision END) + 180.0::double precision) / 360.0::double precision)
+                ELSE degrees(atan2(
+                    sin(radians(m.lng + CASE WHEN cos(radians(m.lat)) < 0 THEN 180.0::double precision ELSE 0.0::double precision END)),
+                    cos(radians(m.lng + CASE WHEN cos(radians(m.lat)) < 0 THEN 180.0::double precision ELSE 0.0::double precision END))
+                ))
+            END
+        ))
+    END AS "lng!",
+    m.category, m.title, m.description,
     m.source_language, m.is_public, m.username, m.user_public_id,
     m.client_request_id, m.is_active, m.open_time_start, m.open_time_end,
     m.review_status, m.last_edited_by, m.last_edited_by_public_id,

@@ -267,36 +267,6 @@ async fn start(
         }
     }
 
-    // Only run bounded opportunistic cleanup for newly-admitted starts (never on throttled requests or replays).
-    if !already_exists {
-        sqlx::query(
-            "WITH expired AS (
-                UPDATE marker_image_uploads
-                SET status='EXPIRED', staged_bytes=''::bytea
-                WHERE upload_id IN (
-                    SELECT upload_id FROM marker_image_uploads
-                    WHERE status='UPLOADING' AND expires_at <= now()
-                    ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
-                )
-                RETURNING upload_id
-            )
-            DELETE FROM marker_image_upload_chunks
-            WHERE upload_id IN (SELECT upload_id FROM expired)",
-        )
-        .execute(&state.db)
-        .await?;
-        sqlx::query(
-            "DELETE FROM marker_image_uploads
-             WHERE upload_id IN (
-                SELECT upload_id FROM marker_image_uploads
-                WHERE status='EXPIRED' AND expires_at <= now() - interval '30 days'
-                ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
-             )",
-        )
-        .execute(&state.db)
-        .await?;
-    }
-
     let mut tx = state.db.begin().await?;
     // Serialize per-account quota admission, including concurrent new UUIDs.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5345))")
@@ -341,6 +311,42 @@ async fn start(
         .bind(Uuid::new_v4()).bind(owner_uuid).bind(id).bind(request_id).bind(input.total_bytes).bind(input.sha256)
         .fetch_one(&mut *tx).await?;
     tx.commit().await?;
+
+    // Run bounded opportunistic expiry & stale-receipt cleanup ONLY after a new upload actually commits,
+    // so rejected requests (429/409) and replays never execute global cleanup writes.
+    if let Err(error) = sqlx::query(
+        "WITH expired AS (
+            UPDATE marker_image_uploads
+            SET status='EXPIRED', staged_bytes=''::bytea
+            WHERE upload_id IN (
+                SELECT upload_id FROM marker_image_uploads
+                WHERE status='UPLOADING' AND expires_at <= now()
+                ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
+            )
+            RETURNING upload_id
+        )
+        DELETE FROM marker_image_upload_chunks
+        WHERE upload_id IN (SELECT upload_id FROM expired)",
+    )
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!(code = ?error.as_database_error().and_then(|e| e.code()), "opportunistic upload expiry failed");
+    }
+    if let Err(error) = sqlx::query(
+        "DELETE FROM marker_image_uploads
+         WHERE upload_id IN (
+            SELECT upload_id FROM marker_image_uploads
+            WHERE status='EXPIRED' AND expires_at <= now() - interval '30 days'
+            ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
+         )",
+    )
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!(code = ?error.as_database_error().and_then(|e| e.code()), "opportunistic expired upload prune failed");
+    }
+
     Ok(row.receipt())
 }
 async fn status(

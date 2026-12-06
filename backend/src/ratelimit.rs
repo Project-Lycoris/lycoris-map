@@ -126,6 +126,18 @@ pub fn identity_key(identity: &str) -> String {
     hex
 }
 
+/// 幂等请求键（仅 trim，保留大小写，与 PostgreSQL `client_request_id` 一致）取 sha256 前 32 位十六进制。
+pub fn request_id_key(request_id: &str) -> String {
+    let normalized = request_id.trim();
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 #[derive(Clone)]
 pub struct RegisterRateLimiter {
     redis: Client,
@@ -189,7 +201,7 @@ impl RegisterRateLimiter {
             "{}:req:{}:{}",
             self.namespace,
             subject,
-            identity_key(request_id)
+            request_id_key(request_id)
         );
         let result = tokio::time::timeout(
             self.command_timeout,
@@ -349,7 +361,7 @@ pub fn resolve_client_ip(
 
 #[cfg(test)]
 mod tests {
-    use super::{client_bucket, identity_key, resolve_client_ip};
+    use super::{client_bucket, identity_key, request_id_key, resolve_client_ip};
     use axum::http::{HeaderMap, HeaderValue};
     use std::net::IpAddr;
 
@@ -430,5 +442,16 @@ mod tests {
                 .all(|byte| byte.is_ascii_hexdigit()),
             "键片段必须是十六进制"
         );
+    }
+
+    #[test]
+    fn request_id_key_trims_and_preserves_case() {
+        assert_eq!(request_id_key("  Req-AbC  "), request_id_key("Req-AbC"));
+        assert_ne!(
+            request_id_key("Req-AbC"),
+            request_id_key("req-abc"),
+            "client_request_id 大小写敏感，Redis 去重键不得折叠大小写"
+        );
+        assert_eq!(request_id_key("Req-AbC").len(), 32);
     }
 }

@@ -115,7 +115,11 @@ export async function readImages(signal: AbortSignal) {
         .array(imageSchema)
         .parse(await request(`${prefix}/pending-images`, { signal, cache: 'no-store' }))
 }
-export type ModerationPayload = { changes?: MarkerText | undefined; reason?: string | undefined }
+export type ModerationPayload = {
+    changes?: MarkerText | undefined
+    reason?: string | undefined
+    expectedVersion?: number | undefined
+}
 export function moderationPath(
     kind: 'markers' | 'edits' | 'images',
     value: number,
@@ -140,6 +144,8 @@ export async function moderate(
     if (kind !== 'images' && payload.changes !== undefined) body.changes = payload.changes
     if (payload.reason !== undefined && payload.reason.trim() !== '')
         body.reason = payload.reason.trim()
+    if (kind === 'markers' && payload.expectedVersion !== undefined)
+        body.expectedVersion = payload.expectedVersion
     await request(moderationPath(kind, value, decision), {
         method: 'POST',
         query: { lang: language },
@@ -167,6 +173,7 @@ export type BatchRequestItem = {
     id: number
     decision: z.infer<typeof batchDecisionSchema>
     reason?: string
+    expectedVersion?: number
 }
 export async function batchModerate(items: BatchRequestItem[], signal: AbortSignal) {
     return batchResultSchema.parse(

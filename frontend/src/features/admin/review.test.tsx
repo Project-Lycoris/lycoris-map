@@ -192,7 +192,12 @@ it('flushes pending decisions on pagehide with keepalive', async () => {
     fireEvent(window, new Event('pagehide'))
     expect(fetcher).toHaveBeenCalledWith(
         '/api/admin/markers/1/approve?lang=zh',
-        expect.objectContaining({ method: 'POST', credentials: 'include', keepalive: true }),
+        expect.objectContaining({
+            method: 'POST',
+            credentials: 'include',
+            keepalive: true,
+            body: JSON.stringify({ expectedVersion: 1 }),
+        }),
     )
 })
 
@@ -348,7 +353,7 @@ it('sends the quick reason and free text when rejecting, and allows no reason', 
         'reject',
         'zh',
         expect.any(AbortSignal),
-        { reason: 'Information is inaccurate · typo in the address' },
+        { reason: 'Information is inaccurate · typo in the address', expectedVersion: 1 },
     )
 })
 
@@ -364,7 +369,10 @@ it('approves with changes and sends the changes payload', async () => {
         'approve',
         'zh',
         expect.any(AbortSignal),
-        expect.objectContaining({ changes: expect.objectContaining({ title: 'Corrected title' }) }),
+        expect.objectContaining({
+            expectedVersion: 1,
+            changes: expect.objectContaining({ title: 'Corrected title' }),
+        }),
     )
     await waitFor(() =>
         expect(screen.queryByRole('heading', { name: 'Pending place' })).not.toBeInTheDocument(),
@@ -560,8 +568,20 @@ it('sends a shared reason for a batch rejection', async () => {
     })
     expect(api.batchModerate).toHaveBeenCalledWith(
         [
-            { kind: 'marker', id: 1, decision: 'reject', reason: 'Duplicate place' },
-            { kind: 'marker', id: 2, decision: 'reject', reason: 'Duplicate place' },
+            {
+                kind: 'marker',
+                id: 1,
+                decision: 'reject',
+                reason: 'Duplicate place',
+                expectedVersion: 1,
+            },
+            {
+                kind: 'marker',
+                id: 2,
+                decision: 'reject',
+                reason: 'Duplicate place',
+                expectedVersion: 1,
+            },
         ],
         expect.any(AbortSignal),
     )

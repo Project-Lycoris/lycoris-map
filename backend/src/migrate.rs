@@ -5,12 +5,15 @@
 //! must pass [`crate::baseline::adopt_baseline`] before their baseline is registered.
 //! Applied migration files, including comments, must retain their original checksums.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use sqlx::AssertSqlSafe;
 use sqlx::Connection as _;
+use sqlx::Executor as _;
+use sqlx::PgConnection;
 use sqlx::PgPool;
 use sqlx::Row as _;
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{Migrate as _, Migration, Migrator};
 use sqlx::postgres::PgRow;
 
 use crate::baseline::BaselineMismatch;
@@ -31,6 +34,8 @@ pub enum MigrationError {
     ChecksumMismatch(i64),
     #[error("迁移 {0} 未成功完成，目标库处于未完成状态")]
     Failed(i64),
+    #[error("托管并发索引 {0} 处于 INVALID 状态，请先清理并重新运行 `lycoris-backend --migrate`")]
+    InvalidIndex(String),
     #[error(
         "检测到已有业务表但缺少基线迁移记录，请先运行 `lycoris-backend --adopt-baseline` 核对接管，禁止重复建表"
     )]
@@ -49,27 +54,147 @@ pub enum MigrationError {
     Database(#[from] sqlx::Error),
 }
 
+/// 从单语句 `-- no-transaction` 并发索引迁移中提取目标索引名（严格限定小写 ASCII 标识符）。
+pub fn concurrent_index_target(migration: &Migration) -> Option<String> {
+    if !migration.no_tx {
+        return None;
+    }
+    let body = migration
+        .sql
+        .as_str()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("--"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prefix = "CREATE INDEX CONCURRENTLY ";
+    let rest = body
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .and_then(|_| body.get(prefix.len()..))?;
+    let name = rest.split_whitespace().next()?;
+    let valid_ident = !name.is_empty()
+        && name.starts_with("idx_")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    valid_ident.then(|| name.to_string())
+}
+
 /// 对空库执行迁移（`--migrate`）。SQLx 会自行维护 `_sqlx_migrations` 与事务。
 ///
 /// 若目标库已存在基线业务表却还没有对应迁移记录，则拒绝直接建表并提示使用
 /// `--adopt-baseline`；只有空库或已由 SQLx 管理的库才会执行迁移。
 ///
-/// 迁移在**独占物理连接**上执行（与已验收的接管一致）：成功后主动关闭，SQLx 出错或任务被
-/// 取消时连接随 future drop 关闭。SQLx 的迁移锁是会话级 advisory lock，若把连接还回池会
-/// 在池里残留锁并阻塞后续迁移；独占后无论成功/失败/取消都不会泄漏。
+/// 迁移在**独占物理连接**上执行（与已验收的接管一致）：先持有 SQLx 同款迁移 advisory lock，
+/// 自动清理未完成并发建索引迁移遗留的 `INVALID` 索引后再执行 `MIGRATOR.run`，完成后校验所有托管
+/// 并发索引均为 `indisvalid = true`；退出时主动关闭物理连接确保锁不泄漏。
 pub async fn run(pool: &PgPool) -> Result<(), MigrationError> {
     if needs_adoption(pool).await? {
         return Err(MigrationError::ExistingSchemaNeedsAdoption);
     }
     let mut connection = pool.acquire().await?.detach();
-    let result = MIGRATOR
-        .run(&mut connection)
-        .await
-        .map_err(MigrationError::from);
+    let result = run_locked(&mut connection).await;
     if connection.close().await.is_err() {
         tracing::warn!("关闭迁移连接失败");
     }
     result
+}
+
+async fn run_locked(connection: &mut PgConnection) -> Result<(), MigrationError> {
+    connection.lock().await?;
+    recover_invalid_concurrent_indexes(connection).await?;
+    MIGRATOR
+        .run(&mut *connection)
+        .await
+        .map_err(MigrationError::from)?;
+    verify_managed_indexes_valid(connection).await?;
+    let _ = connection.unlock().await;
+    Ok(())
+}
+
+/// 在已持有迁移锁的前提下，若某个尚未记录为成功的并发索引迁移遗留了同名 `INVALID` 索引
+/// （例如前一次 `CREATE INDEX CONCURRENTLY` 中断），执行 `DROP INDEX CONCURRENTLY` 清理以便安全重试。
+/// 已处于 `VALID` 状态的未登记同名索引绝不自动删除，交由后续迁移显式报错等待人工核查。
+async fn recover_invalid_concurrent_indexes(
+    connection: &mut PgConnection,
+) -> Result<(), MigrationError> {
+    let history_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+            .fetch_one(&mut *connection)
+            .await?;
+    let applied_ok: HashSet<i64> = if history_exists {
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = true")
+            .fetch_all(&mut *connection)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    for migration in MIGRATOR.iter() {
+        if applied_ok.contains(&migration.version) {
+            continue;
+        }
+        let Some(index_name) = concurrent_index_target(migration) else {
+            continue;
+        };
+        let valid: Option<bool> = sqlx::query_scalar(
+            "SELECT i.indisvalid
+             FROM pg_index i
+             JOIN pg_class c ON c.oid = i.indexrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND c.relname = $1",
+        )
+        .bind(&index_name)
+        .fetch_optional(&mut *connection)
+        .await?;
+        if valid == Some(false) {
+            tracing::warn!(
+                version = migration.version,
+                index = %index_name,
+                "dropping INVALID index left behind by an interrupted CREATE INDEX CONCURRENTLY"
+            );
+            connection
+                .execute(AssertSqlSafe(format!(
+                    "DROP INDEX CONCURRENTLY IF EXISTS public.{index_name}"
+                )))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn verify_managed_indexes_valid(connection: &mut PgConnection) -> Result<(), MigrationError> {
+    let managed: Vec<String> = MIGRATOR
+        .iter()
+        .filter_map(concurrent_index_target)
+        .collect();
+    if managed.is_empty() {
+        return Ok(());
+    }
+    let bad: Option<String> = sqlx::query_scalar(
+        "SELECT name
+         FROM unnest($1::text[]) AS t(name)
+         LEFT JOIN (
+             SELECT c.relname::text AS relname, i.indisvalid
+             FROM pg_index i
+             JOIN pg_class c ON c.oid = i.indexrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public'
+         ) idx ON idx.relname = t.name
+         WHERE idx.indisvalid IS DISTINCT FROM true
+         ORDER BY name
+         LIMIT 1",
+    )
+    .bind(&managed)
+    .fetch_optional(&mut *connection)
+    .await?;
+    if let Some(name) = bad {
+        return Err(MigrationError::InvalidIndex(name));
+    }
+    Ok(())
 }
 
 /// 判断目标库是否“已有业务表但尚无已登记的基线迁移”。
@@ -153,5 +278,46 @@ pub async fn verify_applied(pool: &PgPool) -> Result<(), MigrationError> {
             }
         }
     }
+
+    // 所有托管并发索引必须有效（与 verify-copy.py 保持一致，避免带病启动）。
+    let managed: Vec<String> = MIGRATOR
+        .iter()
+        .filter_map(concurrent_index_target)
+        .collect();
+    if !managed.is_empty() {
+        let invalid: Option<String> = sqlx::query_scalar(
+            "SELECT c.relname::text
+             FROM pg_index i
+             JOIN pg_class c ON c.oid = i.indexrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public'
+               AND c.relname = ANY($1)
+               AND NOT i.indisvalid
+             ORDER BY c.relname
+             LIMIT 1",
+        )
+        .bind(&managed)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(name) = invalid {
+            return Err(MigrationError::InvalidIndex(name));
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_all_concurrent_index_migrations() {
+        let targets: Vec<(i64, String)> = MIGRATOR
+            .iter()
+            .filter_map(|m| concurrent_index_target(m).map(|idx| (m.version, idx)))
+            .collect();
+        assert_eq!(targets.len(), 22);
+        assert_eq!(targets.first().map(|(v, _)| *v), Some(17));
+        assert_eq!(targets.last().map(|(v, _)| *v), Some(38));
+    }
 }

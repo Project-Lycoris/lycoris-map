@@ -219,7 +219,10 @@ export function ReviewQueue() {
                 'approve',
                 'zh',
                 signal,
-                { changes },
+                {
+                    changes,
+                    ...(item.kind === 'marker' ? { expectedVersion: item.marker.version } : {}),
+                },
             ),
         )
         removeAndSelectNext([item])

@@ -130,11 +130,12 @@ it('reads pending submissions with submitter statistics', async () => {
     )
 })
 
-it('sends reason and changes bodies only when supplied', async () => {
+it('sends reason, changes, and expectedVersion bodies only when supplied', async () => {
     const fetcher = vi.fn().mockImplementation(async () => json({ results: [] }))
     vi.stubGlobal('fetch', fetcher)
     const signal = new AbortController().signal
     await api.moderate('markers', 1, 'approve', 'zh', signal, {
+        expectedVersion: 4,
         changes: {
             title: 'Corrected',
             category: 'accessible_toilet',
@@ -146,22 +147,28 @@ it('sends reason and changes bodies only when supplied', async () => {
             openTimeEnd: '22:00',
         },
     })
-    await api.moderate('edits', 2, 'reject', 'zh', signal, { reason: 'duplicate' })
+    await api.moderate('edits', 2, 'reject', 'zh', signal, {
+        reason: 'duplicate',
+        expectedVersion: 9,
+    })
     await api.moderate('images', 3, 'approve', 'zh', signal)
     await api.batchModerate(
         [
-            { kind: 'marker', id: 1, decision: 'approve' },
+            { kind: 'marker', id: 1, decision: 'approve', expectedVersion: 4 },
             { kind: 'edit', id: 2, decision: 'reject', reason: 'duplicate' },
         ],
         signal,
     )
     expect(fetcher.mock.calls.map(([url, init]) => [url, (init as RequestInit).body])).toEqual([
-        ['/api/admin/markers/1/approve?lang=zh', expect.stringContaining('"changes"')],
+        [
+            '/api/admin/markers/1/approve?lang=zh',
+            expect.stringMatching(/"changes".*"expectedVersion":4/),
+        ],
         ['/api/admin/markers/edit-proposals/2/reject?lang=zh', '{"reason":"duplicate"}'],
         ['/api/admin/markers/image-proposals/3/approve?lang=zh', undefined],
         [
             '/api/admin/moderation/batch',
-            '{"items":[{"kind":"marker","id":1,"decision":"approve"},{"kind":"edit","id":2,"decision":"reject","reason":"duplicate"}]}',
+            '{"items":[{"kind":"marker","id":1,"decision":"approve","expectedVersion":4},{"kind":"edit","id":2,"decision":"reject","reason":"duplicate"}]}',
         ],
     ])
 })

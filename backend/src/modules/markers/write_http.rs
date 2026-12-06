@@ -134,6 +134,8 @@ struct BatchItem {
     id: i64,
     decision: String,
     reason: Option<String>,
+    #[serde(default)]
+    expected_version: Option<i64>,
 }
 
 /// 可选 JSON 请求体：无 body、空白 body 都等价于旧客户端（`None`）；
@@ -613,13 +615,18 @@ async fn admin_batch(
             match (item.kind.as_str(), item.decision.as_str()) {
                 ("marker", "approve") => state
                     .markers_write
-                    .approve_marker(&actor, item.id)
+                    .approve_marker_with_options(&actor, item.id, None, "zh", item.expected_version)
                     .await
                     .map(|_| ())
                     .map_err(write_failure),
                 ("marker", "reject") => state
                     .markers_write
-                    .reject_marker_with_reason(&actor, item.id, item.reason.as_deref())
+                    .reject_marker_with_options(
+                        &actor,
+                        item.id,
+                        item.reason.as_deref(),
+                        item.expected_version,
+                    )
                     .await
                     .map(|_| ())
                     .map_err(write_failure),

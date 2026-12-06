@@ -50,8 +50,10 @@ function singlePath(entry: QueueEntry, language: Language): string {
 }
 
 function singleBody(entry: QueueEntry): api.ModerationPayload | undefined {
+    const item = entry.items[0]!
     const body: api.ModerationPayload = {}
     if (entry.reason?.trim()) body.reason = entry.reason.trim()
+    if (item.kind === 'marker') body.expectedVersion = item.marker.version
     return Object.keys(body).length ? body : undefined
 }
 
@@ -62,6 +64,7 @@ function batchBody(entry: QueueEntry, items: ReviewItem[]) {
             id: item.id,
             decision: entry.decision,
             ...(entry.reason?.trim() ? { reason: entry.reason.trim() } : {}),
+            ...(item.kind === 'marker' ? { expectedVersion: item.marker.version } : {}),
         })),
     }
 }
@@ -165,7 +168,12 @@ export function useUndoQueue({
                                 entry.decision,
                                 languageRef.current,
                                 signal,
-                                { reason: entry.reason },
+                                {
+                                    reason: entry.reason,
+                                    ...(item.kind === 'marker'
+                                        ? { expectedVersion: item.marker.version }
+                                        : {}),
+                                },
                             ),
                         undefined,
                     )
@@ -193,6 +201,9 @@ export function useUndoQueue({
                                         decision: entry.decision,
                                         ...(entry.reason?.trim()
                                             ? { reason: entry.reason.trim() }
+                                            : {}),
+                                        ...(item.kind === 'marker'
+                                            ? { expectedVersion: item.marker.version }
                                             : {}),
                                     })),
                                     signal,
