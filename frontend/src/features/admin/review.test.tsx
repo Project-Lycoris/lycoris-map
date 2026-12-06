@@ -478,6 +478,47 @@ it('keeps the captured marker version for bulk selection when the queue refreshe
     )
 })
 
+it('preserves already-captured marker versions when Select all filtered adds more items', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        pendingMarker({ id: 1, title: 'Alpha v7', version: 7 }),
+        pendingMarker({ id: 2, title: 'Beta v1', version: 1 }),
+    ])
+    vi.mocked(api.batchModerate).mockResolvedValue({
+        results: [
+            { kind: 'marker', id: 1, ok: false, status: 409, message: 'stale' },
+            { kind: 'marker', id: 2, ok: true },
+        ],
+    })
+    mount()
+    await screen.findByRole('heading', { name: 'Alpha v7' })
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Alpha v7' }))
+
+    // Marker 1 refreshes from v7 to v8 before the reviewer clicks Select all filtered to add marker 2.
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        pendingMarker({ id: 1, title: 'Alpha v8', version: 8 }),
+        pendingMarker({ id: 2, title: 'Beta v1', version: 1 }),
+    ])
+    await act(async () => {
+        await client.invalidateQueries()
+    })
+    await screen.findByRole('heading', { name: 'Alpha v8' })
+
+    const bulk = screen.getByRole('region', { name: 'Bulk actions' })
+    fireEvent.click(within(bulk).getByRole('checkbox', { name: /Select all filtered/ }))
+    vi.useFakeTimers()
+    fireEvent.click(within(bulk).getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.batchModerate).toHaveBeenCalledWith(
+        [
+            { kind: 'marker', id: 1, decision: 'approve', expectedVersion: 7 },
+            { kind: 'marker', id: 2, decision: 'approve', expectedVersion: 1 },
+        ],
+        expect.any(AbortSignal),
+    )
+})
+
 it('batches three approvals and restores only the failed result', async () => {
     const one = pendingMarker({ id: 1, title: 'One' })
     const two = pendingMarker({ id: 2, title: 'Two' })

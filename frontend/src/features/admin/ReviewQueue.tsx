@@ -271,6 +271,21 @@ export function ReviewQueue() {
             else next.set(item.key, item)
             return next
         })
+    const toggleSelectAllFiltered = () =>
+        setChecked((previous) => {
+            if (allFilteredChecked) {
+                const next = new Map(previous)
+                for (const item of filtered) next.delete(item.key)
+                return next
+            }
+            const next = new Map(previous)
+            for (const item of filtered) {
+                // Keep already-captured snapshots so a background refresh cannot
+                // silently advance the expectedVersion of an item the reviewer already checked.
+                if (!next.has(item.key)) next.set(item.key, item)
+            }
+            return next
+        })
     const select = (key: string) => setSelected(key)
     const allFilteredChecked =
         filtered.length > 0 && filtered.every((item) => checked.has(item.key))
@@ -442,13 +457,7 @@ export function ReviewQueue() {
                         <input
                             type="checkbox"
                             checked={allFilteredChecked}
-                            onChange={() =>
-                                setChecked(
-                                    allFilteredChecked
-                                        ? new Map()
-                                        : new Map(filtered.map((item) => [item.key, item])),
-                                )
-                            }
+                            onChange={toggleSelectAllFiltered}
                         />
                         {ui.message('Select all filtered')} ({filtered.length})
                     </label>
@@ -498,13 +507,7 @@ export function ReviewQueue() {
                             type="checkbox"
                             checked={allFilteredChecked}
                             disabled={!filtered.length}
-                            onChange={() =>
-                                setChecked(
-                                    allFilteredChecked
-                                        ? new Map()
-                                        : new Map(filtered.map((item) => [item.key, item])),
-                                )
-                            }
+                            onChange={toggleSelectAllFiltered}
                         />
                         {ui.message('Select all filtered')} ({filtered.length})
                     </label>

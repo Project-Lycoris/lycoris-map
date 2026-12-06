@@ -6,7 +6,7 @@ WHERE m.is_public = true
   AND m.review_status = 'APPROVED'
   AND m.deactivated = false
   AND t.language IN ('en', 'zh')
-  AND t.id > $2
+  AND ($2::bigint IS NULL OR t.id > $2)
   AND public.translation_search_text(t.title, t.description) LIKE lower($1) ESCAPE '\'
   AND (
     lower(t.title) LIKE lower($1) ESCAPE '\'

@@ -34,4 +34,12 @@ ALTER TABLE public.map_markers
     ADD CONSTRAINT ck_map_markers_review_status
         CHECK (review_status IN ('PENDING', 'APPROVED', 'REJECTED')) NOT VALID,
     ADD CONSTRAINT ck_map_markers_categories_bounds
-        CHECK (cardinality(categories) BETWEEN 1 AND 4) NOT VALID;
+        CHECK (
+            cardinality(categories) BETWEEN 1 AND 4
+            AND array_ndims(categories) = 1
+            AND array_lower(categories, 1) = 1
+            AND CASE
+                WHEN array_ndims(categories) = 1 THEN array_position(categories, NULL) IS NULL
+                ELSE false
+            END
+        ) NOT VALID;

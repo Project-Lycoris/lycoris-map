@@ -1,9 +1,8 @@
 -- 空间近距重复点位检查：返回半径内公开已审核点位，以及（已登录时）本人待审点位。
 -- 兼容历史分类别名（按 Unicode White_Space 全部 25 个码点去首尾空白后转小写，与 Rust str::trim() 完全等价，
 -- 未知/旧值映射为 self_definition）以及 location IS NULL 的有限历史越界坐标：
--- 对 |coord| < 2^53 采用精确 IEEE-754 整数部分 `trunc::bigint % 360 + (x - trunc)` 约简（在 PG 17/18 上均零舍入误差，
--- 例如 100000000000000.25 精确折回 -79.75），超大有限值回退 `mod(x::numeric, 360.0)`，处理越极经度翻转后
--- 用同一规范化 WGS84 坐标同时计算球面距离与返回显示坐标。
+-- 通过 `public.reduce_degrees_360` 对任意有限 float8 精确按 360° 约简（跨 PG 17/18 零舍入误差，包括 1e14+0.25 与 2^53），
+-- 处理越极经度翻转后用同一规范化 WGS84 坐标同时计算球面距离与返回显示坐标。
 -- 参数：$1=lat, $2=lng, $3=radius_meters, $4=categories (nullable text[]), $5=caller_public_id (nullable text)
 WITH legacy_null_public AS (
     SELECT
@@ -37,18 +36,7 @@ WITH legacy_null_public AS (
                     ELSE lat_mod
                 END AS lat_180
             FROM (
-                SELECT CASE
-                    WHEN m.lat > '-Infinity'::double precision
-                        AND m.lat < 'Infinity'::double precision
-                        AND m.lng > '-Infinity'::double precision
-                        AND m.lng < 'Infinity'::double precision
-                    THEN CASE
-                        WHEN abs(m.lat) < 9007199254740992.0::double precision
-                            THEN (trunc(m.lat)::bigint % 360)::double precision + (m.lat - trunc(m.lat))
-                        ELSE mod(m.lat::numeric, 360.0)::double precision
-                    END
-                    ELSE NULL
-                END AS lat_mod
+                SELECT public.reduce_degrees_360(m.lat) AS lat_mod
             ) lat_raw
         ) lat_step
         CROSS JOIN LATERAL (
@@ -60,17 +48,7 @@ WITH legacy_null_public AS (
                     ELSE lng_mod
                 END AS lng_180
             FROM (
-                SELECT CASE
-                    WHEN lat_step.lat_180 IS NOT NULL
-                        AND m.lng > '-Infinity'::double precision
-                        AND m.lng < 'Infinity'::double precision
-                    THEN CASE
-                        WHEN abs(m.lng) < 9007199254740992.0::double precision
-                            THEN (trunc(m.lng)::bigint % 360)::double precision + (m.lng - trunc(m.lng))
-                        ELSE mod(m.lng::numeric, 360.0)::double precision
-                    END
-                    ELSE NULL
-                END AS lng_mod
+                SELECT public.reduce_degrees_360(m.lng) AS lng_mod
             ) lng_raw
         ) lng_step
     ) norm
@@ -138,16 +116,7 @@ own_pending_raw AS (
                 END AS lat_180
             FROM (
                 SELECT CASE
-                    WHEN m.location IS NULL
-                        AND m.lat > '-Infinity'::double precision
-                        AND m.lat < 'Infinity'::double precision
-                        AND m.lng > '-Infinity'::double precision
-                        AND m.lng < 'Infinity'::double precision
-                    THEN CASE
-                        WHEN abs(m.lat) < 9007199254740992.0::double precision
-                            THEN (trunc(m.lat)::bigint % 360)::double precision + (m.lat - trunc(m.lat))
-                        ELSE mod(m.lat::numeric, 360.0)::double precision
-                    END
+                    WHEN m.location IS NULL THEN public.reduce_degrees_360(m.lat)
                     ELSE NULL
                 END AS lat_mod
             ) lat_raw
@@ -162,14 +131,7 @@ own_pending_raw AS (
                 END AS lng_180
             FROM (
                 SELECT CASE
-                    WHEN lat_step.lat_180 IS NOT NULL
-                        AND m.lng > '-Infinity'::double precision
-                        AND m.lng < 'Infinity'::double precision
-                    THEN CASE
-                        WHEN abs(m.lng) < 9007199254740992.0::double precision
-                            THEN (trunc(m.lng)::bigint % 360)::double precision + (m.lng - trunc(m.lng))
-                        ELSE mod(m.lng::numeric, 360.0)::double precision
-                    END
+                    WHEN m.location IS NULL THEN public.reduce_degrees_360(m.lng)
                     ELSE NULL
                 END AS lng_mod
             ) lng_raw

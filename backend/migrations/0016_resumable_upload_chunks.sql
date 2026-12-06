@@ -12,6 +12,9 @@ DECLARE
     matched_name text;
     matched_count integer;
 BEGIN
+    -- 固定 deparser 展示参数，避免会话开启 quote_all_identifiers=on 时 pg_get_constraintdef 带引号导致匹配失败。
+    PERFORM set_config('quote_all_identifiers', 'off', true);
+
     SELECT count(*), min(c.conname)
     INTO matched_count, matched_name
     FROM pg_constraint c

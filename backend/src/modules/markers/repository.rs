@@ -66,7 +66,7 @@ impl MarkerRepository {
     pub async fn search_translations(
         &self,
         pattern: &str,
-        after_id: i64,
+        after_id: Option<i64>,
     ) -> Result<Vec<SearchTranslationRow>, sqlx::Error> {
         sqlx::query_file_as!(
             SearchTranslationRow,

@@ -64,9 +64,10 @@ impl MarkerService {
             insert_unique(&mut ordered, &mut seen, row);
         }
 
-        // 按 t.id keyset 翻页直到凑满上限或候选耗尽，避免前 200 条过期译文遮蔽后续有效译文。
+        // 按 t.id keyset 翻页直到凑满上限或候选耗尽，避免前 200 条过期译文遮蔽后续有效译文；
+        // 首页游标为 None，完整覆盖显式导入的 id <= 0 译文。
         const TRANSLATION_PAGE_SIZE: usize = 200;
-        let mut after_id: i64 = 0;
+        let mut after_id: Option<i64> = None;
         while ordered.len() < SEARCH_RESULT_LIMIT {
             let batch = self
                 .repo
@@ -77,7 +78,7 @@ impl MarkerService {
                 break;
             }
             let batch_len = batch.len();
-            after_id = batch.last().map_or(after_id, |row| row.id);
+            after_id = batch.last().map(|row| row.id).or(after_id);
 
             let mut seen_translation_ids: HashSet<i64> = HashSet::with_capacity(batch_len);
             let mut ids: Vec<i64> = Vec::with_capacity(batch_len);

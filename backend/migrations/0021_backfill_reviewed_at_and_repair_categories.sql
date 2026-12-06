@@ -3,12 +3,10 @@
 --
 -- 设计要点：
 --   1. 首批游标 `last_id IS NULL` 无下界，完整覆盖历史显式导入的 `id <= 0` 行；
---   2. 先清洗 `map_markers.categories` 与 `marker_edit_proposals.categories`：
---      * 先去除数组内所有 NULL 元素（防止生产 SQLx `Vec<String>` 解码失败或 `ANY(...)` 三值逻辑漏判）；
---      * 若去空后为空数组则回退为 `ARRAY[category]`；若去空后超过 4 项且 `venue_type IS NOT NULL`
---        且 `'accessible_toilet'` 在第 5 位及之后，则保留前 3 项并拼入 `'accessible_toilet'`；
---      * 同一 UPDATE 内若 `venue_type IS NOT NULL` 但清洗后不再含 `'accessible_toilet'`（例如历史尾部 NULL
---        使旧 CHECK 评估为 UNKNOWN 放行），同步将 `venue_type` 置为 NULL，保证升级与运行时一致合法；
+--   2. 先在批内 `SELECT m.id, m.category, m.categories, m.venue_type ... FOR UPDATE` 锁定目标行并直接投影最新已提交字段
+--      （Read Committed 下 EvalPlanQual 会基于最新已提交版本重评谓词，并发在线写入已修正的行会自动跳过，
+--      仍需修复的行也会基于其最新已提交字段计算清洗结果，绝不覆盖并发写入）；
+--      清洗统一规范化为一维、1-based、无 NULL、1..4 项数组并同步校正 `venue_type`；
 --   3. 再回填 `map_markers.reviewed_at`：所有审计表子查询均以 `marker_id = m.id` 命中 `moderation_events_marker_idx`，
 --      并覆盖旧 0013 经管理员直编或审批编辑提案首次/再次通过点位的历史场景。
 DO $$
@@ -18,55 +16,66 @@ DECLARE
     batch_count integer;
     updated_count integer;
 BEGIN
-    -- 1. 分批清洗并修复 map_markers.categories 与 venue_type。
+    -- 1. 分批先锁行并直接从锁定行投影清洗 map_markers.categories 与 venue_type。
     last_id := NULL;
     LOOP
-        WITH batch AS (
+        WITH locked AS (
+            SELECT m.id, m.category, m.categories, m.venue_type
+            FROM public.map_markers m
+            WHERE (last_id IS NULL OR m.id > last_id)
+              AND (
+                  cardinality(m.categories) = 0
+                  OR cardinality(m.categories) > 4
+                  OR array_ndims(m.categories) IS DISTINCT FROM 1
+                  OR array_lower(m.categories, 1) IS DISTINCT FROM 1
+                  OR CASE
+                      WHEN array_ndims(m.categories) = 1 THEN array_position(m.categories, NULL) IS NOT NULL
+                      ELSE true
+                  END
+              )
+            ORDER BY m.id
+            LIMIT 1000
+            FOR UPDATE
+        ),
+        repaired AS (
             SELECT
-                m.id,
+                l.id,
+                l.venue_type AS locked_venue_type,
                 CASE
-                    WHEN cardinality(non_null.arr) = 0 THEN ARRAY[m.category::text]
+                    WHEN cardinality(non_null.arr) = 0 THEN ARRAY[l.category::text]
                     WHEN cardinality(non_null.arr) > 4
-                        AND m.venue_type IS NOT NULL
+                        AND l.venue_type IS NOT NULL
                         AND 'accessible_toilet' = ANY(non_null.arr)
                         AND NOT ('accessible_toilet' = ANY(non_null.arr[1:4]))
                     THEN non_null.arr[1:3] || ARRAY['accessible_toilet'::text]
                     WHEN cardinality(non_null.arr) > 4 THEN non_null.arr[1:4]
                     ELSE non_null.arr
                 END AS repaired_categories
-            FROM public.map_markers m
+            FROM locked l
             CROSS JOIN LATERAL (
                 SELECT coalesce(
                     array_agg(elem ORDER BY ord) FILTER (WHERE elem IS NOT NULL),
                     ARRAY[]::text[]
                 ) AS arr
-                FROM unnest(m.categories) WITH ORDINALITY AS u(elem, ord)
+                FROM unnest(l.categories) WITH ORDINALITY AS u(elem, ord)
             ) non_null
-            WHERE (last_id IS NULL OR m.id > last_id)
-              AND (
-                  cardinality(m.categories) = 0
-                  OR cardinality(m.categories) > 4
-                  OR array_position(m.categories, NULL) IS NOT NULL
-              )
-            ORDER BY m.id
-            LIMIT 1000
         ),
         updated AS (
             UPDATE public.map_markers m
-            SET categories = b.repaired_categories,
+            SET categories = r.repaired_categories,
                 venue_type = CASE
-                    WHEN m.venue_type IS NOT NULL
-                        AND NOT ('accessible_toilet' = ANY(b.repaired_categories))
+                    WHEN r.locked_venue_type IS NOT NULL
+                        AND NOT coalesce('accessible_toilet' = ANY(r.repaired_categories), false)
                     THEN NULL
-                    ELSE m.venue_type
+                    ELSE r.locked_venue_type
                 END
-            FROM batch b
-            WHERE m.id = b.id
+            FROM repaired r
+            WHERE m.id = r.id
             RETURNING m.id
         )
         SELECT
-            (SELECT count(*)::integer FROM batch),
-            (SELECT max(id) FROM batch),
+            (SELECT count(*)::integer FROM locked),
+            (SELECT max(id) FROM locked),
             (SELECT count(*)::integer FROM updated)
         INTO batch_count, next_id, updated_count;
 
@@ -75,55 +84,66 @@ BEGIN
         last_id := next_id;
     END LOOP;
 
-    -- 2. 分批清洗并修复 marker_edit_proposals.categories 与 venue_type。
+    -- 2. 分批先锁行并直接从锁定行投影清洗 marker_edit_proposals.categories 与 venue_type。
     last_id := NULL;
     LOOP
-        WITH batch AS (
+        WITH locked AS (
+            SELECT p.id, p.category, p.categories, p.venue_type
+            FROM public.marker_edit_proposals p
+            WHERE (last_id IS NULL OR p.id > last_id)
+              AND (
+                  cardinality(p.categories) = 0
+                  OR cardinality(p.categories) > 4
+                  OR array_ndims(p.categories) IS DISTINCT FROM 1
+                  OR array_lower(p.categories, 1) IS DISTINCT FROM 1
+                  OR CASE
+                      WHEN array_ndims(p.categories) = 1 THEN array_position(p.categories, NULL) IS NOT NULL
+                      ELSE true
+                  END
+              )
+            ORDER BY p.id
+            LIMIT 1000
+            FOR UPDATE
+        ),
+        repaired AS (
             SELECT
-                p.id,
+                l.id,
+                l.venue_type AS locked_venue_type,
                 CASE
-                    WHEN cardinality(non_null.arr) = 0 THEN ARRAY[p.category::text]
+                    WHEN cardinality(non_null.arr) = 0 THEN ARRAY[l.category::text]
                     WHEN cardinality(non_null.arr) > 4
-                        AND p.venue_type IS NOT NULL
+                        AND l.venue_type IS NOT NULL
                         AND 'accessible_toilet' = ANY(non_null.arr)
                         AND NOT ('accessible_toilet' = ANY(non_null.arr[1:4]))
                     THEN non_null.arr[1:3] || ARRAY['accessible_toilet'::text]
                     WHEN cardinality(non_null.arr) > 4 THEN non_null.arr[1:4]
                     ELSE non_null.arr
                 END AS repaired_categories
-            FROM public.marker_edit_proposals p
+            FROM locked l
             CROSS JOIN LATERAL (
                 SELECT coalesce(
                     array_agg(elem ORDER BY ord) FILTER (WHERE elem IS NOT NULL),
                     ARRAY[]::text[]
                 ) AS arr
-                FROM unnest(p.categories) WITH ORDINALITY AS u(elem, ord)
+                FROM unnest(l.categories) WITH ORDINALITY AS u(elem, ord)
             ) non_null
-            WHERE (last_id IS NULL OR p.id > last_id)
-              AND (
-                  cardinality(p.categories) = 0
-                  OR cardinality(p.categories) > 4
-                  OR array_position(p.categories, NULL) IS NOT NULL
-              )
-            ORDER BY p.id
-            LIMIT 1000
         ),
         updated AS (
             UPDATE public.marker_edit_proposals p
-            SET categories = b.repaired_categories,
+            SET categories = r.repaired_categories,
                 venue_type = CASE
-                    WHEN p.venue_type IS NOT NULL
-                        AND NOT ('accessible_toilet' = ANY(b.repaired_categories))
+                    WHEN r.locked_venue_type IS NOT NULL
+                        AND NOT coalesce('accessible_toilet' = ANY(r.repaired_categories), false)
                     THEN NULL
-                    ELSE p.venue_type
+                    ELSE r.locked_venue_type
                 END
-            FROM batch b
-            WHERE p.id = b.id
+            FROM repaired r
+            WHERE p.id = r.id
             RETURNING p.id
         )
         SELECT
-            (SELECT count(*)::integer FROM batch),
-            (SELECT max(id) FROM batch),
+            (SELECT count(*)::integer FROM locked),
+            (SELECT max(id) FROM locked),
             (SELECT count(*)::integer FROM updated)
         INTO batch_count, next_id, updated_count;
 
@@ -143,6 +163,7 @@ BEGIN
               AND reviewed_at IS NULL
             ORDER BY id
             LIMIT 1000
+            FOR UPDATE
         ),
         updated AS (
             UPDATE public.map_markers m

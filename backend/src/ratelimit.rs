@@ -467,4 +467,93 @@ mod tests {
         );
         assert_eq!(request_id_key("Req-AbC").len(), 32);
     }
+
+    #[tokio::test]
+    async fn incr_idempotent_script_pttl_zero_preserves_expiry_and_writes_no_dedup() {
+        use super::INCR_IDEMPOTENT_SCRIPT;
+        use fred::prelude::{ClientLike as _, KeysInterface as _, LuaInterface as _};
+
+        let url =
+            std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:56379".into());
+        assert!(
+            url.starts_with("redis://127.0.0.1:"),
+            "only synthetic loopback Redis"
+        );
+        let client =
+            fred::types::Builder::from_config(fred::types::config::Config::from_url(&url).unwrap())
+                .build()
+                .unwrap();
+        client.init().await.unwrap();
+
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let count_key = format!("lycoris:test:rl:pttl0:cnt:{suffix}");
+        let dedup_key = format!("lycoris:test:rl:pttl0:req:{suffix}");
+        // 在真实 Redis 8.10.1 上确定性命中 `PTTL(KEYS[1]) == 0` 的精确到期毫秒：
+        // 每次先写入 `PX 3`，再以极短 RTT 轮询原子 Lua 探针；仅当 `before_pttl == 0` 时在同一次
+        // `EVAL`（Redis 冻结 `mstime()`）内执行生产 `INCR_IDEMPOTENT_SCRIPT`，从而确定性验证：
+        // 1) `before_pttl == 0` 真正命中了零剩余毫秒分支；
+        // 2) `after_pttl == 0`（绝不把计数器续期成 60s）；
+        // 3) `dedup_exists == 0`（不写入跨窗口残留的去重键）；
+        // 4) 允许本次请求并将计数递增至 2。
+        let probe = format!(
+            r#"
+local before_pttl = redis.call('PTTL', KEYS[1])
+if before_pttl ~= 0 then
+  return {{before_pttl, -1, -1, -1, -1}}
+end
+local res = (function()
+{INCR_IDEMPOTENT_SCRIPT}
+end)()
+local after_pttl = redis.call('PTTL', KEYS[1])
+local dedup_exists = redis.call('EXISTS', KEYS[2])
+local after_val = tonumber(redis.call('GET', KEYS[1]) or '0')
+return {{before_pttl, res[1], after_val, after_pttl, dedup_exists}}
+"#
+        );
+
+        let mut observed = None;
+        'outer: for _ in 0..50 {
+            let _: () = client
+                .set(
+                    &count_key,
+                    "1",
+                    Some(fred::types::Expiration::PX(3)),
+                    None,
+                    false,
+                )
+                .await
+                .unwrap();
+            loop {
+                let row: (i64, i64, i64, i64, i64) = client
+                    .eval(
+                        &probe,
+                        vec![count_key.clone(), dedup_key.clone()],
+                        vec!["2".to_string(), "60000".to_string()],
+                    )
+                    .await
+                    .unwrap();
+                if row.0 == 0 {
+                    observed = Some(row);
+                    break 'outer;
+                }
+                if row.0 < 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        let (before_pttl, outcome, after_val, after_pttl, dedup_exists) =
+            observed.expect("应确定性命中 PTTL == 0 分支");
+        assert_eq!(before_pttl, 0);
+        assert_eq!(outcome, 0, "剩余最后一个槽位应放行");
+        assert_eq!(after_val, 2, "计数应原子递增至 2");
+        assert_eq!(
+            after_pttl, 0,
+            "PTTL == 0 时绝不得将已满计数器续期为一整轮 60s（实测 after_pttl={after_pttl}）"
+        );
+        assert_eq!(
+            dedup_exists, 0,
+            "PTTL == 0 时不得写入跨窗口残留的 dedup_key"
+        );
+    }
 }

@@ -363,7 +363,7 @@ async fn migration_0014_0015_validated_constraints_and_real_analyzed_query_plans
     for pattern in ["%jingan%", "%xyzneedle%"] {
         let rows: Vec<(String,)> = sqlx::query_as(EXPLAIN_SEARCH_TR)
             .bind(pattern)
-            .bind(0_i64)
+            .bind(None::<i64>)
             .fetch_all(&pool)
             .await
             .unwrap();
@@ -421,6 +421,27 @@ async fn migration_0014_0015_validated_constraints_and_real_analyzed_query_plans
     .execute(&pool)
     .await;
     assert!(bad_event.is_err(), "非法 target_kind 必须被 CHECK 拒绝");
+
+    for (label, expr) in [
+        ("含 NULL 类别", "ARRAY['baby_room', NULL]::text[]"),
+        (
+            "非 1-based 下界数组",
+            "'[0:1]={baby_room,friendly_clinic}'::text[]",
+        ),
+        ("二维数组", "ARRAY[['baby_room']]::text[]"),
+    ] {
+        let sql = format!(
+            "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+                review_status, username, last_edited_by_owner, version, created_at, updated_at)
+             VALUES (31.2, 121.4, 'baby_room', {expr}, 'bad-cat',
+                true, true, 'APPROVED', 'tester', true, 0, now(), now())"
+        );
+        let res = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await;
+        assert!(
+            res.is_err(),
+            "{label} 必须被 ck_map_markers_categories_bounds 拒绝"
+        );
+    }
 
     pool.close().await;
 }
@@ -533,6 +554,46 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
          RETURNING id",
     )
     .bind(trailing_null_marker_id)
+    .bind(&owner_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // P2 非 1-based 下界数组：'[0:1]={baby_room,friendly_clinic}' 在 0013 合法，但 SQLx Vec<String> 解码会拒绝，必须由 0021 规范化。
+    let zero_based_marker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.2318, 121.4718, 'baby_room', '[0:1]={baby_room,friendly_clinic}'::text[],
+            '0013零下界数组点', true, true, 'APPROVED', 'legacy-u', $1, true, 1, now() - interval '2 days', now() - interval '1 day')
+         RETURNING id",
+    )
+    .bind(&owner_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let zero_based_proposal_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.2318, 121.4718, '0013零下界数组点', 'baby_room', '[0:1]={baby_room,friendly_clinic}'::text[],
+            '0013零下界数组提案', true, true, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(zero_based_marker_id)
+    .bind(&owner_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // P1 Read Committed 并发编辑交错夹具：0021 等待行锁期间，在线事务把旧 5 分类数组改成合法类别并提交，0021 绝不得覆盖。
+    let race_repair_marker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, venue_type, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.2319, 121.4719, 'baby_room',
+            ARRAY['baby_room','friendly_clinic','self_definition','extra_legacy','accessible_toilet'],
+            'mall', '0021并发编辑竞态点', true, true, 'APPROVED', 'legacy-u', $1, true, 1, now() - interval '2 days', now() - interval '1 day')
+         RETURNING id",
+    )
     .bind(&owner_str)
     .fetch_one(&pool)
     .await
@@ -667,15 +728,68 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .await
     .unwrap();
 
-    // 推进到 0022（所有 DDL + 回填 + VALIDATE CONSTRAINT 完成，并发建索引 0023..0044 尚未应用）。
-    let up_to_22 = Migrator::with_migrations(
+    // 先推进到 0020（全部短锁 DDL 完成），再用双会话确定性验证 0021 的 FOR UPDATE 防覆盖竞态：
+    // 会话 1 先锁住 race_repair_marker_id 并更新为合法新类别 + venue_type='park'（未提交），
+    // 会话 2 执行 0021 并在 pg_blocking_pids 确认被会话 1 阻塞后再提交会话 1，确认 0021 不覆盖已提交新值。
+    let up_to_20 = Migrator::with_migrations(
         MIGRATOR
             .iter()
-            .filter(|m| m.version <= 22)
+            .filter(|m| m.version <= 20)
             .cloned()
             .collect(),
     );
-    up_to_22.run(&pool).await.unwrap();
+    up_to_20.run(&pool).await.unwrap();
+
+    let mut writer_tx = pool.begin().await.unwrap();
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer_tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE public.map_markers
+         SET categories = ARRAY['accessible_toilet', 'friendly_clinic'], venue_type = 'park'
+         WHERE id = $1",
+    )
+    .bind(race_repair_marker_id)
+    .execute(&mut *writer_tx)
+    .await
+    .unwrap();
+
+    let pool_for_21 = pool.clone();
+    let run_21_22 = tokio::spawn(async move {
+        let up_to_22 = Migrator::with_migrations(
+            MIGRATOR
+                .iter()
+                .filter(|m| m.version <= 22)
+                .cloned()
+                .collect(),
+        );
+        up_to_22.run(&pool_for_21).await
+    });
+    let mut blocked_on_repair_row = false;
+    for _ in 0..150 {
+        blocked_on_repair_row = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM pg_stat_activity a
+                WHERE a.wait_event_type = 'Lock'
+                  AND $1 = ANY(pg_blocking_pids(a.pid))
+            )",
+        )
+        .bind(writer_pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked_on_repair_row {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        blocked_on_repair_row,
+        "0021 应在 FOR UPDATE 处确定性等待并发在线写入提交"
+    );
+    writer_tx.commit().await.unwrap();
+    run_21_22.await.unwrap().unwrap();
 
     // 场景 A：同名但定义不符的无关索引（UNIQUE B-tree）——即使 INVALID，migrate::run 也必须硬失败且不得误删！
     let unrelated_err = sqlx::query(
@@ -710,8 +824,12 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         .unwrap();
 
     // 场景 B：真实中断 0023 的 CREATE INDEX CONCURRENTLY（持 ROW EXCLUSIVE 锁：与 Phase 1 兼容，
-    // 但在 Phase 2 等待写事务结束处确定性阻塞，cancel 后留下精确定义匹配且 indisvalid = false 的真实遗留索引）。
+    // 但在 Phase 2 等待写事务结束处确定性阻塞，断言 pg_blocking_pids 命中 blocker_pid 后 cancel）。
     let mut blocker_tx = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker_tx)
+        .await
+        .unwrap();
     sqlx::query("LOCK TABLE public.map_markers IN ROW EXCLUSIVE MODE")
         .execute(&mut *blocker_tx)
         .await
@@ -732,7 +850,7 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         let _ = sqlx::Connection::close(build_conn).await;
         res
     });
-    // 等待 Phase 1 写完目录项（indisvalid = false）且构建会话进入等待锁状态后取消。
+    // 等待 Phase 1 写完目录项（indisvalid = false）且构建会话确实被 blocker_pid 阻塞后再取消。
     let mut ready_to_cancel = false;
     for _ in 0..100 {
         ready_to_cancel = sqlx::query_scalar(
@@ -743,12 +861,10 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
                 WHERE n.nspname = 'public'
                   AND c.relname = 'idx_map_markers_active_location_geom_gist'
                   AND NOT i.indisvalid
-            ) AND EXISTS(
-                SELECT 1 FROM pg_stat_activity
-                WHERE pid = $1 AND wait_event IS NOT NULL
-            )",
+            ) AND ($2 = ANY(pg_blocking_pids($1)))",
         )
         .bind(build_pid)
+        .bind(blocker_pid)
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -759,7 +875,7 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     }
     assert!(
         ready_to_cancel,
-        "并发建索引应在 Phase 2 进入等锁状态后再取消，确保命中真实中断路径"
+        "并发建索引应在 Phase 2 被 blocker_pid({blocker_pid}) 确定性阻塞后再取消"
     );
     let _: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
         .bind(build_pid)
@@ -842,7 +958,8 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     sqlx::raw_sql(m43_sql).execute(&pool).await.unwrap();
     migrate::verify_applied(&pool).await.unwrap();
 
-    // 场景 E（P2-4）：会话开启 quote_all_identifiers = on 时，verify_applied 与 migrate::run 均不得误报定义不符。
+    // 场景 E（P2）：在独立 0013 数据库上以 quote_all_identifiers = on 会话从 0013 完整升级到 0044 并通过 verify_applied（覆盖 0016 与 migrate.rs）。
+    let quoted_temp = TempDatabase::create().await;
     let quoted_pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(2)
         .after_connect(|conn, _| {
@@ -853,12 +970,14 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
                 Ok(())
             })
         })
-        .connect(temp.url())
+        .connect(quoted_temp.url())
         .await
         .unwrap();
-    migrate::verify_applied(&quoted_pool).await.unwrap();
+    up_to_13.run(&quoted_pool).await.unwrap();
     migrate::run(&quoted_pool).await.unwrap();
+    migrate::verify_applied(&quoted_pool).await.unwrap();
     quoted_pool.close().await;
+    drop(quoted_temp);
     pool.close().await;
 
     let pool = temp.connect_pool().await;
@@ -951,6 +1070,41 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         .expect("应能通过生产 pending_edit_proposals 查询解码尾部 NULL 提案");
     assert_eq!(repaired_trailing_prop.categories.len(), 4);
     assert_eq!(repaired_trailing_prop.venue_type, None);
+
+    // 验证 0-based 数组在 0021 规范化后可被生产 Vec<String> 查询正常解码。
+    let repaired_zero_based_marker = repo
+        .find_by_id(zero_based_marker_id)
+        .await
+        .unwrap()
+        .expect("应能通过生产查询解码规范化后的 0-based 点位");
+    assert_eq!(
+        repaired_zero_based_marker.categories,
+        vec!["baby_room".to_string(), "friendly_clinic".to_string()]
+    );
+    let repaired_zero_based_prop = pending_edits
+        .iter()
+        .find(|p| p.id == zero_based_proposal_id)
+        .expect("应能通过生产查询解码规范化后的 0-based 提案");
+    assert_eq!(
+        repaired_zero_based_prop.categories,
+        vec!["baby_room".to_string(), "friendly_clinic".to_string()]
+    );
+
+    // 验证 Read Committed 并发编辑交错中，0021 绝未覆盖在线已提交的新类别与新 venue_type。
+    let live_edited_marker = repo
+        .find_by_id(race_repair_marker_id)
+        .await
+        .unwrap()
+        .expect("应能读取并发写入后的点位");
+    assert_eq!(
+        live_edited_marker.categories,
+        vec![
+            "accessible_toilet".to_string(),
+            "friendly_clinic".to_string()
+        ],
+        "0021 绝不得用锁前计算的旧修复结果覆盖并发在线写入的合法类别"
+    );
+    assert_eq!(live_edited_marker.venue_type.as_deref(), Some("park"));
 
     let exact_reviewed_at: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("SELECT reviewed_at FROM map_markers WHERE id = $1")
@@ -1237,6 +1391,41 @@ async fn search_handles_secondary_categories_hours_note_and_pages_past_200_stale
     let hits = parse_json(&body);
     assert_eq!(hits.as_array().unwrap().len(), 1);
     assert_eq!(hits[0]["id"], json!(fresh_id));
+
+    // 显式导入 id = 0 的有效译文也必须能被首页无下界游标检索命中。
+    let zero_tr_marker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.21, 121.21, 'accessible_toilet', ARRAY['accessible_toilet'], '零号译文源点',
+            true, true, 'APPROVED', 'tester', true, 0, now(), now())
+         RETURNING id",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let zero_tr_hash = source_hash_components("zh", Some("零号译文源点"), None);
+    sqlx::query(
+        "INSERT INTO map_marker_translations (id, marker_id, language, title, source_hash, origin, updated_at)
+         VALUES (0, $1, 'en', 'zero-id-translation-needle', $2, 'MANUAL', now())",
+    )
+    .bind(zero_tr_marker_id)
+    .bind(zero_tr_hash)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (status, _, body) = env
+        .send_raw(
+            Method::GET,
+            "/api/markers/search?q=zero-id-translation-needle&lang=en",
+            None,
+            vec![],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let zero_hits = parse_json(&body);
+    assert_eq!(zero_hits.as_array().unwrap().len(), 1);
+    assert_eq!(zero_hits[0]["id"], json!(zero_tr_marker_id));
 }
 
 #[tokio::test]
@@ -1298,6 +1487,18 @@ async fn nearby_duplicates_sets_no_store_and_handles_legacy_categories_and_wrapp
         "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
             review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
          VALUES (0.0, 100000000000000.25, 'accessible_toilet', ARRAY['accessible_toilet'], '超大经度含小数点',
+            true, true, 'APPROVED', 'dup-owner', $1, true, 0, now(), now())
+         RETURNING id",
+    )
+    .bind(&owner_public_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let legacy_pow53_lng_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (0.0, 9007199254740992.0, 'accessible_toilet', ARRAY['accessible_toilet'], '2的53次方经度点',
             true, true, 'APPROVED', 'dup-owner', $1, true, 0, now(), now())
          RETURNING id",
     )
@@ -1500,6 +1701,27 @@ async fn nearby_duplicates_sets_no_store_and_handles_legacy_categories_and_wrapp
         .expect("超大经度 100000000000000.25 必须在 (0, -79.75) 50m 内精确命中");
     assert!(huge_item["lat"].as_f64().unwrap().abs() < 1e-6);
     assert!((huge_item["lng"].as_f64().unwrap() + 79.75).abs() < 1e-6);
+
+    // 2^53 = 9007199254740992 精确模 360 等于 32°（绝非 float8::numeric 15 位舍入后的 30°）。
+    let (status, _, body) = env
+        .send_raw(
+            Method::GET,
+            "/api/markers/nearby-duplicates?lat=0.0&lng=32.0&radius=50",
+            None,
+            vec![],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let pow53_hits = parse_json(&body);
+    let pow53_item = pow53_hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == legacy_pow53_lng_id)
+        .expect("2^53 经度必须在 (0, 32) 50m 内精确命中");
+    assert!(pow53_item["lat"].as_f64().unwrap().abs() < 1e-6);
+    assert!((pow53_item["lng"].as_f64().unwrap() - 32.0).abs() < 1e-6);
 }
 
 #[tokio::test]
@@ -2251,36 +2473,6 @@ async fn ugc_rate_limits_handle_concurrent_idempotent_retries_expose_retry_after
             RateLimitOutcome::Limited { .. }
         ),
         "窗口 1 末端的去重键必须随窗口 1 一同过期，不得在窗口 2 满额后继续放行"
-    );
-
-    // 5b. 临近过期（PTTL 接近/等于 0ms）时占满最后一槽，绝不得将已满计数器续期成一整轮 60s 窗口。
-    let near_expiry_ns = format!("lycoris:test:rl:pttl-zero:{}", Uuid::new_v4().simple());
-    let long_limiter = RegisterRateLimiter::new(
-        redis.clone(),
-        near_expiry_ns.clone(),
-        2,
-        std::time::Duration::from_secs(60),
-        std::time::Duration::from_secs(2),
-    );
-    assert_eq!(
-        long_limiter
-            .try_acquire_subject_idempotent("subj-z", "req-z1")
-            .await,
-        RateLimitOutcome::Allowed
-    );
-    let z_count_key = format!("{near_expiry_ns}:subj-z");
-    // 将计数器过期时间压缩到 1ms，立即占用最后一槽，验证计数器绝不会被续期为 60s。
-    let _: i64 = redis.pexpire(&z_count_key, 1, None).await.unwrap();
-    assert_eq!(
-        long_limiter
-            .try_acquire_subject_idempotent("subj-z", "req-z2")
-            .await,
-        RateLimitOutcome::Allowed
-    );
-    let z_pttl_after: i64 = redis.pttl(&z_count_key).await.unwrap();
-    assert!(
-        z_pttl_after <= 50,
-        "临近过期的计数器绝不得被续期为一整轮 60s（实测 PTTL={z_pttl_after}ms）"
     );
 
     // 6. 断点续传 start：无锁预检命中过期回执，但加锁前该回执被并发清理时，必须补做 Redis 限流校验，绝不无配额建单。
