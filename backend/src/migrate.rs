@@ -315,6 +315,43 @@ async fn validate_history_before_recovery(
     Ok(applied.into_keys().collect())
 }
 
+/// 在只读校验事务内固定 deparser 展示参数：`quote_all_identifiers = off`，并动态纳入
+/// `pg_trgm` / `postgis` 扩展实际安装所在的 schema（兼容托管库将扩展安装在 `extensions` 等非 `public`
+/// schema 的布局），确保 `pg_get_indexdef` 输出规范化的 `gin_trgm_ops` 与几何类型。
+async fn pin_canonical_deparser_settings(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), MigrationError> {
+    sqlx::query("SET LOCAL quote_all_identifiers = off")
+        .execute(&mut **tx)
+        .await?;
+    let ext_schemas: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT n.nspname::text
+         FROM pg_catalog.pg_extension e
+         JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+         WHERE e.extname IN ('pg_trgm', 'postgis')
+           AND n.nspname NOT IN ('public', 'pg_catalog')
+         ORDER BY n.nspname::text",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut search_path = Vec::with_capacity(ext_schemas.len() + 2);
+    search_path.push("public".to_string());
+    search_path.extend(ext_schemas);
+    search_path.push("pg_catalog".to_string());
+    sqlx::query(
+        "SELECT pg_catalog.set_config(
+            'search_path',
+            (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(s), ', ' ORDER BY ord)
+             FROM unnest($1::text[]) WITH ORDINALITY AS t(s, ord)),
+            true
+        )",
+    )
+    .bind(&search_path)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// 在已持有迁移锁且历史校验干净的前提下，安全恢复未记录成功的托管并发索引迁移：
 /// - 同名索引表名/唯一性/完整定义与预期不一致（无论 valid 或 invalid）：硬失败，绝不误删无关索引；
 /// - 精确匹配预期定义且 `indisvalid = false`（中断遗留）：`DROP INDEX CONCURRENTLY` 后交由 `MIGRATOR.run` 重建；
@@ -329,13 +366,7 @@ async fn recover_managed_concurrent_indexes(
         }
         let existing: Option<(String, bool, bool, bool, String)> = {
             let mut tx = connection.begin().await?;
-            // 固定 deparser 展示参数，避免会话开启 quote_all_identifiers=on 或自定义 search_path 导致误报定义不符。
-            sqlx::query("SET LOCAL quote_all_identifiers = off")
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("SET LOCAL search_path = public, pg_catalog")
-                .execute(&mut *tx)
-                .await?;
+            pin_canonical_deparser_settings(&mut tx).await?;
             let row = sqlx::query_as(
                 "SELECT t.relname::text, i.indisunique, i.indisvalid, i.indisready, pg_get_indexdef(i.indexrelid)
                  FROM pg_index i
@@ -437,12 +468,7 @@ async fn verify_managed_indexes_valid_in_tx(
     if managed_names.is_empty() {
         return Ok(());
     }
-    sqlx::query("SET LOCAL quote_all_identifiers = off")
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query("SET LOCAL search_path = public, pg_catalog")
-        .execute(&mut **tx)
-        .await?;
+    pin_canonical_deparser_settings(tx).await?;
     let rows: Vec<ManagedIndexState> = sqlx::query_as(
         "SELECT t.name, idx.table_name, idx.indisunique, idx.indisvalid, idx.indisready, idx.indexdef
          FROM unnest($1::text[]) AS t(name)

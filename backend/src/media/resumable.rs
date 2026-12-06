@@ -317,23 +317,33 @@ async fn start(
 
     // Run bounded opportunistic expiry & stale-receipt cleanup ONLY after a new upload actually commits,
     // so rejected requests (429/409) and replays never execute global cleanup writes.
-    if let Err(error) = sqlx::query(
-        "WITH expired AS (
-            UPDATE marker_image_uploads
-            SET status='EXPIRED', staged_bytes=''::bytea
-            WHERE upload_id IN (
-                SELECT upload_id FROM marker_image_uploads
-                WHERE status='UPLOADING' AND expires_at <= now()
-                ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
-            )
-            RETURNING upload_id
+    // Expire parents and delete their chunks in two separate statements within one transaction so the
+    // DELETE takes a fresh Read Committed snapshot while still holding the parent row locks, catching
+    // any chunk committed right before parent lock acquisition.
+    let expire_result: std::result::Result<(), sqlx::Error> = async {
+        let mut cleanup_tx = state.db.begin().await?;
+        let expired_ids: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE marker_image_uploads
+             SET status='EXPIRED', staged_bytes=''::bytea
+             WHERE upload_id IN (
+                 SELECT upload_id FROM marker_image_uploads
+                 WHERE status='UPLOADING' AND expires_at <= now()
+                 ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
+             )
+             RETURNING upload_id",
         )
-        DELETE FROM marker_image_upload_chunks
-        WHERE upload_id IN (SELECT upload_id FROM expired)",
-    )
-    .execute(&state.db)
-    .await
-    {
+        .fetch_all(&mut *cleanup_tx)
+        .await?;
+        if !expired_ids.is_empty() {
+            sqlx::query("DELETE FROM marker_image_upload_chunks WHERE upload_id = ANY($1)")
+                .bind(&expired_ids)
+                .execute(&mut *cleanup_tx)
+                .await?;
+        }
+        cleanup_tx.commit().await
+    }
+    .await;
+    if let Err(error) = expire_result {
         tracing::warn!(code = ?error.as_database_error().and_then(|e| e.code()), "opportunistic upload expiry failed");
     }
     if let Err(error) = sqlx::query(

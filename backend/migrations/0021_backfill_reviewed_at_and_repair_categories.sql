@@ -6,7 +6,9 @@
 --   2. 先在批内 `SELECT m.id, m.category, m.categories, m.venue_type ... FOR UPDATE` 锁定目标行并直接投影最新已提交字段
 --      （Read Committed 下 EvalPlanQual 会基于最新已提交版本重评谓词，并发在线写入已修正的行会自动跳过，
 --      仍需修复的行也会基于其最新已提交字段计算清洗结果，绝不覆盖并发写入）；
---      清洗统一规范化为一维、1-based、无 NULL、1..4 项数组并同步校正 `venue_type`；
+--      清洗统一规范化为一维、1-based、无 NULL、1..4 项数组：若重排后首位长度超过 `category varchar(64)` 上限
+--      （例如 `[0:1]={<65字符>, baby_room}`），保留锁定行的主类别 `l.category` 作为首位，避免触发器赋值溢出，
+--      并同步校正 `venue_type`；
 --   3. 再回填 `map_markers.reviewed_at`：所有审计表子查询均以 `marker_id = m.id` 命中 `moderation_events_marker_idx`，
 --      并覆盖旧 0013 经管理员直编或审批编辑提案首次/再次通过点位的历史场景。
 DO $$
@@ -42,14 +44,13 @@ BEGIN
                 l.id,
                 l.venue_type AS locked_venue_type,
                 CASE
-                    WHEN cardinality(non_null.arr) = 0 THEN ARRAY[l.category::text]
-                    WHEN cardinality(non_null.arr) > 4
+                    WHEN cardinality(safe_primary.arr) > 4
                         AND l.venue_type IS NOT NULL
-                        AND 'accessible_toilet' = ANY(non_null.arr)
-                        AND NOT ('accessible_toilet' = ANY(non_null.arr[1:4]))
-                    THEN non_null.arr[1:3] || ARRAY['accessible_toilet'::text]
-                    WHEN cardinality(non_null.arr) > 4 THEN non_null.arr[1:4]
-                    ELSE non_null.arr
+                        AND 'accessible_toilet' = ANY(safe_primary.arr)
+                        AND NOT ('accessible_toilet' = ANY(safe_primary.arr[1:4]))
+                    THEN safe_primary.arr[1:3] || ARRAY['accessible_toilet'::text]
+                    WHEN cardinality(safe_primary.arr) > 4 THEN safe_primary.arr[1:4]
+                    ELSE safe_primary.arr
                 END AS repaired_categories
             FROM locked l
             CROSS JOIN LATERAL (
@@ -59,6 +60,14 @@ BEGIN
                 ) AS arr
                 FROM unnest(l.categories) WITH ORDINALITY AS u(elem, ord)
             ) non_null
+            CROSS JOIN LATERAL (
+                SELECT CASE
+                    WHEN cardinality(non_null.arr) = 0 THEN ARRAY[l.category::text]
+                    WHEN char_length(non_null.arr[1]) > 64
+                        THEN ARRAY[l.category::text] || array_remove(non_null.arr, l.category::text)
+                    ELSE non_null.arr
+                END AS arr
+            ) safe_primary
         ),
         updated AS (
             UPDATE public.map_markers m
@@ -110,14 +119,13 @@ BEGIN
                 l.id,
                 l.venue_type AS locked_venue_type,
                 CASE
-                    WHEN cardinality(non_null.arr) = 0 THEN ARRAY[l.category::text]
-                    WHEN cardinality(non_null.arr) > 4
+                    WHEN cardinality(safe_primary.arr) > 4
                         AND l.venue_type IS NOT NULL
-                        AND 'accessible_toilet' = ANY(non_null.arr)
-                        AND NOT ('accessible_toilet' = ANY(non_null.arr[1:4]))
-                    THEN non_null.arr[1:3] || ARRAY['accessible_toilet'::text]
-                    WHEN cardinality(non_null.arr) > 4 THEN non_null.arr[1:4]
-                    ELSE non_null.arr
+                        AND 'accessible_toilet' = ANY(safe_primary.arr)
+                        AND NOT ('accessible_toilet' = ANY(safe_primary.arr[1:4]))
+                    THEN safe_primary.arr[1:3] || ARRAY['accessible_toilet'::text]
+                    WHEN cardinality(safe_primary.arr) > 4 THEN safe_primary.arr[1:4]
+                    ELSE safe_primary.arr
                 END AS repaired_categories
             FROM locked l
             CROSS JOIN LATERAL (
@@ -127,6 +135,14 @@ BEGIN
                 ) AS arr
                 FROM unnest(l.categories) WITH ORDINALITY AS u(elem, ord)
             ) non_null
+            CROSS JOIN LATERAL (
+                SELECT CASE
+                    WHEN cardinality(non_null.arr) = 0 THEN ARRAY[l.category::text]
+                    WHEN char_length(non_null.arr[1]) > 64
+                        THEN ARRAY[l.category::text] || array_remove(non_null.arr, l.category::text)
+                    ELSE non_null.arr
+                END AS arr
+            ) safe_primary
         ),
         updated AS (
             UPDATE public.marker_edit_proposals p

@@ -403,7 +403,7 @@ async fn migration_0014_0015_validated_constraints_and_real_analyzed_query_plans
         "find_nearby_duplicates.sql 应分别命中地理 GiST 与用户索引:\n{dup_text}"
     );
 
-    // 3. 已验证 CHECK 约束拦截非法新写入。
+    // 3. 已验证 CHECK 约束拦截非法新写入（精确断言 SQLSTATE 23514 与约束名，隔离旧触发器避免误报）。
     let bad_status = sqlx::query(
         "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
             review_status, username, last_edited_by_owner, version, created_at, updated_at)
@@ -411,17 +411,33 @@ async fn migration_0014_0015_validated_constraints_and_real_analyzed_query_plans
             true, true, 'BOGUS', 'tester', true, 0, now(), now())",
     )
     .execute(&pool)
-    .await;
-    assert!(bad_status.is_err(), "非法 review_status 必须被 CHECK 拒绝");
+    .await
+    .unwrap_err();
+    let bad_status_db = bad_status.as_database_error().unwrap();
+    assert_eq!(bad_status_db.code().as_deref(), Some("23514"));
+    assert_eq!(
+        bad_status_db.constraint(),
+        Some("ck_map_markers_review_status")
+    );
 
     let bad_event = sqlx::query(
         "INSERT INTO moderation_events (actor_public_id, actor_username, action, target_kind, target_id)
          VALUES ('u1', 'admin', 'edit', 'bogus_kind', 1)",
     )
     .execute(&pool)
-    .await;
-    assert!(bad_event.is_err(), "非法 target_kind 必须被 CHECK 拒绝");
+    .await
+    .unwrap_err();
+    let bad_event_db = bad_event.as_database_error().unwrap();
+    assert_eq!(bad_event_db.code().as_deref(), Some("23514"));
+    assert_eq!(
+        bad_event_db.constraint(),
+        Some("ck_moderation_events_target_kind")
+    );
 
+    let sample_marker_id: i64 = sqlx::query_scalar("SELECT id FROM map_markers LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     for (label, expr) in [
         ("含 NULL 类别", "ARRAY['baby_room', NULL]::text[]"),
         (
@@ -430,17 +446,70 @@ async fn migration_0014_0015_validated_constraints_and_real_analyzed_query_plans
         ),
         ("二维数组", "ARRAY[['baby_room']]::text[]"),
     ] {
-        let sql = format!(
+        // 仅在回滚事务内临时关闭同步主类别触发器，确保二维数组等场景不会因触发器读
+        // NEW.categories[1] -> NULL 触发 23502 而掩盖真正的 23514 CHECK 约束。
+        let mut marker_tx = pool.begin().await.unwrap();
+        sqlx::query("ALTER TABLE public.map_markers DISABLE TRIGGER marker_primary_category")
+            .execute(&mut *marker_tx)
+            .await
+            .unwrap();
+        let marker_sql = format!(
             "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
                 review_status, username, last_edited_by_owner, version, created_at, updated_at)
              VALUES (31.2, 121.4, 'baby_room', {expr}, 'bad-cat',
                 true, true, 'APPROVED', 'tester', true, 0, now(), now())"
         );
-        let res = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await;
-        assert!(
-            res.is_err(),
-            "{label} 必须被 ck_map_markers_categories_bounds 拒绝"
+        let marker_err = sqlx::query(sqlx::AssertSqlSafe(marker_sql))
+            .execute(&mut *marker_tx)
+            .await
+            .expect_err(&format!(
+                "map_markers {label} 必须被 ck_map_markers_categories_bounds 拒绝"
+            ));
+        let marker_db_err = marker_err.as_database_error().unwrap();
+        assert_eq!(
+            marker_db_err.code().as_deref(),
+            Some("23514"),
+            "map_markers {label} 应返回 23514 check_violation，实际: {marker_db_err}"
         );
+        assert_eq!(
+            marker_db_err.constraint(),
+            Some("ck_map_markers_categories_bounds"),
+            "map_markers {label} 应命中 ck_map_markers_categories_bounds"
+        );
+        marker_tx.rollback().await.unwrap();
+
+        let mut prop_tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "ALTER TABLE public.marker_edit_proposals DISABLE TRIGGER proposal_primary_category",
+        )
+        .execute(&mut *prop_tx)
+        .await
+        .unwrap();
+        let prop_sql = format!(
+            "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title,
+                category, categories, title, is_public, is_active, status, proposer_username,
+                proposer_is_owner, created_at)
+             VALUES ({sample_marker_id}, 31.2, 121.4, 'sample', 'baby_room', {expr}, 'bad-prop-cat',
+                true, true, 'PENDING', 'tester', true, now())"
+        );
+        let prop_err = sqlx::query(sqlx::AssertSqlSafe(prop_sql))
+            .execute(&mut *prop_tx)
+            .await
+            .expect_err(&format!(
+                "marker_edit_proposals {label} 必须被 ck_marker_edit_proposals_categories_bounds 拒绝"
+            ));
+        let prop_db_err = prop_err.as_database_error().unwrap();
+        assert_eq!(
+            prop_db_err.code().as_deref(),
+            Some("23514"),
+            "marker_edit_proposals {label} 应返回 23514 check_violation，实际: {prop_db_err}"
+        );
+        assert_eq!(
+            prop_db_err.constraint(),
+            Some("ck_marker_edit_proposals_categories_bounds"),
+            "marker_edit_proposals {label} 应命中 ck_marker_edit_proposals_categories_bounds"
+        );
+        prop_tx.rollback().await.unwrap();
     }
 
     pool.close().await;
@@ -581,6 +650,37 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     )
     .bind(zero_based_marker_id)
     .bind(&owner_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // P2 合法 0013 `[0:1]={<65字符>, baby_room}`：旧触发器取 index 1('baby_room') 写入 varchar(64)，
+    // 0021 重排为 1-based 时不得把 65 字符元素提升到首位触发 varchar(64) 溢出，必须保留主类别 'baby_room'。
+    let long_cat_65 = "x".repeat(65);
+    let overflow_zero_based_lit = format!("[0:1]={{{long_cat_65},baby_room}}");
+    let overflow_zero_based_marker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.23185, 121.47185, 'baby_room', $2::text[],
+            '0013零下界65字符点', true, true, 'APPROVED', 'legacy-u', $1, true, 1, now() - interval '2 days', now() - interval '1 day')
+         RETURNING id",
+    )
+    .bind(&owner_str)
+    .bind(&overflow_zero_based_lit)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let overflow_zero_based_proposal_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.23185, 121.47185, '0013零下界65字符点', 'baby_room', $3::text[],
+            '0013零下界65字符提案', true, true, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(overflow_zero_based_marker_id)
+    .bind(&owner_str)
+    .bind(&overflow_zero_based_lit)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -978,6 +1078,47 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     migrate::verify_applied(&quoted_pool).await.unwrap();
     quoted_pool.close().await;
     drop(quoted_temp);
+
+    // 场景 F（P2）：当 pg_trgm 预先安装在非 public 的 extensions schema 时，
+    // 使用 search_path = public, extensions 执行迁移、Window-B 恢复及默认 search_path 启动校验均必须通过。
+    let ext_temp = TempDatabase::create().await;
+    let ext_default_pool = ext_temp.connect_pool().await;
+    sqlx::query("CREATE SCHEMA extensions")
+        .execute(&ext_default_pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE EXTENSION pg_trgm SCHEMA extensions")
+        .execute(&ext_default_pool)
+        .await
+        .unwrap();
+    up_to_13.run(&ext_default_pool).await.unwrap();
+    let ext_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET search_path = public, extensions")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(ext_temp.url())
+        .await
+        .unwrap();
+    migrate::run(&ext_pool).await.unwrap();
+    migrate::verify_applied(&ext_pool).await.unwrap();
+    // 模拟 0026（使用 extensions.gin_trgm_ops）Window-B 中断：索引已 VALID 但历史行缺失，验证恢复逻辑同样解析 extensions schema。
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 26")
+        .execute(&ext_pool)
+        .await
+        .unwrap();
+    migrate::run(&ext_pool).await.unwrap();
+    migrate::verify_applied(&ext_pool).await.unwrap();
+    // 应用连接即使使用默认 search_path（未显式包含 extensions），启动校验仍必须通过。
+    migrate::verify_applied(&ext_default_pool).await.unwrap();
+    ext_pool.close().await;
+    ext_default_pool.close().await;
+    drop(ext_temp);
     pool.close().await;
 
     let pool = temp.connect_pool().await;
@@ -1088,6 +1229,27 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     assert_eq!(
         repaired_zero_based_prop.categories,
         vec!["baby_room".to_string(), "friendly_clinic".to_string()]
+    );
+
+    // 验证 `[0:1]={<65字符>, baby_room}` 升级不溢出且保留 'baby_room' 为主类别。
+    let repaired_overflow_marker = repo
+        .find_by_id(overflow_zero_based_marker_id)
+        .await
+        .unwrap()
+        .expect("应能通过生产查询解码规范化后的 65 字符零下界点位");
+    assert_eq!(repaired_overflow_marker.category, "baby_room");
+    assert_eq!(
+        repaired_overflow_marker.categories,
+        vec!["baby_room".to_string(), long_cat_65.clone()]
+    );
+    let repaired_overflow_prop = pending_edits
+        .iter()
+        .find(|p| p.id == overflow_zero_based_proposal_id)
+        .expect("应能通过生产查询解码规范化后的 65 字符零下界提案");
+    assert_eq!(repaired_overflow_prop.category, "baby_room");
+    assert_eq!(
+        repaired_overflow_prop.categories,
+        vec!["baby_room".to_string(), long_cat_65]
     );
 
     // 验证 Read Committed 并发编辑交错中，0021 绝未覆盖在线已提交的新类别与新 venue_type。
@@ -1722,6 +1884,76 @@ async fn nearby_duplicates_sets_no_store_and_handles_legacy_categories_and_wrapp
         .expect("2^53 经度必须在 (0, 32) 50m 内精确命中");
     assert!(pow53_item["lat"].as_f64().unwrap().abs() < 1e-6);
     assert!((pow53_item["lng"].as_f64().unwrap() - 32.0).abs() < 1e-6);
+
+    // 直接断言 reduce_degrees_360 的 Sterbenz 循环路径（>= 2^63）与非有限值处理，
+    // 并验证 2^63 历史经度点位端到端精确约简到 (0, 8)。
+    let red_pos_pow63: Option<f64> = sqlx::query_scalar(
+        "SELECT public.reduce_degrees_360(9223372036854775808.0::double precision)",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(red_pos_pow63, Some(8.0), "2^63 模 360 应精确等于 8.0");
+    let red_neg_pow63: Option<f64> = sqlx::query_scalar(
+        "SELECT public.reduce_degrees_360(-9223372036854775808.0::double precision)",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(red_neg_pow63, Some(-8.0), "-2^63 模 360 应精确等于 -8.0");
+    let red_f64_max: Option<f64> = sqlx::query_scalar(
+        "SELECT public.reduce_degrees_360(1.7976931348623157e308::double precision)",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let max_val = red_f64_max.expect("f64::MAX 应返回有限约简角度");
+    assert!(
+        max_val.is_finite() && max_val > -360.0 && max_val < 360.0,
+        "f64::MAX 约简结果应落在 (-360, 360)，实际: {max_val}"
+    );
+    for non_finite in [
+        "'Infinity'::double precision",
+        "'-Infinity'::double precision",
+        "'NaN'::double precision",
+    ] {
+        let sql = format!("SELECT public.reduce_degrees_360({non_finite})");
+        let res: Option<f64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(res, None, "{non_finite} 应返回 NULL");
+    }
+    let legacy_pow63_lng_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (0.0, 9223372036854775808.0, 'accessible_toilet', ARRAY['accessible_toilet'], '2的63次方经度点',
+            true, true, 'APPROVED', 'dup-owner', $1, true, 0, now(), now())
+         RETURNING id",
+    )
+    .bind(&owner_public_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let (status, _, body) = env
+        .send_raw(
+            Method::GET,
+            "/api/markers/nearby-duplicates?lat=0.0&lng=8.0&radius=50",
+            None,
+            vec![],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let pow63_hits = parse_json(&body);
+    let pow63_item = pow63_hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == legacy_pow63_lng_id)
+        .expect("2^63 经度必须在 (0, 8) 50m 内精确命中");
+    assert!(pow63_item["lat"].as_f64().unwrap().abs() < 1e-6);
+    assert!((pow63_item["lng"].as_f64().unwrap() - 8.0).abs() < 1e-6);
 }
 
 #[tokio::test]
@@ -2182,7 +2414,7 @@ async fn resumable_upload_uses_chunk_table_supports_legacy_flag_and_cleans_on_co
     sqlx::query(
         "INSERT INTO marker_image_uploads
             (upload_id, owner_public_id, marker_id, client_request_id, total_bytes, sha256, received_bytes, staged_bytes, status, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, 0, ''::bytea, 'UPLOADING', now() - interval '1 hour')",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, ''::bytea, 'UPLOADING', now() - interval '1 hour')",
     )
     .bind(stale_upload_id)
     .bind(qowner_uuid)
@@ -2190,6 +2422,16 @@ async fn resumable_upload_uses_chunk_table_supports_legacy_flag_and_cleans_on_co
     .bind(Uuid::new_v4())
     .bind(png.len() as i32)
     .bind(sha256_hex(&png))
+    .bind(262_144_i32)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO marker_image_upload_chunks (upload_id, chunk_offset, chunk_bytes)
+         VALUES ($1, 0, $2)",
+    )
+    .bind(stale_upload_id)
+    .bind(&png[..262_144])
     .execute(&env.pool)
     .await
     .unwrap();
@@ -2221,6 +2463,35 @@ async fn resumable_upload_uses_chunk_table_supports_legacy_flag_and_cleans_on_co
         stale_status, "UPLOADING",
         "被拒绝的 start 请求不得触发全局过期清理"
     );
+
+    // 当合法新上传提交时，两语句同事务过期清理必须标记 EXPIRED 并清除该过期上传的全部 chunks。
+    let (status, _, _) = env
+        .send_json(
+            Method::POST,
+            &format!("/api/markers/{marker_id}/image-uploads"),
+            json!({
+                "clientRequestId": Uuid::new_v4().to_string(),
+                "totalBytes": png.len(),
+                "sha256": sha256_hex(&png),
+            }),
+            Some(&token),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let expired_status: String =
+        sqlx::query_scalar("SELECT status FROM marker_image_uploads WHERE upload_id = $1")
+            .bind(stale_upload_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let expired_chunks: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM marker_image_upload_chunks WHERE upload_id = $1")
+            .bind(stale_upload_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(expired_status, "EXPIRED");
+    assert_eq!(expired_chunks, 0, "过期清理必须在同事务内删除关联分片");
 }
 
 #[tokio::test]
