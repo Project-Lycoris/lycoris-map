@@ -5,7 +5,8 @@ SELECT
     p.base_marker_version, p.base_content, p.created_at,
     m.version AS "current_marker_version!",
     coalesce(
-        p.base_marker_version IS NOT NULL
+        upper(m.review_status COLLATE "C") <> 'REJECTED'
+        AND p.base_marker_version IS NOT NULL
         AND (
             p.base_marker_version = m.version
             OR p.base_content = jsonb_build_object(

@@ -172,3 +172,44 @@ it('sends reason, changes, and expectedVersion bodies only when supplied', async
         ],
     ])
 })
+
+it('parses repaired legacy edit proposals with imported markerId 0 and unknown secondary categories without breaking the queue', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+        json([
+            {
+                id: 0,
+                markerId: 0,
+                markerTitle: 'Imported zero-id legacy place',
+                lat: 31.23185,
+                lng: 121.47185,
+                category: 'baby_room',
+                categories: ['baby_room', 'x'.repeat(65)],
+                openingHoursNote: null,
+                venueType: null,
+                title: '0013零下界65字符提案',
+                description: null,
+                language: 'zh',
+                isPublic: true,
+                isActive: true,
+                openTimeStart: null,
+                openTimeEnd: null,
+                proposerUsername: 'legacy-u',
+                proposerPublicId: 'u-legacy',
+                proposerIsOwner: true,
+                status: 'PENDING',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 1,
+                baseContentCurrent: true,
+                createdAt: '2026-10-18T06:50:15Z',
+                proposerSubmissionStats: { approved: 0, rejected: 0, pending: 1 },
+            },
+        ]),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    const edits = await api.readEdits(new AbortController().signal)
+    expect(edits).toHaveLength(1)
+    expect(edits[0]!.id).toBe(0)
+    expect(edits[0]!.markerId).toBe(0)
+    expect(edits[0]!.category).toBe('baby_room')
+    expect(edits[0]!.categories).toEqual(['baby_room', 'self_definition'])
+})

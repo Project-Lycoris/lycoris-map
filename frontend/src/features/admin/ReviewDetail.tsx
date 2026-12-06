@@ -34,6 +34,7 @@ export function ReviewDetail({
     onOverlayChange,
     rejectRequest = 0,
     editRequest = 0,
+    verifying = false,
 }: {
     item: ReviewItem | null
     onApprove: (item: ReviewItem) => void
@@ -46,6 +47,7 @@ export function ReviewDetail({
     onOverlayChange?: (open: boolean) => void
     rejectRequest?: number
     editRequest?: number
+    verifying?: boolean
 }) {
     if (!item) return <aside className="review-detail review-detail-empty" aria-label="Details" />
     return (
@@ -58,6 +60,7 @@ export function ReviewDetail({
             onOverlayChange={onOverlayChange}
             rejectRequest={rejectRequest}
             editRequest={editRequest}
+            verifying={verifying}
         />
     )
 }
@@ -70,6 +73,7 @@ function DetailBody({
     onOverlayChange,
     rejectRequest,
     editRequest,
+    verifying,
 }: {
     item: ReviewItem
     onApprove: (item: ReviewItem) => void
@@ -82,6 +86,7 @@ function DetailBody({
     onOverlayChange: ((open: boolean) => void) | undefined
     rejectRequest: number
     editRequest: number
+    verifying: boolean
 }) {
     const ui = useAdminUi(),
         work = useAdminWork()
@@ -96,9 +101,10 @@ function DetailBody({
                 signal,
             ),
     })
-    const stale = item.kind === 'edit' && isEditProposalStale(item.edit, current.data?.version)
+    const stale = item.kind === 'edit' && !verifying && isEditProposalStale(item.edit, current.data)
     const title = item.kind === 'edit' ? (current.data?.title ?? item.title) : item.title
-    const approveDisabled = item.kind === 'edit' && (stale || current.isPending || current.isError)
+    const approveDisabled =
+        item.kind === 'edit' && (verifying || stale || current.isPending || current.isError)
     const [rejecting, setRejecting] = useState(false)
     const [editing, setEditing] = useState(false)
     const rejectTrigger = useRef<HTMLButtonElement>(null)

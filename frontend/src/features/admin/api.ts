@@ -4,13 +4,15 @@ import { request } from '@/shared/api/transport'
 import {
     markerListSchema,
     markerSchema,
-    markerCategorySchema,
+    markerCategoryReadSchema,
     venueTypeReadSchema,
     reviewStatusSchema,
 } from '@/shared/api/markers'
 import { markerTextSchema, type MarkerText } from '@/shared/api/markerWrites'
 import type { Language } from '@/shared/i18n'
-const id = z.number().int().positive().safe()
+// Match `markerSchema.id` (Rust `i64` safe integers), allowing explicitly imported ID `0`
+// while still rejecting unsafe integers (> Number.MAX_SAFE_INTEGER).
+const id = z.number().int().safe()
 const user = z.object({
     id,
     publicId: z.string(),
@@ -48,8 +50,8 @@ export const editSchema = z.object({
     markerTitle: z.string(),
     lat: z.number(),
     lng: z.number(),
-    category: markerCategorySchema,
-    categories: z.array(markerCategorySchema).optional(),
+    category: markerCategoryReadSchema,
+    categories: z.array(markerCategoryReadSchema).optional(),
     openingHoursNote: z.string().nullable().optional(),
     venueType: venueTypeReadSchema,
     title: z.string(),

@@ -12,6 +12,12 @@ import { MARKER_CATEGORIES } from '@/shared/query/keys'
 const safeInteger = z.number().int().safe()
 
 export const markerCategorySchema = z.enum(MARKER_CATEGORIES)
+// Read legacy or future category strings without failing the entire list parse.
+export const markerCategoryReadSchema = z
+    .string()
+    .transform(
+        (value) => markerCategorySchema.safeParse(value.trim().toLowerCase()).data ?? 'self_definition',
+    )
 
 export const venueTypeSchema = z.enum([
     'metro',

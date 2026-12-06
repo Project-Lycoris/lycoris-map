@@ -903,6 +903,77 @@ it('allows approving and bulk-approving an edit proposal after a photo-only vers
     expect(screen.getByText(/Skipped 1/)).toBeInTheDocument()
 })
 
+it('refetches the snapshot verdict when a second photo bumps the detail version between list and detail reads', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits)
+        .mockResolvedValueOnce([
+            editProposal({
+                id: 50,
+                markerId: 9,
+                markerTitle: 'Second photo bump place',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 2,
+                baseContentCurrent: true,
+            }),
+        ])
+        .mockResolvedValue([
+            editProposal({
+                id: 50,
+                markerId: 9,
+                markerTitle: 'Second photo bump place',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 3,
+                baseContentCurrent: true,
+            }),
+        ])
+    vi.mocked(privatePlaces.readAccountPlace).mockResolvedValue(
+        syntheticPlace({ id: 9, title: 'Place 9', version: 3, reviewStatus: 'APPROVED' }),
+    )
+    vi.mocked(api.batchModerate).mockResolvedValue({
+        results: [{ kind: 'edit', id: 50, ok: true }],
+    })
+    mount('/admin?item=edit-50')
+    await screen.findByRole('heading', { name: 'Place 9' })
+    await waitFor(() => expect(api.readEdits).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+    expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeEnabled()
+    expect(screen.queryByText('Out of date')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Second photo bump place' }))
+    const bulk = screen.getByRole('region', { name: 'Bulk actions' })
+    vi.useFakeTimers()
+    fireEvent.click(within(bulk).getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.batchModerate).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.batchModerate).mock.calls[0]![0]).toEqual([
+        { kind: 'edit', id: 50, decision: 'approve' },
+    ])
+})
+
+it('disables approval and keeps rejection available when the underlying marker is REJECTED', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits).mockResolvedValue([
+        editProposal({
+            id: 51,
+            markerId: 9,
+            markerTitle: 'Rejected marker place',
+            baseMarkerVersion: 1,
+            currentMarkerVersion: 2,
+            baseContentCurrent: false,
+        }),
+    ])
+    vi.mocked(privatePlaces.readAccountPlace).mockResolvedValue(
+        syntheticPlace({ id: 9, title: 'Rejected place', version: 2, reviewStatus: 'REJECTED' }),
+    )
+    mount('/admin?item=edit-51')
+    await screen.findByRole('heading', { name: 'Rejected place' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled())
+    expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Reject' })).toBeEnabled()
+})
+
 it('translates stored shortcut reasons in the moderation timeline', async () => {
     vi.mocked(api.readPendingMarkers).mockResolvedValue([])
     vi.mocked(api.readEdits).mockResolvedValue([editProposal()])

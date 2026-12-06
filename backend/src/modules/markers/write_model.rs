@@ -217,7 +217,7 @@ impl From<PendingEditProposalRow> for EditProposalDto {
             marker_title: row.marker_title,
             lat: row.marker_lat,
             lng: row.marker_lng,
-            category: row.category,
+            category: super::localization::normalize_category_read(&row.category),
             title: row.title,
             description: row.description,
             language: row.language,
@@ -226,7 +226,11 @@ impl From<PendingEditProposalRow> for EditProposalDto {
             open_time_start: row.open_time_start,
             open_time_end: row.open_time_end,
             venue_type: row.venue_type,
-            categories: row.categories,
+            categories: row
+                .categories
+                .iter()
+                .map(|value| super::localization::normalize_category_read(value))
+                .collect(),
             opening_hours_note: row.opening_hours_note,
             proposer_username: row.proposer_username,
             proposer_public_id: row.proposer_public_id,
@@ -249,7 +253,7 @@ impl From<EditProposalRow> for EditProposalDto {
             marker_title: row.marker_title,
             lat: row.marker_lat,
             lng: row.marker_lng,
-            category: row.category,
+            category: super::localization::normalize_category_read(&row.category),
             title: row.title,
             description: row.description,
             language: row.language,
@@ -258,7 +262,11 @@ impl From<EditProposalRow> for EditProposalDto {
             open_time_start: row.open_time_start,
             open_time_end: row.open_time_end,
             venue_type: row.venue_type,
-            categories: row.categories,
+            categories: row
+                .categories
+                .iter()
+                .map(|value| super::localization::normalize_category_read(value))
+                .collect(),
             opening_hours_note: row.opening_hours_note,
             proposer_username: row.proposer_username,
             proposer_public_id: row.proposer_public_id,

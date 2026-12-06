@@ -23,7 +23,9 @@ use lycoris_backend::modules::markers::cache::MarkerCache;
 use lycoris_backend::modules::markers::localization::source_hash_components;
 use lycoris_backend::modules::markers::repository::MarkerRepository;
 use lycoris_backend::modules::markers::write::MarkerWriteService;
-use lycoris_backend::modules::markers::write_model::{Actor, MarkerUpdateRequest, WriteError};
+use lycoris_backend::modules::markers::write_model::{
+    Actor, EditProposalDto, MarkerUpdateRequest, WriteError,
+};
 use lycoris_backend::ratelimit::{RateLimitOutcome, RegisterRateLimiter, request_id_key};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1667,6 +1669,14 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         repaired_overflow_prop.categories,
         vec!["baby_room".to_string(), long_cat_65]
     );
+    // 验证管理端 EditProposalDto 同样按 normalize_category_read 规范化历史 65 字符次分类，
+    // 防止前端 4 值枚举解析因单条历史提案而拒绝整个待审队列。
+    let overflow_prop_dto = EditProposalDto::from(repaired_overflow_prop.clone());
+    assert_eq!(overflow_prop_dto.category, "baby_room");
+    assert_eq!(
+        overflow_prop_dto.categories,
+        vec!["baby_room".to_string(), "self_definition".to_string()]
+    );
 
     // 验证 0021 修复 marker_id 类别时已同步更新匹配旧快照的 PENDING 提案 base_content：
     // 模拟仅改照片递增 marker_id.version 后，原匹配的提案（自身也曾有 5 项分类并已被步骤 1 修复为 4 项）
@@ -1731,9 +1741,18 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         "0013升级后照片改版本仍可审批"
     );
 
-    // 场景 G（P1）：0021 崩溃重试回归——步骤 2（点位修复 + 暂存表写入）提交后、步骤 3（同步提案基线）
-    // 遭遇提案行锁超时（55P03）中断；释放阻塞锁并重跑 migrate::run 后，暂存表被完整消费并删除，
-    // 照片递增 version 后该提案依然标记 base_content_current=true 且审批通过。
+    // 场景 G（P1/P2/P3）：0021 多页中断重试 + 中断窗口防裁剪误审批回归——
+    // 1) 为 retry_marker_id（5 分类 v1）插入 1,001 条匹配基线的 PENDING 提案，
+    //    同时为 retry_trunc_marker_id（5 分类 v2）插入一条 v1 4 分类过期提案（Case B）；
+    // 2) 锁住第 1,001 条提案并给 0021 设置短 lock_timeout：
+    //    - 步骤 1.5 在修改任何点位前已置空 Case B 过期提案的 base_content；
+    //    - 步骤 2 修复两条点位并持久化暂存表；
+    //    - 步骤 3 第 1 页（1,000 条）提交并持久化 last_proposal_id = 第 1,000 条提案 ID；
+    //    - 步骤 3 第 2 页在第 1,001 条提案的 FOR UPDATE 上命中 55P03 中断；
+    // 3) 在中断窗口内（重跑迁移前）尝试审批 Case B 过期提案（模拟在线 0013 实例）必须立刻返回 409 Conflict，
+    //    同时验证游标表已持久化第 1 页游标、第 1 条已更新而第 1,001 条尚未更新；
+    // 4) 释放阻塞锁并重跑 migrate::run 后，两张暂存表均被清理，照片递增 version 后第 1,001 条仍标记
+    //    base_content_current=true 且审批通过；此外驳回点位后其待审编辑提案必须标记 base_content_current=false。
     let retry_temp = TempDatabase::create().await;
     let retry_pool = retry_temp.connect_pool().await;
     up_to_13.run(&retry_pool).await.unwrap();
@@ -1766,26 +1785,75 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         "deactivated": false,
         "last_deactivated_version": 0,
     });
-    let retry_prop_id: i64 = sqlx::query_scalar(
+    let retry_prop_ids: Vec<i64> = sqlx::query_scalar(
         "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
             is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
-         VALUES ($1, 31.24, 121.48, '0021重试点位', 'accessible_toilet', ARRAY['accessible_toilet', 'baby_room'],
-            '0021中断重试后仍可审批', true, true, 1, $3, 'PENDING', 'legacy-u', $2, true, now())
+         SELECT $1, 31.24, 121.48, '0021重试点位', 'accessible_toilet', ARRAY['accessible_toilet', 'baby_room'],
+            '0021分页重试提案-' || g::text, true, true, 1, $3, 'PENDING', 'legacy-u', $2, true, now()
+         FROM generate_series(1, 1001) AS g
          RETURNING id",
     )
     .bind(retry_marker_id)
     .bind(&owner_str)
     .bind(&retry_base_content)
+    .fetch_all(&retry_pool)
+    .await
+    .unwrap();
+    assert_eq!(retry_prop_ids.len(), 1001);
+    let retry_prop_first = retry_prop_ids[0];
+    let retry_prop_1000 = retry_prop_ids[999];
+    let retry_prop_1001 = retry_prop_ids[1000];
+
+    let retry_trunc_marker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.241, 121.481, 'accessible_toilet',
+            ARRAY['accessible_toilet','baby_room','friendly_clinic','self_definition','extra_v2_window'],
+            '0021中断窗口防洗白点', true, true, 'APPROVED', 'legacy-u', $1, true, 2, now() - interval '2 days', now() - interval '1 day')
+         RETURNING id",
+    )
+    .bind(&owner_str)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
+    let retry_trunc_v1_base = json!({
+        "category": "accessible_toilet",
+        "categories": ["accessible_toilet", "baby_room", "friendly_clinic", "self_definition"],
+        "opening_hours_note": Value::Null,
+        "title": "0021中断窗口防洗白点",
+        "description": Value::Null,
+        "source_language": "zh",
+        "lat": format!("{:016x}", 31.241_f64.to_bits()),
+        "lng": format!("{:016x}", 121.481_f64.to_bits()),
+        "is_public": true,
+        "is_active": true,
+        "open_time_start": Value::Null,
+        "open_time_end": Value::Null,
+        "venue_type": Value::Null,
+        "deactivated": false,
+        "last_deactivated_version": 0,
+    });
+    let retry_trunc_prop_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.241, 121.481, '0021中断窗口防洗白点', 'accessible_toilet', ARRAY['accessible_toilet'],
+            '中断窗口内不得误审批', true, true, 1, $3, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(retry_trunc_marker_id)
+    .bind(&owner_str)
+    .bind(&retry_trunc_v1_base)
     .fetch_one(&retry_pool)
     .await
     .unwrap();
     up_to_20.run(&retry_pool).await.unwrap();
 
-    // 锁住提案行并给 0021 设置短 lock_timeout：步骤 2（点位修复与暂存）会成功提交，步骤 3 命中 55P03 中断。
+    // 锁住第 1,001 条提案并给 0021 设置短 lock_timeout：
+    // 步骤 1.5、步骤 2 与步骤 3 第 1 页（1,000 条）均成功提交，步骤 3 第 2 页在第 1,001 条上命中 55P03 中断。
     let mut prop_blocker = retry_pool.begin().await.unwrap();
     let _: i64 =
         sqlx::query_scalar("SELECT id FROM marker_edit_proposals WHERE id = $1 FOR UPDATE")
-            .bind(retry_prop_id)
+            .bind(retry_prop_1001)
             .fetch_one(&mut *prop_blocker)
             .await
             .unwrap();
@@ -1803,7 +1871,7 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     let m21_err = sqlx::raw_sql(m21_sql)
         .execute(&mut m21_conn)
         .await
-        .expect_err("步骤 3 在提案被锁定时应触发 55P03 中断");
+        .expect_err("步骤 3 第 2 页在提案 #1001 被锁定时应触发 55P03 中断");
     assert_eq!(
         m21_err
             .as_database_error()
@@ -1814,45 +1882,68 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     );
     let _ = sqlx::Connection::close(m21_conn).await;
 
-    // 中断当下：点位已被步骤 2 修复为 4 项且暂存表持久化保留映射，提案基线尚未更新（仍是 5 项）。
-    let mid_cats: Vec<String> =
-        sqlx::query_scalar("SELECT categories FROM map_markers WHERE id = $1")
-            .bind(retry_marker_id)
+    // 中断窗口内（尚未重跑迁移）：
+    // 1) 在线 0013 实例尝试审批已被步骤 2 裁剪点位的 Case B 过期提案，必须立刻返回 409 Conflict！
+    let retry_write = MarkerWriteService::new(
+        retry_pool.clone(),
+        MarkerCache::new(connect_redis().await, false, unique_cache_namespace()),
+    );
+    let mid_window_approve = retry_write
+        .approve_edit_proposal(&check_admin, retry_trunc_prop_id)
+        .await;
+    assert!(
+        matches!(mid_window_approve, Err(WriteError::Conflict(_))),
+        "步骤 2 提交后的中断窗口内，Case B 过期提案也必须立刻拒绝审批（409），实际: {mid_window_approve:?}"
+    );
+    // 2) 游标表已持久记录第 1 页游标 = 第 1,000 条提案 ID；第 1 条已同步为 4 项，第 1,001 条仍为 5 项。
+    let persisted_cursor: Option<i64> =
+        sqlx::query_scalar("SELECT last_proposal_id FROM public._lycoris_0021_cursor WHERE id = 1")
             .fetch_one(&retry_pool)
             .await
             .unwrap();
-    assert_eq!(mid_cats.len(), 4);
-    let staged_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public._lycoris_0021_marker_repairs WHERE marker_id = $1)",
-    )
-    .bind(retry_marker_id)
-    .fetch_one(&retry_pool)
-    .await
-    .unwrap();
-    assert!(
-        staged_exists,
-        "步骤 2 提交后中断时，修复映射必须持久留在 _lycoris_0021_marker_repairs 中等待重试"
+    assert_eq!(
+        persisted_cursor,
+        Some(retry_prop_1000),
+        "第 1 页提交后必须在 _lycoris_0021_cursor 持久保存第 1,000 条提案 ID 游标"
     );
-    let mid_prop_base_len: i32 = sqlx::query_scalar(
+    let first_prop_base_len: i32 = sqlx::query_scalar(
         "SELECT jsonb_array_length(base_content->'categories') FROM marker_edit_proposals WHERE id = $1",
     )
-    .bind(retry_prop_id)
+    .bind(retry_prop_first)
     .fetch_one(&retry_pool)
     .await
     .unwrap();
-    assert_eq!(mid_prop_base_len, 5);
+    assert_eq!(first_prop_base_len, 4);
+    let last_prop_base_len: i32 = sqlx::query_scalar(
+        "SELECT jsonb_array_length(base_content->'categories') FROM marker_edit_proposals WHERE id = $1",
+    )
+    .bind(retry_prop_1001)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
+    assert_eq!(last_prop_base_len, 5);
 
-    // 释放阻塞锁后重跑 migrate::run：必须恢复消费暂存表、清理暂存表，且照片递增版本后仍可审批通过。
+    // 释放阻塞锁后重跑 migrate::run：从持久化游标续跑处理第 1,001 条并清理两张内部暂存表。
     prop_blocker.rollback().await.unwrap();
     migrate::run(&retry_pool).await.unwrap();
     migrate::verify_applied(&retry_pool).await.unwrap();
     let staging_dropped: bool = sqlx::query_scalar(
-        "SELECT pg_catalog.to_regclass('public._lycoris_0021_marker_repairs') IS NULL",
+        "SELECT pg_catalog.to_regclass('public._lycoris_0021_marker_repairs') IS NULL
+            AND pg_catalog.to_regclass('public._lycoris_0021_cursor') IS NULL",
     )
     .fetch_one(&retry_pool)
     .await
     .unwrap();
-    assert!(staging_dropped, "0021 完成后必须清理暂存表");
+    assert!(staging_dropped, "0021 完成后必须清理暂存表与游标表");
+    let final_1001_base_len: i32 = sqlx::query_scalar(
+        "SELECT jsonb_array_length(base_content->'categories') FROM marker_edit_proposals WHERE id = $1",
+    )
+    .bind(retry_prop_1001)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
+    assert_eq!(final_1001_base_len, 4);
+
     sqlx::query(
         "UPDATE map_markers SET mark_image = '/uploads/markers/retry_photo.jpg', version = version + 1 WHERE id = $1",
     )
@@ -1860,25 +1951,43 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .execute(&retry_pool)
     .await
     .unwrap();
-    let retry_write = MarkerWriteService::new(
-        retry_pool.clone(),
-        MarkerCache::new(connect_redis().await, false, unique_cache_namespace()),
-    );
     let retry_pending = retry_write
         .pending_edit_proposals(&check_admin)
         .await
         .unwrap();
     let retry_row = retry_pending
         .iter()
-        .find(|p| p.id == retry_prop_id)
-        .expect("重试后应查到待审提案");
+        .find(|p| p.id == retry_prop_1001)
+        .expect("重试后应查到第 1,001 条待审提案");
     assert!(retry_row.base_content_current);
     assert_eq!(retry_row.current_marker_version, 2);
     let retry_approved = retry_write
-        .approve_edit_proposal(&check_admin, retry_prop_id)
+        .approve_edit_proposal(&check_admin, retry_prop_1001)
         .await
-        .expect("0021 中断重试后必须完整同步提案基线，照片改版本后仍可审批通过");
-    assert_eq!(retry_approved.title, "0021中断重试后仍可审批");
+        .expect("0021 从持久化游标续跑后必须同步第 1,001 条基线，照片改版本后仍可审批通过");
+    assert_eq!(retry_approved.title, "0021分页重试提案-1001");
+
+    // 驳回底层点位后（即便内容字段未改、base_content 仍相等），pending_edit_proposals 必须标记
+    // base_content_current=false（禁止审批，保留驳回入口）。
+    sqlx::query(
+        "UPDATE map_markers SET review_status = 'REJECTED', version = version + 1 WHERE id = $1",
+    )
+    .bind(retry_marker_id)
+    .execute(&retry_pool)
+    .await
+    .unwrap();
+    let after_reject_pending = retry_write
+        .pending_edit_proposals(&check_admin)
+        .await
+        .unwrap();
+    let rejected_marker_prop = after_reject_pending
+        .iter()
+        .find(|p| p.id == retry_prop_first)
+        .expect("驳回点位后待审提案仍需留在列表以便管理员驳回");
+    assert!(
+        !rejected_marker_prop.base_content_current,
+        "底层点位已 REJECTED 时，待审编辑提案必须标记 base_content_current=false"
+    );
     retry_pool.close().await;
     drop(retry_temp);
 
