@@ -569,3 +569,50 @@ it('allows reapproving a rejected marker in All Places without offering Reject a
     )
     vi.useRealTimers()
 })
+
+it('keeps All Places approve/reject disabled after a failed 409 conflict refresh until a newer version loads', async () => {
+    vi.mocked(api.searchMarkers)
+        .mockResolvedValueOnce(
+            page([
+                adminMarker({
+                    id: 2,
+                    title: 'Cached v1',
+                    version: 1,
+                    reviewStatus: 'PENDING',
+                }),
+            ]),
+        )
+        .mockRejectedValueOnce(new Error('search refresh failed'))
+        .mockResolvedValue(
+            page([
+                adminMarker({
+                    id: 2,
+                    title: 'Refreshed v2',
+                    version: 2,
+                    reviewStatus: 'PENDING',
+                }),
+            ]),
+        )
+    vi.mocked(api.moderate)
+        .mockRejectedValueOnce(new ApiError(409, 'stale'))
+        .mockResolvedValueOnce(undefined)
+    mount('/admin/all?markerId=2')
+    await screen.findByRole('heading', { name: 'Cached v1' })
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    vi.useRealTimers()
+
+    await screen.findByRole('heading', { name: 'Cached v1' })
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled()
+
+    await act(async () => {
+        await client.invalidateQueries()
+    })
+    await screen.findByRole('heading', { name: 'Refreshed v2' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+})

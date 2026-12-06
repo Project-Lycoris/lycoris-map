@@ -1897,6 +1897,32 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .fetch_one(&retry_pool)
     .await
     .unwrap();
+    // P2-R14：0008 对 base_marker_version <> m.version 的历史导入提案留空 base_content（IS NULL），
+    // 且底层点位类别数组本身合法（version=2）而提案 base_marker_version=3；步骤 1.5 同样必须置空其
+    // base_marker_version，防止后续编辑将点位推到 version=3 后凭版本号相等误审批覆盖新标题。
+    let valid_v2_marker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.242, 121.482, 'baby_room', ARRAY['baby_room'],
+            '合法类别v2点位', true, true, 'APPROVED', 'legacy-u', $1, true, 2, now() - interval '2 days', now() - interval '1 day')
+         RETURNING id",
+    )
+    .bind(&owner_str)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
+    let retry_higher_ver_null_base_prop_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.242, 121.482, '合法类别v2点位', 'baby_room', ARRAY['baby_room'],
+            '0008留空base_content且高基线v3提案', true, true, 3, NULL, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(valid_v2_marker_id)
+    .bind(&owner_str)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
     up_to_20.run(&retry_pool).await.unwrap();
 
     // 锁住第 1,001 条提案并给 0021 设置短 lock_timeout：
@@ -2069,9 +2095,10 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     // 步骤 1.5 已同时置空 base_marker_version 与 base_content，因此该提案必须继续标记
     // base_content_current=false 且审批返回 409，绝不可借版本号巧合覆盖新标题。
     sqlx::query(
-        "UPDATE map_markers SET title = '迁移后管理员新标题', version = version + 1 WHERE id = $1",
+        "UPDATE map_markers SET title = '迁移后管理员新标题', version = version + 1 WHERE id IN ($1, $2)",
     )
     .bind(retry_trunc_marker_id)
+    .bind(valid_v2_marker_id)
     .execute(&retry_pool)
     .await
     .unwrap();
@@ -2079,23 +2106,28 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         .pending_edit_proposals(&check_admin)
         .await
         .unwrap();
-    let higher_ver_row = after_v3_pending
-        .iter()
-        .find(|p| p.id == retry_higher_ver_trunc_prop_id)
-        .expect("应能查到被步骤 1.5 置空的原 v3 提案");
-    assert_eq!(higher_ver_row.base_marker_version, None);
-    assert_eq!(higher_ver_row.current_marker_version, 3);
-    assert!(
-        !higher_ver_row.base_content_current,
-        "点位版本追上原 base_marker_version=3 后，被步骤 1.5 失效的提案仍必须标记 base_content_current=false"
-    );
-    let post_retry_higher_ver = retry_write
-        .approve_edit_proposal(&check_admin, retry_higher_ver_trunc_prop_id)
-        .await;
-    assert!(
-        matches!(post_retry_higher_ver, Err(WriteError::Conflict(_))),
-        "点位版本递增至 3 后，原 base_marker_version=3 > m.version=2 的 Case B 提案仍必须返回 409，实际: {post_retry_higher_ver:?}"
-    );
+    for prop_id in [
+        retry_higher_ver_trunc_prop_id,
+        retry_higher_ver_null_base_prop_id,
+    ] {
+        let row = after_v3_pending
+            .iter()
+            .find(|p| p.id == prop_id)
+            .expect("应能查到被步骤 1.5 置空的原 v3 提案");
+        assert_eq!(row.base_marker_version, None);
+        assert_eq!(row.current_marker_version, 3);
+        assert!(
+            !row.base_content_current,
+            "点位版本追上原 base_marker_version=3 后，被步骤 1.5 失效的提案 {prop_id} 仍必须标记 base_content_current=false"
+        );
+        let res = retry_write
+            .approve_edit_proposal(&check_admin, prop_id)
+            .await;
+        assert!(
+            matches!(res, Err(WriteError::Conflict(_))),
+            "点位版本递增至 3 后，原 base_marker_version=3 提案 {prop_id} 仍必须返回 409，实际: {res:?}"
+        );
+    }
     let retry_approved = retry_write
         .approve_edit_proposal(&check_admin, retry_prop_1001)
         .await

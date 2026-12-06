@@ -121,10 +121,15 @@ export function AllPlaces() {
     const visible = useMemo(() => items.filter((item) => !removed.has(item.id)), [items, removed])
     const rawMarkerId = params.get('markerId')
     const parsedMarkerId =
-        rawMarkerId != null && /^-?(?:0|[1-9]\d*)$/.test(rawMarkerId) ? Number(rawMarkerId) : NaN
+        rawMarkerId != null && /^(?:0|-?[1-9]\d*)$/.test(rawMarkerId) ? Number(rawMarkerId) : NaN
     const selectedId = Number.isSafeInteger(parsedMarkerId) ? parsedMarkerId : null
     const selected = visible.find((item) => item.id === selectedId) ?? null
     const totalPages = Math.max(1, query.data?.totalPages ?? 1)
+    const [conflictedVersions, setConflictedVersions] = useState<Map<number, number>>(
+        () => new Map(),
+    )
+    const selectedVersionConflicted =
+        selected != null && (conflictedVersions.get(selected.id) ?? -Infinity) >= selected.version
 
     const restore = useCallback((list: ReviewItem[]) => {
         setRemoved((previous) => {
@@ -142,7 +147,23 @@ export function AllPlaces() {
         [client, work.prefix, work.session.scope, restore],
     )
     const handleConflict = useCallback(
-        () => refreshModeration(client, work.prefix, work.session.scope),
+        (list: ReviewItem[], shouldRefresh: boolean) => {
+            setConflictedVersions((previous) => {
+                let changed = false
+                const next = new Map(previous)
+                for (const item of list) {
+                    if (item.kind !== 'marker') continue
+                    const existing = next.get(item.marker.id)
+                    if (existing === undefined || item.marker.version > existing) {
+                        next.set(item.marker.id, item.marker.version)
+                        changed = true
+                    }
+                }
+                return changed ? next : previous
+            })
+            if (!shouldRefresh) return
+            return refreshModeration(client, work.prefix, work.session.scope)
+        },
         [client, work.prefix, work.session.scope],
     )
     // This view is keyed by account, so the owner is fixed for its lifetime.
@@ -177,6 +198,8 @@ export function AllPlaces() {
         reason?: string,
         expectedVersion?: number,
     ) => {
+        const version = expectedVersion ?? marker.version
+        if ((conflictedVersions.get(marker.id) ?? -Infinity) >= version) return
         const versioned =
             expectedVersion !== undefined ? { ...marker, version: expectedVersion } : marker
         setRemoved((previous) => new Set([...previous, marker.id]))
@@ -344,6 +367,7 @@ export function AllPlaces() {
                             rejecting={rejecting}
                             editing={editing}
                             busy={work.busy || toggling}
+                            versionConflicted={selectedVersionConflicted}
                             onReject={() => setRejecting(true)}
                             onCancelReject={() => setRejecting(false)}
                             onRejectConfirm={(reason, expectedVersion) =>
@@ -399,6 +423,7 @@ function AllPlaceDetail({
     rejecting,
     editing,
     busy,
+    versionConflicted,
     onReject,
     onCancelReject,
     onRejectConfirm,
@@ -412,6 +437,7 @@ function AllPlaceDetail({
     rejecting: boolean
     editing: boolean
     busy: boolean
+    versionConflicted: boolean
     onReject: () => void
     onCancelReject: () => void
     onRejectConfirm: (reason: string, expectedVersion?: number) => void
@@ -487,10 +513,14 @@ function AllPlaceDetail({
             </div>
             <footer className="review-detail-actions">
                 {!marker.deactivated && marker.reviewStatus !== 'APPROVED' && (
-                    <DesignButton onClick={onApprove}>{ui.message('Approve')}</DesignButton>
+                    <DesignButton onClick={onApprove} disabled={versionConflicted}>
+                        {ui.message('Approve')}
+                    </DesignButton>
                 )}
                 {!marker.deactivated && marker.reviewStatus === 'PENDING' && (
-                    <DesignButton onClick={onReject}>{ui.message('Reject')}</DesignButton>
+                    <DesignButton onClick={onReject} disabled={versionConflicted}>
+                        {ui.message('Reject')}
+                    </DesignButton>
                 )}
                 <DesignButton onClick={onEdit} disabled={!!marker.deactivated}>
                     {ui.message('Edit')}

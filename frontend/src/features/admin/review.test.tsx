@@ -1476,6 +1476,115 @@ it('reports unverified edits separately from out-of-date proposals during bulk a
     expect(screen.queryByText(/out-of-date proposals/)).not.toBeInTheDocument()
 })
 
+it('keeps the rejected marker version disabled after a failed 409 conflict refresh until a newer version loads', async () => {
+    vi.mocked(api.readPendingMarkers)
+        .mockResolvedValueOnce([pendingMarker({ id: 1, title: 'Failed refresh v1', version: 1 })])
+        .mockRejectedValueOnce(new Error('refresh failed'))
+        .mockResolvedValue([pendingMarker({ id: 1, title: 'Refreshed v2', version: 2 })])
+    vi.mocked(api.moderate)
+        .mockRejectedValueOnce(new ApiError(409, 'stale'))
+        .mockResolvedValueOnce(undefined)
+    mount()
+    await screen.findByRole('heading', { name: 'Failed refresh v1' })
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    vi.useRealTimers()
+
+    // Cached v1 row is restored after the failed refresh, but all moderation actions stay blocked.
+    await screen.findByRole('heading', { name: 'Failed refresh v1' })
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeDisabled()
+    fireEvent.keyDown(window, { key: 'a' })
+    fireEvent.keyDown(window, { key: 'r' })
+    expect(api.moderate).toHaveBeenCalledTimes(1)
+
+    // Manual Refresh delivers v2, re-enabling actions and submitting expectedVersion: 2.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await screen.findByRole('heading', { name: 'Refreshed v2' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.moderate).toHaveBeenNthCalledWith(
+        2,
+        'markers',
+        1,
+        'approve',
+        'zh',
+        expect.any(AbortSignal),
+        { reason: undefined, expectedVersion: 2 },
+    )
+    vi.useRealTimers()
+})
+
+it('hides Load latest changes in Modify and approve when the 409 refresh fails and retains the rejected version', async () => {
+    vi.mocked(api.readPendingMarkers)
+        .mockResolvedValueOnce([pendingMarker({ id: 1, title: 'Cached v7', version: 7 })])
+        .mockRejectedValueOnce(new Error('refresh failed'))
+        .mockResolvedValue([pendingMarker({ id: 1, title: 'Refreshed v8', version: 8 })])
+    vi.mocked(api.moderate)
+        .mockRejectedValueOnce(new ApiError(409, 'stale'))
+        .mockResolvedValueOnce(undefined)
+    mount()
+    await screen.findByRole('heading', { name: 'Cached v7' })
+    fireEvent.click(screen.getByRole('button', { name: 'Modify and approve' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Approve with changes' }))
+
+    await screen.findByText('The item changed. Review the refreshed list.')
+    expect(screen.getByRole('button', { name: 'Approve with changes' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Load latest changes' })).not.toBeInTheDocument()
+
+    // Once manual Refresh delivers v8, Load latest changes becomes available and updates expectedVersion.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    const reload = await screen.findByRole('button', { name: 'Load latest changes' })
+    fireEvent.click(reload)
+    expect(screen.getByLabelText('Title')).toHaveValue('Refreshed v8')
+    fireEvent.click(screen.getByRole('button', { name: 'Approve with changes' }))
+    await waitFor(() => expect(api.moderate).toHaveBeenCalledTimes(2))
+    expect(api.moderate).toHaveBeenNthCalledWith(
+        2,
+        'markers',
+        1,
+        'approve',
+        'zh',
+        expect.any(AbortSignal),
+        expect.objectContaining({ expectedVersion: 8 }),
+    )
+})
+
+it('classifies permanently stale proposals (null baseMarkerVersion + baseContentCurrent=false) as out of date even when detail fails', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits).mockResolvedValue([
+        editProposal({
+            id: 61,
+            markerId: 9,
+            markerTitle: 'Permanently stale edit',
+            baseMarkerVersion: null,
+            currentMarkerVersion: 3,
+            baseContentCurrent: false,
+        }),
+    ])
+    vi.mocked(privatePlaces.readAccountPlace).mockRejectedValue(new Error('detail unavailable'))
+    mount('/admin?item=edit-61')
+    await screen.findByText('This place is unavailable.')
+    expect(screen.getAllByText('Out of date').length).toBeGreaterThan(0)
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Permanently stale edit' }))
+    const bulk = screen.getByRole('region', { name: 'Bulk actions' })
+    fireEvent.click(within(bulk).getByRole('button', { name: 'Approve' }))
+
+    expect(screen.getByText(/Skipped 1 out-of-date proposals/)).toBeInTheDocument()
+    expect(screen.queryByText(/unverified proposals/)).not.toBeInTheDocument()
+})
+
 it('disables an already-open Modify and approve form if a refresh reports the underlying marker REJECTED', async () => {
     vi.mocked(api.readPendingMarkers).mockResolvedValue([])
     vi.mocked(api.readEdits)

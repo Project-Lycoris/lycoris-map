@@ -12,7 +12,7 @@ import {
 } from '@/shared/api/markerReads'
 import { publicKeys, privateKeys, type Language, type MarkerCategory } from '@/shared/query/keys'
 import { useSession } from '@/features/auth/SessionProvider'
-import { parseAccountMarkerId, readAccountPlace } from '@/shared/api/privatePlaces'
+import { readAccountPlace } from '@/shared/api/privatePlaces'
 import type { LatLng } from '@/features/map/coords'
 import type { MapFocus, MapView } from '@/features/map/viewport'
 import { viewportWindow, type ViewportWindow } from '@/features/map/viewportWindow'
@@ -195,12 +195,7 @@ export function usePlaceBrowse(
         queryFn: ({ signal }) => reads.readSearch(query, language, signal),
     })
     const checkingSession = !!session.store && (session.busy || session.status === 'checking')
-    const id =
-        scope && session.store
-            ? parseAccountMarkerId(rawMarkerId)
-            : parseMarkerId(rawMarkerId)
-    const pendingSignedId =
-        checkingSession && id === null && parseAccountMarkerId(rawMarkerId) !== null
+    const id = parseMarkerId(rawMarkerId)
     const detailQuery = useQuery({
         ...readOptions,
         queryKey: scope
@@ -280,9 +275,9 @@ export function usePlaceBrowse(
     }
     const detailState: PlaceReadState = {
         retryable: id !== null && !unavailable,
-        pending: (id !== null && detailQuery.isPending) || pendingSignedId,
+        pending: id !== null && detailQuery.isPending,
         error:
-            rawMarkerId !== null && id === null && !pendingSignedId
+            rawMarkerId !== null && id === null
                 ? 'This place link is invalid.'
                 : readError(detailQuery.error),
         retry: () => {

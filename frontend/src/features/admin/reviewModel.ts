@@ -84,6 +84,10 @@ export type CurrentMarkerBaseline = {
     reviewStatus?: string | undefined
 }
 
+export function isEditProposalPermanentlyStale(edit: EditProposal): boolean {
+    return edit.baseMarkerVersion == null && edit.baseContentCurrent === false
+}
+
 export function editVerdictMismatch(
     edit: EditProposal,
     currentMarker: CurrentMarkerBaseline | null | undefined,

@@ -130,7 +130,7 @@ export function useUndoQueue({
     language: Language
     onRestore: (items: ReviewItem[]) => void
     onCommit: (items: ReviewItem[]) => Promise<unknown> | void
-    onConflict?: () => Promise<unknown> | void
+    onConflict?: (items: ReviewItem[], shouldRefresh: boolean) => Promise<unknown> | void
 }) {
     const [version, setVersion] = useState(0)
     const entries = useRef<QueueEntry[]>([])
@@ -168,7 +168,7 @@ export function useUndoQueue({
                 bump()
                 if (error instanceof ApiError && error.status === 409 && onConflict) {
                     try {
-                        await onConflict()
+                        await onConflict(entry.items, true)
                     } catch {
                         /* always restore even if the conflict refresh fails */
                     }
@@ -206,7 +206,7 @@ export function useUndoQueue({
                 const failures: string[] = []
                 const okItems: ReviewItem[] = []
                 const failedItems: ReviewItem[] = []
-                let hadConflict = false
+                const conflictItems: ReviewItem[] = []
                 for (let offset = 0; offset < entry.items.length; offset += 50) {
                     const chunk = entry.items.slice(offset, offset + 50)
                     let results: api.BatchResult[]
@@ -231,12 +231,14 @@ export function useUndoQueue({
                         )
                         results = response.results
                     } catch (error) {
-                        if (error instanceof ApiError && error.status === 409) hadConflict = true
+                        if (error instanceof ApiError && error.status === 409)
+                            conflictItems.push(...chunk)
                         failures.push(moderationError(error))
                         failedItems.push(...chunk)
                         continue
                     }
                     const failedKeys = new Set<string>()
+                    const conflictKeys = new Set<string>()
                     for (const result of results) {
                         if (result.ok)
                             okItems.push(
@@ -245,7 +247,8 @@ export function useUndoQueue({
                                 ),
                             )
                         else {
-                            if (result.status === 409) hadConflict = true
+                            if (result.status === 409)
+                                conflictKeys.add(`${result.kind}-${result.id}`)
                             failedKeys.add(`${result.kind}-${result.id}`)
                             failures.push(
                                 result.message ||
@@ -255,6 +258,7 @@ export function useUndoQueue({
                             )
                         }
                     }
+                    conflictItems.push(...chunk.filter((item) => conflictKeys.has(item.key)))
                     failedItems.push(...chunk.filter((item) => failedKeys.has(item.key)))
                 }
                 entry.status = 'done'
@@ -267,15 +271,22 @@ export function useUndoQueue({
                 }
                 bump()
                 if (okItems.length) {
+                    if (conflictItems.length && onConflict) {
+                        try {
+                            await onConflict(conflictItems, false)
+                        } catch {
+                            /* continue committing and restoring */
+                        }
+                    }
                     try {
                         await onCommit(okItems)
                     } catch {
                         /* always restore failed items even if refresh fails */
                     }
                     if (failedItems.length) onRestore(failedItems)
-                } else if (hadConflict && onConflict) {
+                } else if (conflictItems.length && onConflict) {
                     try {
-                        await onConflict()
+                        await onConflict(conflictItems, true)
                     } catch {
                         /* always restore failed items even if conflict refresh fails */
                     }
@@ -289,7 +300,7 @@ export function useUndoQueue({
                 bump()
                 if (error instanceof ApiError && error.status === 409 && onConflict) {
                     try {
-                        await onConflict()
+                        await onConflict(entry.items, true)
                     } catch {
                         /* always restore even if conflict refresh fails */
                     }

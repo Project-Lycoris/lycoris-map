@@ -15,6 +15,7 @@ import {
     editItem,
     editVerdictMismatch,
     imageItem,
+    isEditProposalPermanentlyStale,
     isEditProposalStale,
     itemMatches,
     kindLabel,
@@ -106,15 +107,46 @@ export function ReviewQueue() {
     const [failedDetailVersions, setFailedDetailVersions] = useState<Map<string, number>>(
         () => new Map(),
     )
+    const [conflictedMarkerVersions, setConflictedMarkerVersions] = useState<Map<number, number>>(
+        () => new Map(),
+    )
+    const [conflictedEditVersions, setConflictedEditVersions] = useState<Map<string, number>>(
+        () => new Map(),
+    )
     const refetchingListVersions = useRef<Map<string, number>>(new Map())
     const refetchingDetailVersions = useRef<Map<string, number>>(new Map())
     const staleKeys = new Set<string>()
     const verifyingKeys = new Set<string>()
     const blockedApproveKeys = new Set<string>()
+    const conflictedMarkerKeys = new Set<string>()
     const pendingListRefetches: [string, number][] = []
     const pendingDetailRefetches: [string, number, number][] = []
+    for (const item of all) {
+        if (item.kind === 'marker') {
+            const rejectedVersion = conflictedMarkerVersions.get(item.marker.id)
+            if (rejectedVersion !== undefined && item.marker.version <= rejectedVersion) {
+                conflictedMarkerKeys.add(item.key)
+                blockedApproveKeys.add(item.key)
+            }
+        }
+    }
     editBaselines.forEach((item, index) => {
+        if (isEditProposalPermanentlyStale(item.edit)) {
+            staleKeys.add(item.key)
+            blockedApproveKeys.add(item.key)
+            return
+        }
         const baseline = baselineQueries[index]
+        const rejectedEditVersion = conflictedEditVersions.get(item.key)
+        const observedEditVersion = item.edit.currentMarkerVersion ?? baseline?.data?.version
+        if (
+            rejectedEditVersion !== undefined &&
+            (observedEditVersion === undefined || observedEditVersion <= rejectedEditVersion)
+        ) {
+            verifyingKeys.add(item.key)
+            blockedApproveKeys.add(item.key)
+            return
+        }
         if (!baseline || baseline.isPending || baseline.isError) {
             verifyingKeys.add(item.key)
             blockedApproveKeys.add(item.key)
@@ -256,10 +288,41 @@ export function ReviewQueue() {
         },
         [client, work.prefix, work.session.scope],
     )
-    const handleConflict = useCallback(() => {
-        resetVerdictTrackers()
-        return refreshModeration(client, work.prefix, work.session.scope)
-    }, [client, resetVerdictTrackers, work.prefix, work.session.scope])
+    const handleConflict = useCallback(
+        (items: ReviewItem[], shouldRefresh: boolean) => {
+            setConflictedMarkerVersions((previous) => {
+                let changed = false
+                const next = new Map(previous)
+                for (const item of items) {
+                    if (item.kind !== 'marker') continue
+                    const existing = next.get(item.marker.id)
+                    if (existing === undefined || item.marker.version > existing) {
+                        next.set(item.marker.id, item.marker.version)
+                        changed = true
+                    }
+                }
+                return changed ? next : previous
+            })
+            setConflictedEditVersions((previous) => {
+                let changed = false
+                const next = new Map(previous)
+                for (const item of items) {
+                    if (item.kind !== 'edit') continue
+                    const seenVersion = item.edit.currentMarkerVersion ?? 0
+                    const existing = next.get(item.key)
+                    if (existing === undefined || seenVersion > existing) {
+                        next.set(item.key, seenVersion)
+                        changed = true
+                    }
+                }
+                return changed ? next : previous
+            })
+            resetVerdictTrackers()
+            if (!shouldRefresh) return
+            return refreshModeration(client, work.prefix, work.session.scope)
+        },
+        [client, resetVerdictTrackers, work.prefix, work.session.scope],
+    )
     // This view is keyed by account, so the owner is fixed for its lifetime.
     const owner = useRef(work.session.scope).current
     const undo = useUndoQueue({
@@ -333,6 +396,7 @@ export function ReviewQueue() {
         undo.schedule({ items: [item], decision: 'approve' })
     }
     const reject = (item: ReviewItem, reason: string, expectedVersion?: number) => {
+        if (item.kind === 'marker' && conflictedMarkerKeys.has(item.key)) return
         const versioned =
             item.kind === 'marker' && expectedVersion !== undefined
                 ? { ...item, marker: { ...item.marker, version: expectedVersion } }
@@ -362,7 +426,13 @@ export function ReviewQueue() {
                 ),
             )
         } catch (error) {
-            if (error instanceof ApiError && error.status === 409) await handleConflict()
+            if (error instanceof ApiError && error.status === 409) {
+                const conflictedItem =
+                    item.kind === 'marker' && expectedVersion !== undefined
+                        ? { ...item, marker: { ...item.marker, version: expectedVersion } }
+                        : item
+                await handleConflict([conflictedItem], true)
+            }
             throw error
         }
         removeAndSelectNext([item])
@@ -376,7 +446,7 @@ export function ReviewQueue() {
         const items =
             decision === 'approve'
                 ? selectedItems.filter((item) => !blockedApproveKeys.has(item.key))
-                : selectedItems
+                : selectedItems.filter((item) => !conflictedMarkerKeys.has(item.key))
         const skipped =
             decision === 'approve'
                 ? selectedItems.filter((item) => staleKeys.has(item.key)).length
@@ -386,7 +456,7 @@ export function ReviewQueue() {
                 ? selectedItems.filter(
                       (item) => !staleKeys.has(item.key) && blockedApproveKeys.has(item.key),
                   ).length
-                : 0
+                : selectedItems.length - items.length
         if (items.length) {
             removeAndSelectNext(items)
             undo.schedule({ items, decision, reason, skipped, skippedUnverified, batch: true })
@@ -483,7 +553,8 @@ export function ReviewQueue() {
             }
             if (key === 'r' || key === 'R') {
                 event.preventDefault()
-                setRejectRequest((value) => value + 1)
+                if (!conflictedMarkerKeys.has(selectedItem.key))
+                    setRejectRequest((value) => value + 1)
                 return
             }
             if (key === 'e' || key === 'E') {
@@ -763,6 +834,9 @@ export function ReviewQueue() {
                         rejectRequest={rejectRequest}
                         editRequest={editRequest}
                         verifying={selectedItem ? verifyingKeys.has(selectedItem.key) : false}
+                        versionConflicted={
+                            selectedItem ? conflictedMarkerKeys.has(selectedItem.key) : false
+                        }
                     />
                 </div>
             </div>

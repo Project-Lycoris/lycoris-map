@@ -73,15 +73,26 @@ it('never sends cookies to OptionalUser details', async () => {
         expect.objectContaining({ credentials: 'omit' }),
     )
 })
-it('rejects malformed or unsafe IDs before making a request; blank search makes no request', async () => {
+it('accepts signed safe integer IDs and rejects malformed or unsafe IDs before making a request; blank search makes no request', async () => {
     const fetcher = reply([])
-    for (const id of ['', '0', '-1', '01', '1e2', '1/2', '9007199254740992']) {
+    for (const id of ['', '-0', '01', '-01', '+1', '1e2', '1/2', '9007199254740992', '-9007199254740992']) {
         expect(parseMarkerId(id)).toBeNull()
         await expect(readPublicPlace(id, 'en', new AbortController().signal)).rejects.toThrow()
     }
-    expect(parseMarkerId('9007199254740991')).toBe('9007199254740991')
+    for (const id of ['0', '-7', '9007199254740991', '-9007199254740991']) {
+        expect(parseMarkerId(id)).toBe(id)
+    }
     await expect(readSearch('  ', 'en', new AbortController().signal)).resolves.toEqual([])
     expect(fetcher).not.toHaveBeenCalled()
+
+    const signedFetcher = reply(syntheticPlace({ id: -7, title: 'Imported public negative' }))
+    await expect(
+        readPublicPlace('-7', 'en', new AbortController().signal),
+    ).resolves.toMatchObject({ id: -7 })
+    expect(signedFetcher).toHaveBeenCalledWith(
+        '/api/markers/-7?lang=en',
+        expect.objectContaining({ credentials: 'omit' }),
+    )
 })
 it.each([{ lat: 91 }, { lng: -181 }, { id: 9007199254740992 }, { version: 1.5 }])(
     'rejects invalid DTO values %j at the boundary',

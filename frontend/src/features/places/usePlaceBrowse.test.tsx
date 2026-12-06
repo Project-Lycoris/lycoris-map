@@ -524,3 +524,21 @@ it('loads imported marker ID 0 and negative IDs for authenticated sessions witho
     expect(result.current.detailState.error).toBeNull()
     expect(result.current.selectedId).toBe('-7')
 })
+
+it('loads shared signed marker IDs 0 and -7 for anonymous visitors', async () => {
+    vi.mocked(reads.readPublicPlace).mockImplementation(async (id) =>
+        syntheticPlace({ id: Number(id), title: `Public place ${id}` }),
+    )
+    const { result, rerender } = renderHook(
+        ({ id }: { id: string | null }) => usePlaceBrowse('en', id),
+        { initialProps: { id: '0' as string | null }, wrapper: wrapper() },
+    )
+    await waitFor(() => expect(result.current.detail?.title).toBe('Public place 0'))
+    expect(result.current.detailState.error).toBeNull()
+    expect(reads.readPublicPlace).toHaveBeenCalledWith('0', 'en', expect.any(AbortSignal))
+
+    rerender({ id: '-7' })
+    await waitFor(() => expect(result.current.detail?.title).toBe('Public place -7'))
+    expect(result.current.detailState.error).toBeNull()
+    expect(reads.readPublicPlace).toHaveBeenCalledWith('-7', 'en', expect.any(AbortSignal))
+})

@@ -16,7 +16,13 @@ import { ModerationTimeline } from './ModerationTimeline'
 import { fullTime, relativeTime } from './time'
 import { comparisonRows } from './comparison'
 import { moderationError } from './undoQueue'
-import { isEditProposalStale, itemMarkerId, proposalDraft, type ReviewItem } from './reviewModel'
+import {
+    isEditProposalPermanentlyStale,
+    isEditProposalStale,
+    itemMarkerId,
+    proposalDraft,
+    type ReviewItem,
+} from './reviewModel'
 import { QUICK_REASONS } from './reason'
 
 const quickReasons = [
@@ -36,6 +42,7 @@ export function ReviewDetail({
     rejectRequest = 0,
     editRequest = 0,
     verifying = false,
+    versionConflicted = false,
 }: {
     item: ReviewItem | null
     onApprove: (item: ReviewItem) => void
@@ -49,6 +56,7 @@ export function ReviewDetail({
     rejectRequest?: number
     editRequest?: number
     verifying?: boolean
+    versionConflicted?: boolean
 }) {
     if (!item) return <aside className="review-detail review-detail-empty" aria-label="Details" />
     return (
@@ -62,6 +70,7 @@ export function ReviewDetail({
             rejectRequest={rejectRequest}
             editRequest={editRequest}
             verifying={verifying}
+            versionConflicted={versionConflicted}
         />
     )
 }
@@ -75,6 +84,7 @@ function DetailBody({
     rejectRequest,
     editRequest,
     verifying,
+    versionConflicted,
 }: {
     item: ReviewItem
     onApprove: (item: ReviewItem) => void
@@ -88,6 +98,7 @@ function DetailBody({
     rejectRequest: number
     editRequest: number
     verifying: boolean
+    versionConflicted: boolean
 }) {
     const ui = useAdminUi(),
         work = useAdminWork()
@@ -104,13 +115,15 @@ function DetailBody({
     })
     const stale =
         item.kind === 'edit' &&
-        !verifying &&
-        !current.isPending &&
-        !current.isError &&
-        isEditProposalStale(item.edit, current.data)
+        (isEditProposalPermanentlyStale(item.edit) ||
+            (!verifying &&
+                !current.isPending &&
+                !current.isError &&
+                isEditProposalStale(item.edit, current.data)))
     const title = item.kind === 'edit' ? (current.data?.title ?? item.title) : item.title
     const approveDisabled =
-        item.kind === 'edit' && (verifying || stale || current.isPending || current.isError)
+        versionConflicted ||
+        (item.kind === 'edit' && (verifying || stale || current.isPending || current.isError))
     const [rejecting, setRejecting] = useState(false)
     const [editing, setEditing] = useState(false)
     const rejectTrigger = useRef<HTMLButtonElement>(null)
@@ -174,6 +187,7 @@ function DetailBody({
                 <DesignButton
                     ref={rejectTrigger}
                     onClick={() => setRejecting(true)}
+                    disabled={versionConflicted}
                     aria-keyshortcuts="r"
                     aria-label={ui.message('Reject')}
                 >
@@ -543,13 +557,21 @@ function ApproveWithChanges({
             return proposalDraft(item)
         }),
         [error, setError] = useState(''),
-        [conflicted, setConflicted] = useState(false),
+        [conflictedVersion, setConflictedVersion] = useState<number | null>(null),
+        [conflictedEdit, setConflictedEdit] = useState(false),
         [sending, setSending] = useState(false)
     if (!draft) return null
+    const hasConflict = conflictedVersion !== null || conflictedEdit
+    const canReloadLatest =
+        item.kind === 'marker' &&
+        conflictedVersion !== null &&
+        item.marker.version > conflictedVersion &&
+        !disabled
     const reloadLatest = () => {
-        setBaseVersion(item.kind === 'marker' ? item.marker.version : undefined)
-        setDraft(item.kind === 'marker' ? draftFromMarker(item.marker) : proposalDraft(item))
-        setConflicted(false)
+        if (!canReloadLatest || item.kind !== 'marker') return
+        setBaseVersion(item.marker.version)
+        setDraft(draftFromMarker(item.marker))
+        setConflictedVersion(null)
         setError('')
     }
     return (
@@ -558,7 +580,7 @@ function ApproveWithChanges({
             <form
                 onSubmit={(event) => {
                     event.preventDefault()
-                    if (disabled || sending || conflicted) return
+                    if (disabled || sending || hasConflict) return
                     const result = markerTextSchema.safeParse(draft)
                     if (!result.success) {
                         setError('Check the title and both opening times.')
@@ -568,8 +590,11 @@ function ApproveWithChanges({
                     setSending(true)
                     submit(result.data, baseVersion)
                         .catch((reason: unknown) => {
-                            if (reason instanceof ApiError && reason.status === 409)
-                                setConflicted(true)
+                            if (reason instanceof ApiError && reason.status === 409) {
+                                if (item.kind === 'marker')
+                                    setConflictedVersion(baseVersion ?? item.marker.version)
+                                else setConflictedEdit(true)
+                            }
                             setError(moderationError(reason))
                         })
                         .finally(() => setSending(false))
@@ -604,10 +629,10 @@ function ApproveWithChanges({
                     </select>
                 </label>
                 <div className="admin-actions">
-                    <DesignButton type="submit" disabled={sending || disabled || conflicted}>
+                    <DesignButton type="submit" disabled={sending || disabled || hasConflict}>
                         {ui.message('Approve with changes')}
                     </DesignButton>
-                    {conflicted && !disabled && (
+                    {canReloadLatest && (
                         <DesignButton onClick={reloadLatest}>
                             {ui.message('Load latest changes')}
                         </DesignButton>
