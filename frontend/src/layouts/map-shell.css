@@ -573,7 +573,9 @@
     position: absolute;
     top: 16px;
     left: calc(var(--shell-nav-w) + 16px);
-    right: 84px;
+    right: auto;
+    width: fit-content;
+    max-width: calc(100% - var(--shell-nav-w) - 100px);
     z-index: var(--z-map-controls);
     display: flex;
     flex-wrap: nowrap;
@@ -587,11 +589,14 @@
 }
 .map-shell[data-mobile='false'][data-has-panel='true'] .map-filter-bar {
     left: calc(var(--shell-nav-w) + var(--shell-panel-w) + 16px);
+    max-width: calc(100% - var(--shell-nav-w) - var(--shell-panel-w) - 100px);
 }
 .map-shell[data-mobile='true'] .map-filter-bar {
     top: 10px;
     left: 12px;
-    right: 12px;
+    right: auto;
+    width: fit-content;
+    max-width: calc(100% - 24px);
     flex-wrap: nowrap;
     overflow-x: auto;
     pointer-events: auto;

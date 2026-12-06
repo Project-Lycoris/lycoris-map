@@ -5,6 +5,11 @@
     flex: 1 1 auto;
     min-height: 0;
 }
+.nearby-title:focus,
+.nearby-category-heading:focus {
+    outline: none;
+    box-shadow: none;
+}
 .nearby-category-heading {
     margin: 0 2px;
     flex: none;
