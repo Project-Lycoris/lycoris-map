@@ -19,8 +19,10 @@ use crate::error::{ApiError, ErrorShape};
 use crate::modules::markers::localization;
 use crate::modules::markers::model::{MarkerDto, Viewer};
 use crate::multipart::{file_field_response, marker_upload_media_error_response, read_file_field};
+use crate::ratelimit::{RateLimitOutcome, RegisterRateLimiter};
 
 const DEFAULT_NEARBY_RADIUS: i32 = 1000;
+const DEFAULT_DUPLICATE_RADIUS: i32 = 50;
 const DEFAULT_NEARBY_CATEGORY: &str = "accessible_toilet";
 const VARY_VALUE: &str = "Accept-Language, X-App-Language";
 
@@ -30,6 +32,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/markers/public", get(list_public))
         .route("/api/markers/search", get(search))
         .route("/api/markers/nearby", get(nearby))
+        .route("/api/markers/nearby-duplicates", get(nearby_duplicates))
         .route("/api/markers/viewport", get(viewport))
         .route("/api/markers/{id}", get(detail))
         .route("/api/markers/{id}/image", post(upload_image))
@@ -52,6 +55,15 @@ struct NearbyQuery {
     lng: Option<f64>,
     radius: Option<i32>,
     category: Option<String>,
+    lang: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NearbyDuplicatesQuery {
+    lat: Option<f64>,
+    lng: Option<f64>,
+    radius: Option<i32>,
+    categories: Option<String>,
     lang: Option<String>,
 }
 
@@ -109,6 +121,39 @@ async fn nearby(
         .as_deref()
         .unwrap_or(DEFAULT_NEARBY_CATEGORY);
     match state.markers.nearby(lat, lng, radius, category, lang).await {
+        Ok(markers) => json_markers(&markers),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn nearby_duplicates(
+    State(state): State<AppState>,
+    user: OptionalUser,
+    headers: HeaderMap,
+    Query(params): Query<NearbyDuplicatesQuery>,
+) -> Response {
+    let lang = localization::for_read(params.lang.as_deref(), &headers);
+    let (Some(lat), Some(lng)) = (params.lat, params.lng) else {
+        return error_response(ApiError::BadRequest("缺少 lat/lng 参数".to_string()));
+    };
+    let radius = params.radius.unwrap_or(DEFAULT_DUPLICATE_RADIUS);
+    let caller_public_id = user
+        .0
+        .as_ref()
+        .filter(|identity| !identity.user.deleted)
+        .map(|identity| identity.user.public_id.to_string());
+    match state
+        .markers
+        .nearby_duplicates(
+            lat,
+            lng,
+            radius,
+            params.categories.as_deref(),
+            caller_public_id.as_deref(),
+            lang,
+        )
+        .await
+    {
         Ok(markers) => json_markers(&markers),
         Err(error) => error_response(error),
     }
@@ -196,6 +241,12 @@ async fn upload_image(
     let lang = localization::for_read(params.lang.as_deref(), &headers);
     let identity = &user.0;
     let public_id = identity.user.public_id.to_string();
+    if !identity.is_admin()
+        && let Some(response) =
+            enforce_ugc_rate_limit(&state.marker_image_rate_limiter, &public_id).await
+    {
+        return response;
+    }
     let viewer = Viewer {
         public_id: Some(public_id.as_str()),
         role: identity.user.role.as_str(),
@@ -242,4 +293,28 @@ pub(super) fn with_vary(response: &mut Response) {
 
 fn error_response(error: ApiError) -> Response {
     error.into_reply(ErrorShape::Text).into_response()
+}
+
+/// UGC 提交限流校验：按账号 `public_id` 计数，超限返回 429 + `Retry-After`，Redis 异常 fail-closed 503。
+pub(crate) async fn enforce_ugc_rate_limit(
+    limiter: &RegisterRateLimiter,
+    subject: &str,
+) -> Option<Response> {
+    match limiter.try_acquire_subject(subject).await {
+        RateLimitOutcome::Allowed => None,
+        RateLimitOutcome::Limited {
+            retry_after_seconds,
+        } => {
+            let mut response =
+                crate::web::text(StatusCode::TOO_MANY_REQUESTS, "提交过于频繁，请稍后再试");
+            if let Ok(value) = HeaderValue::from_str(&retry_after_seconds.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            Some(response)
+        }
+        RateLimitOutcome::Unavailable => Some(crate::web::text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "服务暂时不可用",
+        )),
+    }
 }

@@ -107,10 +107,13 @@ pub async fn proposer_stats(
     if public_ids.is_empty() {
         return Ok(HashMap::new());
     }
+    let mut unique_ids: Vec<String> = public_ids.to_vec();
+    unique_ids.sort();
+    unique_ids.dedup();
     let rows = sqlx::query_file_as!(
         ProposerStatsRow,
         "src/modules/markers/sql/proposer_submission_stats.sql",
-        public_ids,
+        &unique_ids,
     )
     .fetch_all(pool)
     .await?;

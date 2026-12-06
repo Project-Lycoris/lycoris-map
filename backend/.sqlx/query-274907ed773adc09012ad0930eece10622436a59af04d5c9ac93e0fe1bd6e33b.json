@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n    id, version, lat, lng, category, title, description, source_language,\n    is_public, username, user_public_id, client_request_id, is_active,\n    open_time_start, open_time_end, review_status, last_edited_by,\n    last_edited_by_public_id, last_edited_by_owner, mark_image, venue_type, categories, opening_hours_note, deactivated, created_at, updated_at\nFROM map_markers m\nWHERE m.is_public = true\n  AND m.review_status = 'APPROVED'\n  AND m.deactivated = false\n  AND (\n    lower(m.title) LIKE lower('%' || $1 || '%')\n    OR lower(m.description) LIKE lower('%' || $1 || '%')\n    OR lower(m.category) LIKE lower('%' || $1 || '%')\n    OR m.lat::text LIKE '%' || $1 || '%'\n    OR m.lng::text LIKE '%' || $1 || '%'\n  )\nORDER BY m.id ASC\n",
+  "query": "SELECT\n    id, version, lat, lng, category, title, description, source_language,\n    is_public, username, user_public_id, client_request_id, is_active,\n    open_time_start, open_time_end, review_status, last_edited_by,\n    last_edited_by_public_id, last_edited_by_owner, mark_image, venue_type, categories, opening_hours_note, deactivated, created_at, updated_at\nFROM map_markers\nWHERE is_public = true\n  AND review_status = 'APPROVED'\n  AND deactivated = false\n  AND abs(lat - $1) <= $3\n  AND abs(lng - $2) <= $3\nORDER BY id ASC\nLIMIT 200\n",
   "describe": {
     "columns": [
       {
@@ -292,7 +292,9 @@
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Float8",
+        "Float8",
+        "Float8"
       ]
     },
     "nullable": [
@@ -324,5 +326,5 @@
       false
     ]
   },
-  "hash": "fe2a052da28b133e0fab08bbf7ac02b8dbd18782f646c4af5412e9891f6a3b3a"
+  "hash": "274907ed773adc09012ad0930eece10622436a59af04d5c9ac93e0fe1bd6e33b"
 }

@@ -7,7 +7,8 @@ WHERE m.is_public = true
   AND m.deactivated = false
   AND t.language IN ('en', 'zh')
   AND (
-    lower(t.title) LIKE lower('%' || $1 || '%')
-    OR lower(t.description) LIKE lower('%' || $1 || '%')
+    lower(t.title) LIKE $1 ESCAPE '\'
+    OR (t.description IS NOT NULL AND lower(t.description) LIKE $1 ESCAPE '\')
   )
 ORDER BY t.id ASC
+LIMIT 200

@@ -154,6 +154,28 @@ impl MarkerRepository {
         .await
     }
 
+    /// 空间近距重复点位检查（公开已审核 + 可选本人待审）。
+    pub async fn find_nearby_duplicates(
+        &self,
+        lat: f64,
+        lng: f64,
+        radius_meters: f64,
+        categories: Option<&[String]>,
+        caller_public_id: Option<&str>,
+    ) -> Result<Vec<MarkerRow>, sqlx::Error> {
+        sqlx::query_file_as!(
+            MarkerRow,
+            "src/modules/markers/sql/find_nearby_duplicates.sql",
+            lat,
+            lng,
+            radius_meters,
+            categories,
+            caller_public_id
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
     /// 批量加载指定语言的译文，避免 N+1。
     pub async fn load_translations(
         &self,

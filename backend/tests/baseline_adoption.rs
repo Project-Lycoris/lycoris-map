@@ -1169,6 +1169,10 @@ async fn attribution_migration_preserves_existing_long_accounts_and_business_row
         .unwrap();
     let before = snapshot(&pool).await;
     migrate::run(&pool).await.unwrap();
+    // 0012 widens varchar(64) columns to varchar(255); open a fresh pool after DDL so
+    // prepared statements cached before migration do not fail with 0A000.
+    pool.close().await;
+    let pool = temp.connect_pool().await;
     assert_eq!(
         snapshot(&pool).await,
         before,

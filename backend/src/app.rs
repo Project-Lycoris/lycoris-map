@@ -67,6 +67,12 @@ pub struct AppState {
     pub password_change_rate_limiter: RegisterRateLimiter,
     /// 邮箱验证码找回密码的提交，按客户端来源计数。
     pub reset_password_rate_limiter: RegisterRateLimiter,
+    /// UGC 点位创建限流（按登录账号，管理员豁免）。
+    pub marker_create_rate_limiter: RegisterRateLimiter,
+    /// UGC 编辑提案限流（按登录账号，管理员豁免）。
+    pub marker_edit_rate_limiter: RegisterRateLimiter,
+    /// UGC 图片提交/续传建单限流（按登录账号，管理员豁免）。
+    pub marker_image_rate_limiter: RegisterRateLimiter,
     /// 图片存储核心（头像/点位图片共用）。
     pub images: ImageStore,
     /// 媒体业务编排（头像、受控 `/uploads` 读取、点位图片提案）。
@@ -132,6 +138,27 @@ impl AppState {
             RESET_PASSWORD_RATE_LIMIT_WINDOW,
             config.redis_command_timeout,
         );
+        let marker_create_rate_limiter = RegisterRateLimiter::new(
+            redis.clone(),
+            format!("{}:ugc:marker-create", config.rate_limit_namespace),
+            config.ugc_marker_create_rate_limit_max,
+            config.ugc_marker_create_rate_limit_window,
+            config.redis_command_timeout,
+        );
+        let marker_edit_rate_limiter = RegisterRateLimiter::new(
+            redis.clone(),
+            format!("{}:ugc:marker-edit", config.rate_limit_namespace),
+            config.ugc_marker_edit_rate_limit_max,
+            config.ugc_marker_edit_rate_limit_window,
+            config.redis_command_timeout,
+        );
+        let marker_image_rate_limiter = RegisterRateLimiter::new(
+            redis.clone(),
+            format!("{}:ugc:marker-image", config.rate_limit_namespace),
+            config.ugc_marker_image_rate_limit_max,
+            config.ugc_marker_image_rate_limit_window,
+            config.redis_command_timeout,
+        );
         let images = ImageStore::new(&config.upload_dir, config.media_max_concurrency)?;
         let media = MediaService::new(db.clone(), images.clone(), marker_cache);
         Ok(Self {
@@ -147,6 +174,9 @@ impl AppState {
             login_rate_limiter,
             password_change_rate_limiter,
             reset_password_rate_limiter,
+            marker_create_rate_limiter,
+            marker_edit_rate_limiter,
+            marker_image_rate_limiter,
             images,
             media,
         })

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n    id, version, lat, lng, category, title, description, source_language,\n    is_public, username, user_public_id, client_request_id, is_active,\n    open_time_start, open_time_end, review_status, last_edited_by,\n    last_edited_by_public_id, last_edited_by_owner, mark_image, venue_type, categories, opening_hours_note, deactivated, created_at, updated_at\nFROM map_markers\nWHERE is_public = true\n  AND review_status = 'APPROVED'\n  AND deactivated = false\n  AND abs(lat - $1) <= $3\n  AND abs(lng - $2) <= $3\nORDER BY id ASC\n",
+  "query": "SELECT\n    id, version, lat, lng, category, title, description, source_language,\n    is_public, username, user_public_id, client_request_id, is_active,\n    open_time_start, open_time_end, review_status, last_edited_by,\n    last_edited_by_public_id, last_edited_by_owner, mark_image, venue_type, categories, opening_hours_note, deactivated, created_at, updated_at\nFROM map_markers\nWHERE is_public = true\n  AND review_status = 'PENDING'\n  AND deactivated = false\nORDER BY updated_at DESC, id DESC\n",
   "describe": {
     "columns": [
       {
@@ -291,11 +291,7 @@
       }
     ],
     "parameters": {
-      "Left": [
-        "Float8",
-        "Float8",
-        "Float8"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -326,5 +322,5 @@
       false
     ]
   },
-  "hash": "4a2ad6aaecf28709d6469f8625492b8af9ae8376c36adf1b248db90c3eb8b35e"
+  "hash": "43cbc0b40e355f834c68083037c786d3efe682f68cd5b00fafcf9a3d34838ab6"
 }

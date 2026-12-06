@@ -6,4 +6,4 @@ SELECT
 FROM marker_edit_proposals
 WHERE status = 'PENDING'
   AND EXISTS (SELECT 1 FROM map_markers m WHERE m.id = marker_id AND m.deactivated = false)
-ORDER BY created_at DESC
+ORDER BY created_at DESC, id DESC

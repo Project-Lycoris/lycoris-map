@@ -21,7 +21,7 @@ use serde_json::json;
 use crate::app::AppState;
 use crate::auth::{AdminUser, CurrentUser, Identity};
 use crate::error::{ApiError, ErrorShape};
-use crate::modules::markers::http::{json_marker, json_markers};
+use crate::modules::markers::http::{enforce_ugc_rate_limit, json_marker, json_markers};
 use crate::modules::markers::localization;
 use crate::modules::markers::model::{MarkerRow, Viewer};
 use crate::modules::markers::moderation::proposer_stats;
@@ -208,6 +208,29 @@ async fn create(
     MarkerJsonBody(request): MarkerJsonBody<MarkerCreateRequest>,
 ) -> Response {
     let actor = actor_of(&user.0);
+    if !actor.is_admin {
+        let is_replay = match request
+            .client_request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(key) => matches!(
+                state
+                    .markers_write
+                    .has_client_request(&actor.public_id, key)
+                    .await,
+                Ok(true)
+            ),
+            None => false,
+        };
+        if !is_replay
+            && let Some(response) =
+                enforce_ugc_rate_limit(&state.marker_create_rate_limiter, &actor.public_id).await
+        {
+            return response;
+        }
+    }
     let request_language = localization::from_headers(&headers);
     match state
         .markers_write
@@ -232,6 +255,12 @@ async fn update_marker(
     MarkerJsonBody(request): MarkerJsonBody<MarkerUpdateRequest>,
 ) -> Response {
     let actor = actor_of(&user.0);
+    if !actor.is_admin
+        && let Some(response) =
+            enforce_ugc_rate_limit(&state.marker_edit_rate_limiter, &actor.public_id).await
+    {
+        return response;
+    }
     let request_language = localization::from_headers(&headers);
     match state
         .markers_write

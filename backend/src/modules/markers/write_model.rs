@@ -97,6 +97,11 @@ pub struct MarkerCreateRequest {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarkerUpdateRequest {
+    /// 可选坐标修正：必须与 `lng` 成对提供；仅管理员直编与审核附带修改允许。
+    #[serde(default)]
+    pub lat: Option<f64>,
+    #[serde(default)]
+    pub lng: Option<f64>,
     pub category: Option<String>,
     pub categories: Option<Vec<String>>,
     pub opening_hours_note: Option<String>,

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n    t.marker_id, t.language, t.title, t.description, t.source_hash\nFROM map_marker_translations t\nJOIN map_markers m ON m.id = t.marker_id\nWHERE m.is_public = true\n  AND m.review_status = 'APPROVED'\n  AND m.deactivated = false\n  AND t.language IN ('en', 'zh')\n  AND (\n    lower(t.title) LIKE lower('%' || $1 || '%')\n    OR lower(t.description) LIKE lower('%' || $1 || '%')\n  )\nORDER BY t.id ASC\n",
+  "query": "SELECT\n    t.marker_id, t.language, t.title, t.description, t.source_hash\nFROM map_marker_translations t\nJOIN map_markers m ON m.id = t.marker_id\nWHERE m.is_public = true\n  AND m.review_status = 'APPROVED'\n  AND m.deactivated = false\n  AND t.language IN ('en', 'zh')\n  AND (\n    lower(t.title) LIKE $1 ESCAPE '\\'\n    OR (t.description IS NOT NULL AND lower(t.description) LIKE $1 ESCAPE '\\')\n  )\nORDER BY t.id ASC\nLIMIT 200\n",
   "describe": {
     "columns": [
       {
@@ -72,5 +72,5 @@
       false
     ]
   },
-  "hash": "76d4ccea4db52e4d96a50b4b3d00db68e2e96fc11dadaf592c3fc070e2ea863c"
+  "hash": "9cba8cc90711efed530a9f0a7f458061c07c6b5696a15b55a6537314ccc46c99"
 }

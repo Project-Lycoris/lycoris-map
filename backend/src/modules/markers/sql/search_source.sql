@@ -8,10 +8,15 @@ WHERE m.is_public = true
   AND m.review_status = 'APPROVED'
   AND m.deactivated = false
   AND (
-    lower(m.title) LIKE lower('%' || $1 || '%')
-    OR lower(m.description) LIKE lower('%' || $1 || '%')
-    OR lower(m.category) LIKE lower('%' || $1 || '%')
-    OR m.lat::text LIKE '%' || $1 || '%'
-    OR m.lng::text LIKE '%' || $1 || '%'
+    lower(m.title) LIKE $1 ESCAPE '\'
+    OR (m.description IS NOT NULL AND lower(m.description) LIKE $1 ESCAPE '\')
+    OR lower(m.category) LIKE $1 ESCAPE '\'
+    OR EXISTS (
+        SELECT 1
+        FROM unnest(m.categories) AS cat
+        WHERE lower(cat) LIKE $1 ESCAPE '\'
+    )
+    OR (m.opening_hours_note IS NOT NULL AND lower(m.opening_hours_note) LIKE $1 ESCAPE '\')
   )
 ORDER BY m.id ASC
+LIMIT 200
