@@ -89,14 +89,8 @@ export function editVerdictMismatch(
     currentMarker: CurrentMarkerBaseline | null | undefined,
 ): 'list' | 'detail' | null {
     if (!currentMarker) return null
-    if (currentMarker.reviewStatus === 'REJECTED') return null
-    if (edit.baseContentCurrent !== true || edit.currentMarkerVersion == null) return null
-    if (
-        currentMarker.version === edit.currentMarkerVersion ||
-        currentMarker.version === edit.baseMarkerVersion
-    ) {
-        return null
-    }
+    if (edit.baseContentCurrent == null || edit.currentMarkerVersion == null) return null
+    if (currentMarker.version === edit.currentMarkerVersion) return null
     return currentMarker.version > edit.currentMarkerVersion ? 'list' : 'detail'
 }
 

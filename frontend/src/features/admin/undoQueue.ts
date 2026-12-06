@@ -113,6 +113,7 @@ export function useUndoQueue({
     language,
     onRestore,
     onCommit,
+    onConflict,
 }: {
     run: AdminRun
     /** Whether the account that made these decisions is still the signed-in account. */
@@ -120,6 +121,7 @@ export function useUndoQueue({
     language: Language
     onRestore: (items: ReviewItem[]) => void
     onCommit: (items: ReviewItem[]) => void
+    onConflict?: () => void
 }) {
     const [version, setVersion] = useState(0)
     const entries = useRef<QueueEntry[]>([])
@@ -156,6 +158,7 @@ export function useUndoQueue({
                 entry.error = moderationError(error)
                 bump()
                 onRestore(entry.items)
+                if (error instanceof ApiError && error.status === 409) onConflict?.()
             }
             if (entry.items.length === 1 && !entry.batch) {
                 const item = entry.items[0]!
@@ -188,6 +191,7 @@ export function useUndoQueue({
                 const failures: string[] = []
                 const okItems: ReviewItem[] = []
                 const failedItems: ReviewItem[] = []
+                let hadConflict = false
                 for (let offset = 0; offset < entry.items.length; offset += 50) {
                     const chunk = entry.items.slice(offset, offset + 50)
                     let results: api.BatchResult[]
@@ -212,6 +216,7 @@ export function useUndoQueue({
                         )
                         results = response.results
                     } catch (error) {
+                        if (error instanceof ApiError && error.status === 409) hadConflict = true
                         failures.push(moderationError(error))
                         failedItems.push(...chunk)
                         continue
@@ -225,6 +230,7 @@ export function useUndoQueue({
                                 ),
                             )
                         else {
+                            if (result.status === 409) hadConflict = true
                             failedKeys.add(`${result.kind}-${result.id}`)
                             failures.push(
                                 result.message ||
@@ -246,14 +252,16 @@ export function useUndoQueue({
                 bump()
                 if (okItems.length) onCommit(okItems)
                 if (failedItems.length) onRestore(failedItems)
+                if (hadConflict && !okItems.length) onConflict?.()
             } catch (error) {
                 entry.status = 'failed'
                 entry.error = moderationError(error)
                 bump()
                 onRestore(entry.items)
+                if (error instanceof ApiError && error.status === 409) onConflict?.()
             }
         },
-        [bump, drop, onCommit, onRestore],
+        [bump, drop, onCommit, onConflict, onRestore],
     )
     const executeRef = useRef(execute)
     executeRef.current = execute

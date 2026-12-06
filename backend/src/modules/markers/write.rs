@@ -28,7 +28,8 @@ use crate::modules::markers::write_model::{
     Actor, DEFAULT_VENUE_TYPE, EditProposalRow, MSG_MARK_IMAGE_UPLOAD_ONLY, MSG_MARKER_NOT_FOUND,
     MSG_PROPOSAL_ALREADY_HANDLED, MSG_PROPOSAL_NOT_FOUND, MSG_RELATED_MARKER_NOT_FOUND,
     MSG_STALE_VERSION, MSG_VENUE_TYPE_INVALID, MarkerCreateRequest, MarkerUpdateRequest,
-    PendingEditProposalRow, VENUE_TYPES, WriteError, db_len, utf16_len,
+    PendingEditProposalRow, VENUE_TYPES, WriteError, db_len, normalize_proposal_categories,
+    utf16_len,
 };
 
 /// 数据库 `varchar` 列的字符上限（PostgreSQL `char_length` 语义）。
@@ -720,16 +721,24 @@ impl MarkerWriteService {
             None => {
                 // Public text contributions always update Chinese source content, while
                 // metadata-only proposals preserve the marker's existing source language.
+                // 使用与 EditProposalDto 相同的规范化规则，确保历史未知类别（界面展示为
+                // self_definition）可直接审批通过而非返回 400。
                 let mut values = base_values(&marker);
+                let (category, categories) =
+                    normalize_proposal_categories(&proposal.category, &proposal.categories);
                 values.source_language = normalize(Some(&proposal.language)).to_string();
-                values.category = normalize_category(Some(&proposal.category))?;
-                values.categories = proposal.categories.clone();
+                values.category = category;
+                values.categories = categories;
                 values.opening_hours_note = proposal.opening_hours_note.clone();
                 values.is_public = proposal.is_public;
                 values.is_active = proposal.is_active;
                 values.open_time_start = proposal.open_time_start.clone();
                 values.open_time_end = proposal.open_time_end.clone();
-                values.venue_type = proposal.venue_type.clone();
+                values.venue_type = if values.categories.iter().any(|c| c == "accessible_toilet") {
+                    proposal.venue_type.clone()
+                } else {
+                    None
+                };
                 values.review_status = "APPROVED".to_string();
                 values.last_edited_by = Some(proposal.proposer_username.clone());
                 values.last_edited_by_public_id = proposal.proposer_public_id.clone();
@@ -998,12 +1007,14 @@ impl MarkerWriteService {
         } else {
             Some(format!("%{}%", escape_like(trimmed)))
         };
-        let numeric_id =
-            if !trimmed.is_empty() && trimmed.chars().all(|character| character.is_ascii_digit()) {
+        let numeric_id = {
+            let digits = trimmed.strip_prefix('-').unwrap_or(trimmed);
+            if !digits.is_empty() && digits.chars().all(|character| character.is_ascii_digit()) {
                 trimmed.parse::<i64>().ok()
             } else {
                 None
-            };
+            }
+        };
 
         let total: i64 = sqlx::query_file_scalar!(
             "src/modules/markers/sql/admin_search_markers_count.sql",
@@ -1591,12 +1602,19 @@ async fn apply_update_locked(
 
 /// 以点位元数据 + 提案内容构造校验基线，供“以提案为基础先改再通过”复用。
 fn proposal_as_marker(marker: &MarkerRow, proposal: &EditProposalRow) -> MarkerRow {
+    let (category, categories) =
+        normalize_proposal_categories(&proposal.category, &proposal.categories);
+    let venue_type = if categories.iter().any(|value| value == "accessible_toilet") {
+        proposal.venue_type.clone()
+    } else {
+        None
+    };
     MarkerRow {
         id: marker.id,
         version: marker.version,
         lat: marker.lat,
         lng: marker.lng,
-        category: proposal.category.clone(),
+        category,
         title: proposal.title.clone(),
         description: proposal.description.clone(),
         source_language: normalize(Some(&proposal.language)).to_string(),
@@ -1612,8 +1630,8 @@ fn proposal_as_marker(marker: &MarkerRow, proposal: &EditProposalRow) -> MarkerR
         last_edited_by_public_id: marker.last_edited_by_public_id.clone(),
         last_edited_by_owner: marker.last_edited_by_owner,
         mark_image: marker.mark_image.clone(),
-        venue_type: proposal.venue_type.clone(),
-        categories: proposal.categories.clone(),
+        venue_type,
+        categories,
         opening_hours_note: proposal.opening_hours_note.clone(),
         deactivated: marker.deactivated,
         created_at: marker.created_at,

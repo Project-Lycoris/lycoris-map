@@ -101,7 +101,12 @@ function DetailBody({
                 signal,
             ),
     })
-    const stale = item.kind === 'edit' && !verifying && isEditProposalStale(item.edit, current.data)
+    const stale =
+        item.kind === 'edit' &&
+        !verifying &&
+        !current.isPending &&
+        !current.isError &&
+        isEditProposalStale(item.edit, current.data)
     const title = item.kind === 'edit' ? (current.data?.title ?? item.title) : item.title
     const approveDisabled =
         item.kind === 'edit' && (verifying || stale || current.isPending || current.isError)
@@ -452,11 +457,15 @@ export function RejectPanel({
         window.addEventListener('keydown', escape)
         return () => window.removeEventListener('keydown', escape)
     }, [close])
+    useEffect(() => {
+        if (!stale) setQuick((value) => (value === STALE_REASON ? '' : value))
+    }, [stale])
     const reasons = [
         ...(stale ? [STALE_REASON] : []),
         ...quickReasons.filter((value) => value !== 'Inappropriate photo' || item.kind === 'image'),
     ]
-    const reason = [quick, text.trim()].filter(Boolean).join(' · ')
+    const activeQuick = !stale && quick === STALE_REASON ? '' : quick
+    const reason = [activeQuick, text.trim()].filter(Boolean).join(' · ')
     const reasonLength = Array.from(reason).length
     return (
         <section
@@ -481,8 +490,8 @@ export function RejectPanel({
                     <DesignButton
                         key={value}
                         ref={index === 0 ? first : undefined}
-                        aria-pressed={quick === value}
-                        onClick={() => setQuick(quick === value ? '' : value)}
+                        aria-pressed={activeQuick === value}
+                        onClick={() => setQuick(activeQuick === value ? '' : value)}
                     >
                         {ui.message(value)}
                     </DesignButton>

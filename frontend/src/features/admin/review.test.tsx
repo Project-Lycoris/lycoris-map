@@ -1059,6 +1059,309 @@ it('keeps approval blocked without falsely labeling stale when a verdict refetch
     await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
 })
 
+it('does not preselect the stale rejection reason when a detail refetch fails while holding cached v2 data', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits)
+        .mockResolvedValueOnce([
+            editProposal({
+                id: 56,
+                markerId: 9,
+                markerTitle: 'Detail refetch failure place',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 2,
+                baseContentCurrent: true,
+            }),
+        ])
+        .mockResolvedValue([
+            editProposal({
+                id: 56,
+                markerId: 9,
+                markerTitle: 'Detail refetch failure place',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 3,
+                baseContentCurrent: true,
+            }),
+        ])
+    vi.mocked(privatePlaces.readAccountPlace)
+        .mockResolvedValueOnce(
+            syntheticPlace({ id: 9, title: 'Place v2', version: 2, reviewStatus: 'APPROVED' }),
+        )
+        .mockRejectedValueOnce(new Error('detail network blip'))
+        .mockResolvedValue(
+            syntheticPlace({ id: 9, title: 'Place v3', version: 3, reviewStatus: 'APPROVED' }),
+        )
+    mount('/admin?item=edit-56')
+    await screen.findByRole('heading', { name: 'Place v2' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+
+    // Advance the list query alone to v3 so ReviewQueue triggers a detail refetch, which fails
+    // while React Query retains the cached v2 baseline data.
+    await act(async () => {
+        await client.invalidateQueries({ queryKey: ['private'] , predicate: (q) => q.queryKey.includes('review') })
+    })
+    await waitFor(() => expect(privatePlaces.readAccountPlace).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled())
+    expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeDisabled()
+    expect(screen.queryByText('Out of date')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    expect(screen.queryByRole('button', { name: /Proposal is out of date/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    // Manual Refresh succeeds with v3 detail and re-enables approval cleanly.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await screen.findByRole('heading', { name: 'Place v3' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+})
+
+it('refetches an older negative list verdict when detail observes a newer re-approved version', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits)
+        .mockResolvedValueOnce([
+            editProposal({
+                id: 57,
+                markerId: 9,
+                markerTitle: 'Reapproved after list read',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 2,
+                baseContentCurrent: false,
+            }),
+        ])
+        .mockResolvedValue([
+            editProposal({
+                id: 57,
+                markerId: 9,
+                markerTitle: 'Reapproved after list read',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 3,
+                baseContentCurrent: true,
+            }),
+        ])
+    vi.mocked(privatePlaces.readAccountPlace).mockResolvedValue(
+        syntheticPlace({ id: 9, title: 'Reapproved v3', version: 3, reviewStatus: 'APPROVED' }),
+    )
+    mount('/admin?item=edit-57')
+    await screen.findByRole('heading', { name: 'Reapproved v3' })
+    await waitFor(() => expect(api.readEdits).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+    expect(screen.queryByText('Out of date')).not.toBeInTheDocument()
+})
+
+it('refetches a cached rejected detail when the list advances to a newer re-approved version', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits)
+        .mockResolvedValueOnce([
+            editProposal({
+                id: 58,
+                markerId: 9,
+                markerTitle: 'Reapproved after detail read',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 2,
+                baseContentCurrent: false,
+            }),
+        ])
+        .mockResolvedValue([
+            editProposal({
+                id: 58,
+                markerId: 9,
+                markerTitle: 'Reapproved after detail read',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 3,
+                baseContentCurrent: true,
+            }),
+        ])
+    vi.mocked(privatePlaces.readAccountPlace)
+        .mockResolvedValueOnce(
+            syntheticPlace({ id: 9, title: 'Rejected v2', version: 2, reviewStatus: 'REJECTED' }),
+        )
+        .mockResolvedValue(
+            syntheticPlace({ id: 9, title: 'Reapproved v3', version: 3, reviewStatus: 'APPROVED' }),
+        )
+    mount('/admin?item=edit-58')
+    await screen.findByRole('heading', { name: 'Rejected v2' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled())
+
+    // Invalidate only the list query so cached detail v2 (REJECTED) faces newer list v3 (true).
+    await act(async () => {
+        await client.invalidateQueries({
+            predicate: (q) => q.queryKey.includes('review'),
+        })
+    })
+    await screen.findByRole('heading', { name: 'Reapproved v3' })
+    await waitFor(() => expect(privatePlaces.readAccountPlace).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+    expect(screen.queryByText('Out of date')).not.toBeInTheDocument()
+})
+
+it('clears the hidden stale shortcut in an open Reject panel when refresh confirms the proposal is current while preserving free text', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits)
+        .mockResolvedValueOnce([
+            editProposal({
+                id: 59,
+                markerId: 9,
+                markerTitle: 'Reject panel refresh place',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 2,
+                baseContentCurrent: false,
+            }),
+        ])
+        .mockResolvedValue([
+            editProposal({
+                id: 59,
+                markerId: 9,
+                markerTitle: 'Reject panel refresh place',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 3,
+                baseContentCurrent: true,
+            }),
+        ])
+    vi.mocked(privatePlaces.readAccountPlace)
+        .mockResolvedValueOnce(
+            syntheticPlace({ id: 9, title: 'Rejected v2', version: 2, reviewStatus: 'REJECTED' }),
+        )
+        .mockResolvedValue(
+            syntheticPlace({ id: 9, title: 'Reapproved v3', version: 3, reviewStatus: 'APPROVED' }),
+        )
+    mount('/admin?item=edit-59')
+    await screen.findByRole('heading', { name: 'Rejected v2' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    const panel = screen.getByRole('region', { name: 'Reject reason' })
+    expect(within(panel).getByRole('button', { name: /Proposal is out of date/ })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+    )
+    fireEvent.change(within(panel).getByLabelText('Reason (optional)'), {
+        target: { value: 'Needs clearer entrance photo' },
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await screen.findByRole('heading', { name: 'Reapproved v3' })
+    await waitFor(() =>
+        expect(
+            within(panel).queryByRole('button', { name: /Proposal is out of date/ }),
+        ).not.toBeInTheDocument(),
+    )
+    expect(within(panel).getByLabelText('Reason (optional)')).toHaveValue(
+        'Needs clearer entrance photo',
+    )
+
+    vi.useFakeTimers()
+    fireEvent.click(within(panel).getByRole('button', { name: 'Confirm reject' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.moderate).toHaveBeenLastCalledWith(
+        'edits',
+        59,
+        'reject',
+        'zh',
+        expect.any(AbortSignal),
+        { reason: 'Needs clearer entrance photo' },
+    )
+})
+
+it('refreshes moderation data on single-item and all-conflict batch 409 so immediate retries send the latest version', async () => {
+    vi.mocked(api.readPendingMarkers)
+        .mockResolvedValueOnce([pendingMarker({ id: 1, title: 'Conflict v1', version: 1 })])
+        .mockResolvedValue([pendingMarker({ id: 1, title: 'Conflict v2', version: 2 })])
+    vi.mocked(api.moderate)
+        .mockRejectedValueOnce(new ApiError(409, 'stale'))
+        .mockResolvedValueOnce(undefined)
+    mount()
+    await screen.findByRole('heading', { name: 'Conflict v1' })
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.moderate).toHaveBeenNthCalledWith(
+        1,
+        'markers',
+        1,
+        'approve',
+        'zh',
+        expect.any(AbortSignal),
+        { reason: undefined, expectedVersion: 1 },
+    )
+    vi.useRealTimers()
+    await screen.findByRole('heading', { name: 'Conflict v2' })
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.moderate).toHaveBeenNthCalledWith(
+        2,
+        'markers',
+        1,
+        'approve',
+        'zh',
+        expect.any(AbortSignal),
+        { reason: undefined, expectedVersion: 2 },
+    )
+    vi.useRealTimers()
+})
+
+it('refreshes moderation data when every item in a batch fails with 409 conflict', async () => {
+    vi.mocked(api.readPendingMarkers)
+        .mockResolvedValueOnce([
+            pendingMarker({ id: 1, title: 'Batch A v1', version: 1 }),
+            pendingMarker({ id: 2, title: 'Batch B v1', version: 1 }),
+        ])
+        .mockResolvedValue([
+            pendingMarker({ id: 1, title: 'Batch A v2', version: 2 }),
+            pendingMarker({ id: 2, title: 'Batch B v2', version: 2 }),
+        ])
+    vi.mocked(api.batchModerate)
+        .mockResolvedValueOnce({
+            results: [
+                { kind: 'marker', id: 1, ok: false, status: 409, message: 'stale' },
+                { kind: 'marker', id: 2, ok: false, status: 409, message: 'stale' },
+            ],
+        })
+        .mockResolvedValueOnce({
+            results: [
+                { kind: 'marker', id: 1, ok: true },
+                { kind: 'marker', id: 2, ok: true },
+            ],
+        })
+    mount()
+    await screen.findByRole('heading', { name: 'Batch A v1' })
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Batch A v1' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Batch B v1' }))
+    const bulk = screen.getByRole('region', { name: 'Bulk actions' })
+
+    vi.useFakeTimers()
+    fireEvent.click(within(bulk).getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    vi.useRealTimers()
+    await screen.findByRole('heading', { name: 'Batch A v2' })
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Batch A v2' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Batch B v2' }))
+    const bulkRetry = screen.getByRole('region', { name: 'Bulk actions' })
+    vi.useFakeTimers()
+    fireEvent.click(within(bulkRetry).getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.batchModerate).toHaveBeenNthCalledWith(
+        2,
+        [
+            { kind: 'marker', id: 1, decision: 'approve', expectedVersion: 2 },
+            { kind: 'marker', id: 2, decision: 'approve', expectedVersion: 2 },
+        ],
+        expect.any(AbortSignal),
+    )
+    vi.useRealTimers()
+})
+
 it('disables an already-open Modify and approve form if a refresh reports the underlying marker REJECTED', async () => {
     vi.mocked(api.readPendingMarkers).mockResolvedValue([])
     vi.mocked(api.readEdits)

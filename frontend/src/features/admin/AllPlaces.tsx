@@ -84,7 +84,7 @@ export function AllPlaces() {
         if (jumped.current) return
         jumped.current = true
         const markerId = params.get('markerId')
-        if (markerId && !params.get('q')) setParam({ q: markerId })
+        if (markerId && !params.get('q')) setParam({ q: markerId, page: '' })
     }, [params, setParam])
 
     const query = useQuery({
@@ -141,6 +141,9 @@ export function AllPlaces() {
         },
         [client, work.prefix, work.session.scope, restore],
     )
+    const handleConflict = useCallback(() => {
+        void refreshModeration(client, work.prefix, work.session.scope)
+    }, [client, work.prefix, work.session.scope])
     // This view is keyed by account, so the owner is fixed for its lifetime.
     const owner = useRef(work.session.scope).current
     const undo = useUndoQueue({
@@ -149,6 +152,7 @@ export function AllPlaces() {
         language: 'zh',
         onRestore: restore,
         onCommit: commit,
+        onConflict: handleConflict,
     })
 
     const toggleActive = async (marker: api.AdminMarker) => {

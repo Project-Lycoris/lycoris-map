@@ -3,6 +3,7 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ApiError } from '@/shared/api/ApiError'
+import { SessionProvider } from '@/features/auth/SessionProvider'
 import * as reads from '@/shared/api/markerReads'
 import { syntheticPlace } from '@/features/dev/placeFixtures'
 import { mapView } from '@/features/map/viewport'
@@ -439,4 +440,87 @@ it('does not offer retry for a 404 place detail', async () => {
     expect(result.current.detailState.retryable).toBe(true)
     await waitFor(() => expect(result.current.detailState.error).toContain('unavailable'))
     expect(result.current.detailState.retryable).toBe(false)
+})
+
+it('loads imported marker ID 0 and negative IDs for authenticated sessions without flashing invalid link while checking session', async () => {
+    const meResponse = () =>
+        new Response(
+            JSON.stringify({
+                code: 0,
+                message: 'ok',
+                data: {
+                    publicId: 'admin-1',
+                    username: 'admin',
+                    email: null,
+                    nickname: null,
+                    avatarUrl: null,
+                    pronouns: null,
+                    signature: null,
+                },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+    let finishMe: ((response: Response) => void) | undefined
+    let meCalls = 0
+    const fetcher = vi.fn((input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url === '/api/me') {
+            meCalls += 1
+            if (meCalls === 1) {
+                return new Promise<Response>((resolve) => {
+                    finishMe = resolve
+                })
+            }
+            return Promise.resolve(meResponse())
+        }
+        if (url === '/api/markers/0?lang=zh') {
+            return Promise.resolve(
+                new Response(
+                    JSON.stringify(syntheticPlace({ id: 0, title: 'Imported place zero' })),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                ),
+            )
+        }
+        if (url === '/api/markers/-7?lang=zh') {
+            return Promise.resolve(
+                new Response(
+                    JSON.stringify(syntheticPlace({ id: -7, title: 'Imported place minus seven' })),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                ),
+            )
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }))
+    })
+    vi.stubGlobal('fetch', fetcher)
+
+    const client = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    clients.push(client)
+    const authWrapper = ({ children }: PropsWithChildren) => (
+        <QueryClientProvider client={client}>
+            <SessionProvider>{children}</SessionProvider>
+        </QueryClientProvider>
+    )
+
+    const { result, rerender } = renderHook(
+        ({ id }: { id: string | null }) => usePlaceBrowse('zh', id),
+        { initialProps: { id: '0' as string | null }, wrapper: authWrapper },
+    )
+    // While session check is still in flight, signed marker IDs must show pending, not invalid link.
+    expect(result.current.detailState.error).toBeNull()
+    expect(result.current.detailState.pending).toBe(true)
+
+    await waitFor(() => expect(finishMe).toBeDefined())
+    await act(async () => {
+        finishMe!(meResponse())
+    })
+    await waitFor(() => expect(result.current.detail?.title).toBe('Imported place zero'))
+    expect(result.current.detailState.error).toBeNull()
+    expect(result.current.selectedId).toBe('0')
+
+    rerender({ id: '-7' })
+    await waitFor(() => expect(result.current.detail?.title).toBe('Imported place minus seven'))
+    expect(result.current.detailState.error).toBeNull()
+    expect(result.current.selectedId).toBe('-7')
 })

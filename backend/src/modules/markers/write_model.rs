@@ -209,15 +209,39 @@ pub struct EditProposalDto {
     pub proposer_submission_stats: ProposerSubmissionStats,
 }
 
+/// 将历史编辑提案的主类别与次类别数组规范化到 4 值集合并保持首位即主类别、最多 4 项、去重；
+/// 供管理端列表展示（`EditProposalDto`）与审批写回路径共用，保证所见即所得。
+pub(crate) fn normalize_proposal_categories(
+    primary: &str,
+    categories: &[String],
+) -> (String, Vec<String>) {
+    let primary = super::localization::normalize_category_read(primary);
+    let mut normalized = Vec::with_capacity(categories.len().clamp(1, 4));
+    normalized.push(primary.clone());
+    for value in categories {
+        let item = super::localization::normalize_category_read(value);
+        if !normalized.contains(&item) && normalized.len() < 4 {
+            normalized.push(item);
+        }
+    }
+    (primary, normalized)
+}
+
 impl From<PendingEditProposalRow> for EditProposalDto {
     fn from(row: PendingEditProposalRow) -> Self {
+        let (category, categories) = normalize_proposal_categories(&row.category, &row.categories);
+        let venue_type = if categories.iter().any(|value| value == "accessible_toilet") {
+            row.venue_type
+        } else {
+            None
+        };
         Self {
             id: row.id,
             marker_id: row.marker_id,
             marker_title: row.marker_title,
             lat: row.marker_lat,
             lng: row.marker_lng,
-            category: super::localization::normalize_category_read(&row.category),
+            category,
             title: row.title,
             description: row.description,
             language: row.language,
@@ -225,12 +249,8 @@ impl From<PendingEditProposalRow> for EditProposalDto {
             is_active: row.is_active,
             open_time_start: row.open_time_start,
             open_time_end: row.open_time_end,
-            venue_type: row.venue_type,
-            categories: row
-                .categories
-                .iter()
-                .map(|value| super::localization::normalize_category_read(value))
-                .collect(),
+            venue_type,
+            categories,
             opening_hours_note: row.opening_hours_note,
             proposer_username: row.proposer_username,
             proposer_public_id: row.proposer_public_id,
@@ -247,13 +267,19 @@ impl From<PendingEditProposalRow> for EditProposalDto {
 
 impl From<EditProposalRow> for EditProposalDto {
     fn from(row: EditProposalRow) -> Self {
+        let (category, categories) = normalize_proposal_categories(&row.category, &row.categories);
+        let venue_type = if categories.iter().any(|value| value == "accessible_toilet") {
+            row.venue_type
+        } else {
+            None
+        };
         Self {
             id: row.id,
             marker_id: row.marker_id,
             marker_title: row.marker_title,
             lat: row.marker_lat,
             lng: row.marker_lng,
-            category: super::localization::normalize_category_read(&row.category),
+            category,
             title: row.title,
             description: row.description,
             language: row.language,
@@ -261,12 +287,8 @@ impl From<EditProposalRow> for EditProposalDto {
             is_active: row.is_active,
             open_time_start: row.open_time_start,
             open_time_end: row.open_time_end,
-            venue_type: row.venue_type,
-            categories: row
-                .categories
-                .iter()
-                .map(|value| super::localization::normalize_category_read(value))
-                .collect(),
+            venue_type,
+            categories,
             opening_hours_note: row.opening_hours_note,
             proposer_username: row.proposer_username,
             proposer_public_id: row.proposer_public_id,

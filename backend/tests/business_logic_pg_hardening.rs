@@ -22,7 +22,7 @@ use lycoris_backend::migrate::{self, MANAGED_CONCURRENT_INDEXES, MIGRATOR, Migra
 use lycoris_backend::modules::markers::cache::MarkerCache;
 use lycoris_backend::modules::markers::localization::source_hash_components;
 use lycoris_backend::modules::markers::repository::MarkerRepository;
-use lycoris_backend::modules::markers::write::MarkerWriteService;
+use lycoris_backend::modules::markers::write::{MarkerSearchQuery, MarkerWriteService};
 use lycoris_backend::modules::markers::write_model::{
     Actor, EditProposalDto, MarkerUpdateRequest, WriteError,
 };
@@ -512,10 +512,13 @@ async fn migration_0014_0015_validated_constraints_and_real_analyzed_query_plans
         "EXPLAIN ",
         include_str!("../src/modules/markers/sql/search_translations.sql")
     );
+    const EXPLAIN_SEARCH_TR_AFTER: &str = concat!(
+        "EXPLAIN ",
+        include_str!("../src/modules/markers/sql/search_translations_after.sql")
+    );
     for pattern in ["%jingan%", "%xyzneedle%"] {
         let rows: Vec<(String,)> = sqlx::query_as(EXPLAIN_SEARCH_TR)
             .bind(pattern)
-            .bind(None::<i64>)
             .fetch_all(&pool)
             .await
             .unwrap();
@@ -527,6 +530,22 @@ async fn migration_0014_0015_validated_constraints_and_real_analyzed_query_plans
         assert!(
             text.contains("idx_map_marker_translations_search_trgm"),
             "search_translations.sql ({pattern}) 应命中译文 GIN 三元组索引:\n{text}"
+        );
+
+        let after_rows: Vec<(String,)> = sqlx::query_as(EXPLAIN_SEARCH_TR_AFTER)
+            .bind(pattern)
+            .bind(0_i64)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let after_text = after_rows
+            .into_iter()
+            .map(|(l,)| l)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            after_text.contains("idx_map_marker_translations_search_trgm"),
+            "search_translations_after.sql ({pattern}) 应命中译文 GIN 三元组索引:\n{after_text}"
         );
     }
 
@@ -1862,6 +1881,22 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .fetch_one(&retry_pool)
     .await
     .unwrap();
+    // P2 历史导入 Case B（base_marker_version=3 > m.version=2）：升级前审批返回 409，
+    // 步骤 1.5 必须使用与审批守卫一致的 `base_marker_version <> m.version` 置空其 base_content，
+    // 确保步骤 2 裁剪后（含中断窗口及迁移完成后）绝不可因裁剪重合而被误审批。
+    let retry_higher_ver_trunc_prop_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.241, 121.481, '0021中断窗口防洗白点', 'accessible_toilet', ARRAY['accessible_toilet'],
+            '高基线版本v3对v2点位不得误审批', true, true, 3, $3, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(retry_trunc_marker_id)
+    .bind(&owner_str)
+    .bind(&retry_trunc_v1_base)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
     up_to_20.run(&retry_pool).await.unwrap();
 
     // 锁住第 1,001 条提案并给 0021 设置短 lock_timeout：
@@ -1917,6 +1952,13 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     assert!(
         matches!(mid_window_mixed_case_approve, Err(WriteError::Conflict(_))),
         "步骤 2 提交后的中断窗口内，原混合大小写 'pending' 的 Case B 过期提案也必须立刻返回 409，实际: {mid_window_mixed_case_approve:?}"
+    );
+    let mid_window_higher_ver_approve = retry_write
+        .approve_edit_proposal(&check_admin, retry_higher_ver_trunc_prop_id)
+        .await;
+    assert!(
+        matches!(mid_window_higher_ver_approve, Err(WriteError::Conflict(_))),
+        "步骤 2 提交后的中断窗口内，base_marker_version=3 > m.version=2 的 Case B 提案也必须立刻返回 409，实际: {mid_window_higher_ver_approve:?}"
     );
     // 2) 游标表已持久记录第 1 页游标 = 第 1,000 条提案 ID；第 1 条已同步为 4 项，第 1,001 条仍为 5 项。
     let persisted_cursor: Option<i64> =
@@ -2023,6 +2065,13 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .execute(&retry_pool)
     .await
     .unwrap();
+    let post_retry_higher_ver = retry_write
+        .approve_edit_proposal(&check_admin, retry_higher_ver_trunc_prop_id)
+        .await;
+    assert!(
+        matches!(post_retry_higher_ver, Err(WriteError::Conflict(_))),
+        "0021 重试完成后，base_marker_version=3 > m.version=2 的 Case B 提案仍必须返回 409，实际: {post_retry_higher_ver:?}"
+    );
     let retry_approved = retry_write
         .approve_edit_proposal(&check_admin, retry_prop_1001)
         .await
@@ -4044,5 +4093,152 @@ async fn ugc_rate_limits_handle_concurrent_idempotent_retries_expose_retry_after
     assert!(
         !inserted_after_race,
         "被限流拒绝的请求绝不得漏网插入上传记录"
+    );
+}
+
+#[tokio::test]
+async fn admin_search_prioritizes_exact_signed_id_and_plain_approves_unknown_legacy_category_proposal()
+ {
+    let temp = TempDatabase::create().await;
+    let pool = temp.connect_pool().await;
+    migrate::run(&pool).await.unwrap();
+
+    let owner = Uuid::new_v4().to_string();
+    let admin = Actor::new("adm-r12", "adm-r12", true);
+    let write_svc = MarkerWriteService::new(
+        pool.clone(),
+        MarkerCache::new(connect_redis().await, false, unique_cache_namespace()),
+    );
+
+    // 1. P2-5：历史显式导入 id=0 与 id=-7（较旧）+ 25 条包含 "0" 与 "-7" 的更新文本点位，
+    //    验证管理端搜索在所有排序下均将精确 ID 命中排在首页第 1 条。
+    sqlx::query(
+        "INSERT INTO map_markers (id, lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         OVERRIDING SYSTEM VALUE
+         VALUES
+            (0, 31.23, 121.47, 'baby_room', ARRAY['baby_room'], '零号历史导入点', true, true,
+             'APPROVED', 'legacy-u', $1, true, 1, now() - interval '20 days', now() - interval '20 days'),
+            (-7, 31.231, 121.471, 'friendly_clinic', ARRAY['friendly_clinic'], '负七号历史导入点', true, true,
+             'APPROVED', 'legacy-u', $1, true, 1, now() - interval '20 days', now() - interval '20 days')",
+    )
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         SELECT
+            31.24 + g * 0.0001, 121.48, 'baby_room', ARRAY['baby_room'],
+            '较新干扰点 10-7 #' || g::text, true, true,
+            'APPROVED', 'legacy-u', $1, true, 1,
+            now() - ((26 - g) * interval '1 minute'),
+            now() - ((26 - g) * interval '1 minute')
+         FROM generate_series(1, 25) AS g",
+    )
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (q, expected_id) in [("0", 0_i64), ("-7", -7_i64)] {
+        for sort in ["updated_desc", "created_desc", "created_asc"] {
+            let (total, rows) = write_svc
+                .search_markers(
+                    &admin,
+                    &MarkerSearchQuery {
+                        q: q.to_string(),
+                        status: None,
+                        category: None,
+                        deactivated: None,
+                        sort: sort.to_string(),
+                        page: 0,
+                        size: 20,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(total, 26, "q={q} sort={sort} 应命中精确 ID + 25 条文本行");
+            assert_eq!(rows.len(), 20);
+            assert_eq!(
+                rows[0].marker.id, expected_id,
+                "q={q} sort={sort} 必须将精确 ID {expected_id} 置于第 1 页首位，实际首位: {}",
+                rows[0].marker.id
+            );
+        }
+    }
+
+    // 2. P2-6：历史导入的未知主分类提案（EditProposalDto 展示为 self_definition），
+    //    验证直接审批（plain approve）与仅改标题的先改再通过（approve_with_changes）均成功落库为
+    //    规范化且去重的类别列表，绝不返回 400 BadRequest。
+    let legacy_prop_plain_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title,
+            category, categories, title, is_public, is_active, base_marker_version, status,
+            proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES (0, 31.23, 121.47, '零号历史导入点',
+            'legacy_custom', ARRAY['legacy_custom', 'baby_room', 'legacy_other'],
+            '未知主分类直接通过标题', true, true, 1, 'PENDING', 'legacy-u', $1, true, now())
+         RETURNING id",
+    )
+    .bind(&owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let pending = write_svc.pending_edit_proposals(&admin).await.unwrap();
+    let dto = EditProposalDto::from(
+        pending
+            .into_iter()
+            .find(|p| p.id == legacy_prop_plain_id)
+            .expect("应能查到历史未知分类提案"),
+    );
+    assert_eq!(dto.category, "self_definition");
+    assert_eq!(dto.categories, vec!["self_definition", "baby_room"]);
+
+    let approved_plain = write_svc
+        .approve_edit_proposal(&admin, legacy_prop_plain_id)
+        .await
+        .expect("界面已展示为 self_definition 的历史提案直接审批不得返回 400");
+    assert_eq!(approved_plain.title, "未知主分类直接通过标题");
+    assert_eq!(approved_plain.category, "self_definition");
+    assert_eq!(
+        approved_plain.categories,
+        vec!["self_definition".to_string(), "baby_room".to_string()]
+    );
+
+    let legacy_prop_partial_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title,
+            category, categories, title, is_public, is_active, base_marker_version, status,
+            proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES (-7, 31.231, 121.471, '负七号历史导入点',
+            'legacy_custom', ARRAY['legacy_custom', 'friendly_clinic', 'legacy_other'],
+            '原提案标题', true, true, 1, 'PENDING', 'legacy-u', $1, true, now())
+         RETURNING id",
+    )
+    .bind(&owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let partial_changes: MarkerUpdateRequest = serde_json::from_value(json!({
+        "title": "仅修改标题后通过"
+    }))
+    .unwrap();
+    let approved_partial = write_svc
+        .approve_edit_proposal_with_changes(
+            &admin,
+            legacy_prop_partial_id,
+            Some(partial_changes),
+            "zh",
+        )
+        .await
+        .expect("基于未知主分类提案仅改标题的先改再通过不得返回 400");
+    assert_eq!(approved_partial.title, "仅修改标题后通过");
+    assert_eq!(approved_partial.category, "self_definition");
+    assert_eq!(
+        approved_partial.categories,
+        vec!["self_definition".to_string(), "friendly_clinic".to_string()]
     );
 }

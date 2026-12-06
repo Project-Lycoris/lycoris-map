@@ -12,7 +12,7 @@ import {
 } from '@/shared/api/markerReads'
 import { publicKeys, privateKeys, type Language, type MarkerCategory } from '@/shared/query/keys'
 import { useSession } from '@/features/auth/SessionProvider'
-import { readAccountPlace } from '@/shared/api/privatePlaces'
+import { parseAccountMarkerId, readAccountPlace } from '@/shared/api/privatePlaces'
 import type { LatLng } from '@/features/map/coords'
 import type { MapFocus, MapView } from '@/features/map/viewport'
 import { viewportWindow, type ViewportWindow } from '@/features/map/viewportWindow'
@@ -194,14 +194,19 @@ export function usePlaceBrowse(
         enabled: !!query && query === term,
         queryFn: ({ signal }) => reads.readSearch(query, language, signal),
     })
-    const id = parseMarkerId(rawMarkerId)
+    const checkingSession = !!session.store && (session.busy || session.status === 'checking')
+    const id =
+        scope && session.store
+            ? parseAccountMarkerId(rawMarkerId)
+            : parseMarkerId(rawMarkerId)
+    const pendingSignedId =
+        checkingSession && id === null && parseAccountMarkerId(rawMarkerId) !== null
     const detailQuery = useQuery({
         ...readOptions,
         queryKey: scope
             ? privateKeys.detail(scope, language, id ?? '')
             : publicKeys.anonymousDetail(language, id ?? ''),
-        enabled:
-            id !== null && (!session.store || (!session.busy && session.status !== 'checking')),
+        enabled: id !== null && !checkingSession,
         queryFn: ({ signal }) =>
             scope && session.store
                 ? session.store.runPrivate(scope, (s) => readAccountPlace(id!, language, s), signal)
@@ -275,9 +280,9 @@ export function usePlaceBrowse(
     }
     const detailState: PlaceReadState = {
         retryable: id !== null && !unavailable,
-        pending: id !== null && detailQuery.isPending,
+        pending: (id !== null && detailQuery.isPending) || pendingSignedId,
         error:
-            rawMarkerId !== null && id === null
+            rawMarkerId !== null && id === null && !pendingSignedId
                 ? 'This place link is invalid.'
                 : readError(detailQuery.error),
         retry: () => {

@@ -462,3 +462,77 @@ it('selects imported marker ID 0 in All Places instead of coercing 0 to null', a
     mount('/admin/all?markerId=0')
     await screen.findByRole('heading', { name: 'Imported zero-id place' })
 })
+
+it('resolves a negative imported markerId deep link in All Places on page 0', async () => {
+    vi.mocked(api.searchMarkers).mockResolvedValue(
+        page([adminMarker({ id: -7, title: 'Imported negative-id place' })]),
+    )
+    mount('/admin/all?markerId=-7')
+    await screen.findByRole('heading', { name: 'Imported negative-id place' })
+    expect(api.searchMarkers).toHaveBeenCalledWith(
+        expect.objectContaining({ q: '-7', page: 0 }),
+        expect.any(AbortSignal),
+    )
+})
+
+it('refreshes All Places after a 409 conflict so an immediate retry sends the updated version', async () => {
+    vi.mocked(api.searchMarkers)
+        .mockResolvedValueOnce(
+            page([
+                adminMarker({
+                    id: 2,
+                    title: 'Pending place v1',
+                    version: 1,
+                    reviewStatus: 'PENDING',
+                }),
+            ]),
+        )
+        .mockResolvedValue(
+            page([
+                adminMarker({
+                    id: 2,
+                    title: 'Pending place v2',
+                    version: 2,
+                    reviewStatus: 'PENDING',
+                }),
+            ]),
+        )
+    vi.mocked(api.moderate)
+        .mockRejectedValueOnce(new ApiError(409, 'stale'))
+        .mockResolvedValueOnce(undefined)
+    mount('/admin/all?markerId=2')
+    await screen.findByRole('heading', { name: 'Pending place v1' })
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.moderate).toHaveBeenNthCalledWith(
+        1,
+        'markers',
+        2,
+        'approve',
+        'zh',
+        expect.any(AbortSignal),
+        { reason: undefined, expectedVersion: 1 },
+    )
+    vi.useRealTimers()
+    await screen.findByRole('heading', { name: 'Pending place v2' })
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(api.moderate).toHaveBeenNthCalledWith(
+        2,
+        'markers',
+        2,
+        'approve',
+        'zh',
+        expect.any(AbortSignal),
+        { reason: undefined, expectedVersion: 2 },
+    )
+    vi.useRealTimers()
+})

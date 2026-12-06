@@ -7,20 +7,23 @@
 --      （`'pending'`/`'approved'`/`'rejected'` -> 全大写），同时在步骤 1b 规范化 `marker_image_proposals.status`，
 --      确保步骤 1.5 与步骤 3 能准确匹配所有 `PENDING` 提案且 0017/0018/0022 CHECK 校验全部通过；
 --   3. 步骤 1.5 在修改任何 `map_markers` 行之前，先按 `p.id` 分批（`LIMIT 1000 FOR UPDATE OF p`，不锁 `map_markers`）
---      把指向待修复点位、版本已落后（`p.base_marker_version < m.version`）且旧快照与点位当前值不符的
---      `PENDING` 提案 `base_content` 置空：彻底杜绝步骤 2 裁剪点位后（乃至中断窗口内、旧 0013 实例上）
---      原本已过期的提案（含原混合大小写 `'pending'`）因裁剪重合而被误审批；
+--      把指向待修复点位、版本与当前点位不一致（`p.base_marker_version IS NOT NULL AND p.base_marker_version <> m.version`）
+--      且旧快照与点位当前值不符的 `PENDING` 提案 `base_content` 置空：彻底杜绝步骤 2 裁剪点位后（乃至中断窗口内、
+--      旧 0013 实例上）原本已过期的提案（含原混合大小写 `'pending'` 及 `base_marker_version > m.version` 历史导入行）
+--      因裁剪重合而被误审批；
 --   4. 步骤 2 分批锁行清洗 `map_markers.categories`/`venue_type` 并规范化可识别的混合大小写 `review_status`
 --      （重排首位与锁定主类别不一致时先保留 `l.category` 再截断），仅对类别/场所实际变动的点位在同一事务内
 --      将修复映射原子写入持久化暂存表 `public._lycoris_0021_marker_repairs`；
---   5. 步骤 3 单遍按 `p.id` 分页扫描 `marker_edit_proposals` 关联暂存表主键（首页独立查询，后续页使用无条件
---      `p.id > last_id` 范围谓词保证通用计划可走主键索引定位；每批严格 `LIMIT 1000 FOR UPDATE OF p`），
+--   5. 所有分页步骤（步骤 1/1b/1.5/2/3/4）均将首页与后续页拆分为独立 SQL 语句，确保后续页使用无条件
+--      `id > last_id` 范围谓词在 PL/pgSQL 通用计划下始终走主键索引定位而不回扫已处理前缀；步骤 3 单遍
+--      按 `p.id` 分页扫描 `marker_edit_proposals` 关联暂存表主键（每批严格 `LIMIT 1000 FOR UPDATE OF p`），
 --      并在同一事务内持久化推进 `public._lycoris_0021_cursor.last_proposal_id`；
 --   6. 步骤 4 回填 `map_markers.reviewed_at`，步骤 5 清理两张内部暂存表保持最终库表零冗余。
 DO $$
 DECLARE
     last_id bigint;
     next_id bigint;
+    batch_ids bigint[];
     batch_count integer;
     updated_count integer;
 BEGIN
@@ -44,27 +47,64 @@ BEGIN
     --    确保步骤 1.5/3 更新 PENDING 提案 base_content 时绝不漏过混合大小写 'pending' 或触发 0017 CHECK（23514）。
     last_id := NULL;
     LOOP
+        IF last_id IS NULL THEN
+            SELECT array_agg(id ORDER BY id), max(id)
+            INTO batch_ids, next_id
+            FROM (
+                SELECT p.id
+                FROM public.marker_edit_proposals p
+                WHERE cardinality(p.categories) = 0
+                   OR cardinality(p.categories) > 4
+                   OR array_ndims(p.categories) IS DISTINCT FROM 1
+                   OR array_lower(p.categories, 1) IS DISTINCT FROM 1
+                   OR CASE
+                       WHEN array_ndims(p.categories) = 1 THEN array_position(p.categories, NULL) IS NOT NULL
+                       ELSE true
+                   END
+                   OR (
+                       upper(p.status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
+                       AND p.status <> upper(p.status COLLATE "C")
+                   )
+                ORDER BY p.id
+                LIMIT 1000
+                FOR UPDATE
+            ) s;
+        ELSE
+            SELECT array_agg(id ORDER BY id), max(id)
+            INTO batch_ids, next_id
+            FROM (
+                SELECT p.id
+                FROM public.marker_edit_proposals p
+                WHERE p.id > last_id
+                  AND (
+                      cardinality(p.categories) = 0
+                      OR cardinality(p.categories) > 4
+                      OR array_ndims(p.categories) IS DISTINCT FROM 1
+                      OR array_lower(p.categories, 1) IS DISTINCT FROM 1
+                      OR CASE
+                          WHEN array_ndims(p.categories) = 1 THEN array_position(p.categories, NULL) IS NOT NULL
+                          ELSE true
+                      END
+                      OR (
+                          upper(p.status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
+                          AND p.status <> upper(p.status COLLATE "C")
+                      )
+                  )
+                ORDER BY p.id
+                LIMIT 1000
+                FOR UPDATE
+            ) s;
+        END IF;
+
+        IF batch_ids IS NULL OR next_id IS NULL THEN
+            COMMIT;
+            EXIT;
+        END IF;
+
         WITH locked AS (
             SELECT p.id, p.category, p.categories, p.venue_type, p.status
             FROM public.marker_edit_proposals p
-            WHERE (last_id IS NULL OR p.id > last_id)
-              AND (
-                  cardinality(p.categories) = 0
-                  OR cardinality(p.categories) > 4
-                  OR array_ndims(p.categories) IS DISTINCT FROM 1
-                  OR array_lower(p.categories, 1) IS DISTINCT FROM 1
-                  OR CASE
-                      WHEN array_ndims(p.categories) = 1 THEN array_position(p.categories, NULL) IS NOT NULL
-                      ELSE true
-                  END
-                  OR (
-                      upper(p.status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
-                      AND p.status <> upper(p.status COLLATE "C")
-                  )
-              )
-            ORDER BY p.id
-            LIMIT 1000
-            FOR UPDATE
+            WHERE p.id = ANY(batch_ids)
         ),
         repaired AS (
             SELECT
@@ -100,111 +140,147 @@ BEGIN
                     ELSE non_null.arr
                 END AS arr
             ) safe_primary
-        ),
-        updated AS (
-            UPDATE public.marker_edit_proposals p
-            SET categories = r.repaired_categories,
-                venue_type = CASE
-                    WHEN r.locked_venue_type IS NOT NULL
-                        AND NOT coalesce('accessible_toilet' = ANY(r.repaired_categories), false)
-                    THEN NULL
-                    ELSE r.locked_venue_type
-                END,
-                status = r.repaired_status
-            FROM repaired r
-            WHERE p.id = r.id
-            RETURNING p.id
         )
-        SELECT
-            (SELECT count(*)::integer FROM locked),
-            (SELECT max(id) FROM locked),
-            (SELECT count(*)::integer FROM updated)
-        INTO batch_count, next_id, updated_count;
+        UPDATE public.marker_edit_proposals p
+        SET categories = r.repaired_categories,
+            venue_type = CASE
+                WHEN r.locked_venue_type IS NOT NULL
+                    AND NOT coalesce('accessible_toilet' = ANY(r.repaired_categories), false)
+                THEN NULL
+                ELSE r.locked_venue_type
+            END,
+            status = r.repaired_status
+        FROM repaired r
+        WHERE p.id = r.id;
 
         COMMIT;
-        EXIT WHEN batch_count = 0 OR next_id IS NULL;
         last_id := next_id;
     END LOOP;
 
     -- 1b. 规范化 marker_image_proposals 可识别的混合大小写 status，兼容 0018/0022 CHECK 验证。
     last_id := NULL;
     LOOP
-        WITH locked AS (
-            SELECT ip.id, ip.status
-            FROM public.marker_image_proposals ip
-            WHERE (last_id IS NULL OR ip.id > last_id)
-              AND upper(ip.status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
-              AND ip.status <> upper(ip.status COLLATE "C")
-            ORDER BY ip.id
-            LIMIT 1000
-            FOR UPDATE
-        ),
-        updated AS (
-            UPDATE public.marker_image_proposals ip
-            SET status = upper(l.status COLLATE "C")
-            FROM locked l
-            WHERE ip.id = l.id
-            RETURNING ip.id
-        )
-        SELECT
-            (SELECT count(*)::integer FROM locked),
-            (SELECT max(id) FROM locked),
-            (SELECT count(*)::integer FROM updated)
-        INTO batch_count, next_id, updated_count;
+        IF last_id IS NULL THEN
+            SELECT array_agg(id ORDER BY id), max(id)
+            INTO batch_ids, next_id
+            FROM (
+                SELECT ip.id
+                FROM public.marker_image_proposals ip
+                WHERE upper(ip.status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
+                  AND ip.status <> upper(ip.status COLLATE "C")
+                ORDER BY ip.id
+                LIMIT 1000
+                FOR UPDATE
+            ) s;
+        ELSE
+            SELECT array_agg(id ORDER BY id), max(id)
+            INTO batch_ids, next_id
+            FROM (
+                SELECT ip.id
+                FROM public.marker_image_proposals ip
+                WHERE ip.id > last_id
+                  AND upper(ip.status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
+                  AND ip.status <> upper(ip.status COLLATE "C")
+                ORDER BY ip.id
+                LIMIT 1000
+                FOR UPDATE
+            ) s;
+        END IF;
+
+        IF batch_ids IS NULL OR next_id IS NULL THEN
+            COMMIT;
+            EXIT;
+        END IF;
+
+        UPDATE public.marker_image_proposals ip
+        SET status = upper(ip.status COLLATE "C")
+        WHERE ip.id = ANY(batch_ids);
 
         COMMIT;
-        EXIT WHEN batch_count = 0 OR next_id IS NULL;
         last_id := next_id;
     END LOOP;
 
     -- 1.5 在修改 map_markers 之前，先锁定并置空指向待修复点位且升级前即已过期的 PENDING 提案 base_content：
     --     0015 已阻止任何新写入产生越界/异常数组，且步骤 1 已将可识别混合大小写状态规范化为全大写 'PENDING'，
-    --     提前置空可彻底关闭步骤 2 裁剪点位后（包括中断窗口及旧 0013 实例上）裁剪碰撞导致的误审批窗口。
+    --     使用与审批守卫完全一致的 `base_marker_version <> m.version` 条件提前置空，可彻底关闭步骤 2
+    --     裁剪点位后（包括中断窗口、旧 0013 实例以及 base_marker_version > m.version 导入行）的裁剪碰撞窗口。
     last_id := NULL;
     LOOP
-        WITH stale_before_repair AS (
-            SELECT p.id
-            FROM public.marker_edit_proposals p
-            JOIN public.map_markers m ON m.id = p.marker_id
-            WHERE (last_id IS NULL OR p.id > last_id)
-              AND p.status = 'PENDING'
-              AND p.base_content IS NOT NULL
-              AND p.base_marker_version < m.version
-              AND (
-                  cardinality(m.categories) = 0
-                  OR cardinality(m.categories) > 4
-                  OR array_ndims(m.categories) IS DISTINCT FROM 1
-                  OR array_lower(m.categories, 1) IS DISTINCT FROM 1
-                  OR CASE
-                      WHEN array_ndims(m.categories) = 1 THEN array_position(m.categories, NULL) IS NOT NULL
-                      ELSE true
-                  END
-              )
-              AND NOT (
-                  p.base_content->'categories' = to_jsonb(m.categories)
-                  AND (p.base_content->>'category') IS NOT DISTINCT FROM m.category::text
-                  AND p.base_content ? 'venue_type'
-                  AND (p.base_content->>'venue_type') IS NOT DISTINCT FROM m.venue_type::text
-              )
-            ORDER BY p.id
-            LIMIT 1000
-            FOR UPDATE OF p
-        ),
-        cleared AS (
-            UPDATE public.marker_edit_proposals p
-            SET base_content = NULL
-            FROM stale_before_repair s
-            WHERE p.id = s.id
-            RETURNING p.id
-        )
-        SELECT
-            (SELECT count(*)::integer FROM stale_before_repair),
-            (SELECT max(id) FROM stale_before_repair),
-            (SELECT count(*)::integer FROM cleared)
-        INTO batch_count, next_id, updated_count;
+        IF last_id IS NULL THEN
+            SELECT array_agg(id ORDER BY id), max(id)
+            INTO batch_ids, next_id
+            FROM (
+                SELECT p.id
+                FROM public.marker_edit_proposals p
+                JOIN public.map_markers m ON m.id = p.marker_id
+                WHERE p.status = 'PENDING'
+                  AND p.base_content IS NOT NULL
+                  AND p.base_marker_version IS NOT NULL
+                  AND p.base_marker_version <> m.version
+                  AND (
+                      cardinality(m.categories) = 0
+                      OR cardinality(m.categories) > 4
+                      OR array_ndims(m.categories) IS DISTINCT FROM 1
+                      OR array_lower(m.categories, 1) IS DISTINCT FROM 1
+                      OR CASE
+                          WHEN array_ndims(m.categories) = 1 THEN array_position(m.categories, NULL) IS NOT NULL
+                          ELSE true
+                      END
+                  )
+                  AND NOT (
+                      p.base_content->'categories' = to_jsonb(m.categories)
+                      AND (p.base_content->>'category') IS NOT DISTINCT FROM m.category::text
+                      AND p.base_content ? 'venue_type'
+                      AND (p.base_content->>'venue_type') IS NOT DISTINCT FROM m.venue_type::text
+                  )
+                ORDER BY p.id
+                LIMIT 1000
+                FOR UPDATE OF p
+            ) s;
+        ELSE
+            SELECT array_agg(id ORDER BY id), max(id)
+            INTO batch_ids, next_id
+            FROM (
+                SELECT p.id
+                FROM public.marker_edit_proposals p
+                JOIN public.map_markers m ON m.id = p.marker_id
+                WHERE p.id > last_id
+                  AND p.status = 'PENDING'
+                  AND p.base_content IS NOT NULL
+                  AND p.base_marker_version IS NOT NULL
+                  AND p.base_marker_version <> m.version
+                  AND (
+                      cardinality(m.categories) = 0
+                      OR cardinality(m.categories) > 4
+                      OR array_ndims(m.categories) IS DISTINCT FROM 1
+                      OR array_lower(m.categories, 1) IS DISTINCT FROM 1
+                      OR CASE
+                          WHEN array_ndims(m.categories) = 1 THEN array_position(m.categories, NULL) IS NOT NULL
+                          ELSE true
+                      END
+                  )
+                  AND NOT (
+                      p.base_content->'categories' = to_jsonb(m.categories)
+                      AND (p.base_content->>'category') IS NOT DISTINCT FROM m.category::text
+                      AND p.base_content ? 'venue_type'
+                      AND (p.base_content->>'venue_type') IS NOT DISTINCT FROM m.venue_type::text
+                  )
+                ORDER BY p.id
+                LIMIT 1000
+                FOR UPDATE OF p
+            ) s;
+        END IF;
+
+        IF batch_ids IS NULL OR next_id IS NULL THEN
+            COMMIT;
+            EXIT;
+        END IF;
+
+        UPDATE public.marker_edit_proposals p
+        SET base_content = NULL
+        WHERE p.id = ANY(batch_ids);
 
         COMMIT;
-        EXIT WHEN batch_count = 0 OR next_id IS NULL;
         last_id := next_id;
     END LOOP;
 
@@ -212,27 +288,64 @@ BEGIN
     --    仅对类别/场所实际发生修复的点位在同一事务内原子持久化修复映射到暂存表。
     last_id := NULL;
     LOOP
+        IF last_id IS NULL THEN
+            SELECT array_agg(id ORDER BY id), max(id)
+            INTO batch_ids, next_id
+            FROM (
+                SELECT m.id
+                FROM public.map_markers m
+                WHERE cardinality(m.categories) = 0
+                   OR cardinality(m.categories) > 4
+                   OR array_ndims(m.categories) IS DISTINCT FROM 1
+                   OR array_lower(m.categories, 1) IS DISTINCT FROM 1
+                   OR CASE
+                       WHEN array_ndims(m.categories) = 1 THEN array_position(m.categories, NULL) IS NOT NULL
+                       ELSE true
+                   END
+                   OR (
+                       upper(m.review_status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
+                       AND m.review_status <> upper(m.review_status COLLATE "C")
+                   )
+                ORDER BY m.id
+                LIMIT 1000
+                FOR UPDATE
+            ) s;
+        ELSE
+            SELECT array_agg(id ORDER BY id), max(id)
+            INTO batch_ids, next_id
+            FROM (
+                SELECT m.id
+                FROM public.map_markers m
+                WHERE m.id > last_id
+                  AND (
+                      cardinality(m.categories) = 0
+                      OR cardinality(m.categories) > 4
+                      OR array_ndims(m.categories) IS DISTINCT FROM 1
+                      OR array_lower(m.categories, 1) IS DISTINCT FROM 1
+                      OR CASE
+                          WHEN array_ndims(m.categories) = 1 THEN array_position(m.categories, NULL) IS NOT NULL
+                          ELSE true
+                      END
+                      OR (
+                          upper(m.review_status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
+                          AND m.review_status <> upper(m.review_status COLLATE "C")
+                      )
+                  )
+                ORDER BY m.id
+                LIMIT 1000
+                FOR UPDATE
+            ) s;
+        END IF;
+
+        IF batch_ids IS NULL OR next_id IS NULL THEN
+            COMMIT;
+            EXIT;
+        END IF;
+
         WITH locked AS (
             SELECT m.id, m.category, m.categories, m.venue_type, m.review_status
             FROM public.map_markers m
-            WHERE (last_id IS NULL OR m.id > last_id)
-              AND (
-                  cardinality(m.categories) = 0
-                  OR cardinality(m.categories) > 4
-                  OR array_ndims(m.categories) IS DISTINCT FROM 1
-                  OR array_lower(m.categories, 1) IS DISTINCT FROM 1
-                  OR CASE
-                      WHEN array_ndims(m.categories) = 1 THEN array_position(m.categories, NULL) IS NOT NULL
-                      ELSE true
-                  END
-                  OR (
-                      upper(m.review_status COLLATE "C") IN ('PENDING', 'APPROVED', 'REJECTED')
-                      AND m.review_status <> upper(m.review_status COLLATE "C")
-                  )
-              )
-            ORDER BY m.id
-            LIMIT 1000
-            FOR UPDATE
+            WHERE m.id = ANY(batch_ids)
         ),
         repaired AS (
             SELECT
@@ -306,44 +419,35 @@ BEGIN
                 m.category::text AS new_category,
                 to_jsonb(m.categories) AS new_categories,
                 m.venue_type::text AS new_venue_type
-        ),
-        staged AS (
-            INSERT INTO public._lycoris_0021_marker_repairs (
-                marker_id,
-                old_category,
-                old_categories,
-                old_venue_type,
-                new_category,
-                new_categories,
-                new_venue_type
-            )
-            SELECT
-                u.marker_id,
-                u.old_category,
-                u.old_categories,
-                u.old_venue_type,
-                u.new_category,
-                u.new_categories,
-                u.new_venue_type
-            FROM updated u
-            WHERE u.categories_need_repair
-            ON CONFLICT (marker_id) DO UPDATE SET
-                old_category = EXCLUDED.old_category,
-                old_categories = EXCLUDED.old_categories,
-                old_venue_type = EXCLUDED.old_venue_type,
-                new_category = EXCLUDED.new_category,
-                new_categories = EXCLUDED.new_categories,
-                new_venue_type = EXCLUDED.new_venue_type
-            RETURNING marker_id
+        )
+        INSERT INTO public._lycoris_0021_marker_repairs (
+            marker_id,
+            old_category,
+            old_categories,
+            old_venue_type,
+            new_category,
+            new_categories,
+            new_venue_type
         )
         SELECT
-            (SELECT count(*)::integer FROM locked),
-            (SELECT max(id) FROM locked),
-            (SELECT count(*)::integer FROM staged)
-        INTO batch_count, next_id, updated_count;
+            u.marker_id,
+            u.old_category,
+            u.old_categories,
+            u.old_venue_type,
+            u.new_category,
+            u.new_categories,
+            u.new_venue_type
+        FROM updated u
+        WHERE u.categories_need_repair
+        ON CONFLICT (marker_id) DO UPDATE SET
+            old_category = EXCLUDED.old_category,
+            old_categories = EXCLUDED.old_categories,
+            old_venue_type = EXCLUDED.old_venue_type,
+            new_category = EXCLUDED.new_category,
+            new_categories = EXCLUDED.new_categories,
+            new_venue_type = EXCLUDED.new_venue_type;
 
         COMMIT;
-        EXIT WHEN batch_count = 0 OR next_id IS NULL;
         last_id := next_id;
     END LOOP;
 
@@ -453,87 +557,100 @@ BEGIN
         END LOOP;
     END IF;
 
-    -- 4. 分批回填 map_markers.reviewed_at（所有 moderation_events 查询均走 moderation_events_marker_idx）。
+    -- 4. 分批回填 map_markers.reviewed_at（所有 moderation_events 查询均走 moderation_events_marker_idx，
+    --    首页与后续页拆分保证 PL/pgSQL 通用计划下始终走主键索引定位）。
     last_id := NULL;
     LOOP
-        WITH batch AS (
-            SELECT id
-            FROM public.map_markers
-            WHERE (last_id IS NULL OR id > last_id)
-              AND review_status <> 'PENDING'
-              AND reviewed_at IS NULL
-            ORDER BY id
-            LIMIT 1000
-            FOR UPDATE
-        ),
-        updated AS (
-            UPDATE public.map_markers m
-            SET reviewed_at = coalesce(
-                CASE
-                    WHEN m.review_status = 'APPROVED' THEN coalesce(
-                        (
-                            SELECT CASE
-                                WHEN latest.action IN ('approve', 'approve_with_changes') THEN latest.created_at
-                                WHEN latest.action = 'reject' THEN coalesce(
-                                    (
-                                        SELECT min(e2.created_at)
-                                        FROM public.moderation_events e2
-                                        WHERE e2.marker_id = m.id
-                                          AND (
-                                              (e2.target_kind = 'marker' AND e2.action = 'edit')
-                                              OR (e2.target_kind = 'edit' AND e2.action IN ('approve', 'approve_with_changes'))
-                                          )
-                                          AND (e2.created_at, e2.id) > (latest.created_at, latest.id)
-                                    ),
-                                    m.updated_at
-                                )
-                            END
-                            FROM (
-                                SELECT e.id, e.action, e.created_at
-                                FROM public.moderation_events e
-                                WHERE e.marker_id = m.id
-                                  AND e.target_kind = 'marker'
-                                  AND e.action IN ('approve', 'approve_with_changes', 'reject')
-                                ORDER BY e.created_at DESC, e.id DESC
-                                LIMIT 1
-                            ) latest
-                        ),
-                        (
-                            SELECT min(e2.created_at)
-                            FROM public.moderation_events e2
-                            WHERE e2.marker_id = m.id
-                              AND (
-                                  (e2.target_kind = 'marker' AND e2.action = 'edit')
-                                  OR (e2.target_kind = 'edit' AND e2.action IN ('approve', 'approve_with_changes'))
-                              )
-                        )
+        IF last_id IS NULL THEN
+            SELECT array_agg(id ORDER BY id), max(id)
+            INTO batch_ids, next_id
+            FROM (
+                SELECT id
+                FROM public.map_markers
+                WHERE review_status <> 'PENDING'
+                  AND reviewed_at IS NULL
+                ORDER BY id
+                LIMIT 1000
+                FOR UPDATE
+            ) s;
+        ELSE
+            SELECT array_agg(id ORDER BY id), max(id)
+            INTO batch_ids, next_id
+            FROM (
+                SELECT id
+                FROM public.map_markers
+                WHERE id > last_id
+                  AND review_status <> 'PENDING'
+                  AND reviewed_at IS NULL
+                ORDER BY id
+                LIMIT 1000
+                FOR UPDATE
+            ) s;
+        END IF;
+
+        IF batch_ids IS NULL OR next_id IS NULL THEN
+            COMMIT;
+            EXIT;
+        END IF;
+
+        UPDATE public.map_markers m
+        SET reviewed_at = coalesce(
+            CASE
+                WHEN m.review_status = 'APPROVED' THEN coalesce(
+                    (
+                        SELECT CASE
+                            WHEN latest.action IN ('approve', 'approve_with_changes') THEN latest.created_at
+                            WHEN latest.action = 'reject' THEN coalesce(
+                                (
+                                    SELECT min(e2.created_at)
+                                    FROM public.moderation_events e2
+                                    WHERE e2.marker_id = m.id
+                                      AND (
+                                          (e2.target_kind = 'marker' AND e2.action = 'edit')
+                                          OR (e2.target_kind = 'edit' AND e2.action IN ('approve', 'approve_with_changes'))
+                                      )
+                                      AND (e2.created_at, e2.id) > (latest.created_at, latest.id)
+                                ),
+                                m.updated_at
+                            )
+                        END
+                        FROM (
+                            SELECT e.id, e.action, e.created_at
+                            FROM public.moderation_events e
+                            WHERE e.marker_id = m.id
+                              AND e.target_kind = 'marker'
+                              AND e.action IN ('approve', 'approve_with_changes', 'reject')
+                            ORDER BY e.created_at DESC, e.id DESC
+                            LIMIT 1
+                        ) latest
+                    ),
+                    (
+                        SELECT min(e2.created_at)
+                        FROM public.moderation_events e2
+                        WHERE e2.marker_id = m.id
+                          AND (
+                              (e2.target_kind = 'marker' AND e2.action = 'edit')
+                              OR (e2.target_kind = 'edit' AND e2.action IN ('approve', 'approve_with_changes'))
+                          )
                     )
-                    WHEN m.review_status = 'REJECTED' THEN (
-                        SELECT e.created_at
-                        FROM public.moderation_events e
-                        WHERE e.marker_id = m.id
-                          AND e.target_kind = 'marker'
-                          AND e.action = 'reject'
-                        ORDER BY e.created_at DESC, e.id DESC
-                        LIMIT 1
-                    )
-                END,
-                m.updated_at
-            )
-            FROM batch b
-            WHERE m.id = b.id
-              AND m.review_status <> 'PENDING'
-              AND m.reviewed_at IS NULL
-            RETURNING m.id
+                )
+                WHEN m.review_status = 'REJECTED' THEN (
+                    SELECT e.created_at
+                    FROM public.moderation_events e
+                    WHERE e.marker_id = m.id
+                      AND e.target_kind = 'marker'
+                      AND e.action = 'reject'
+                    ORDER BY e.created_at DESC, e.id DESC
+                    LIMIT 1
+                )
+            END,
+            m.updated_at
         )
-        SELECT
-            (SELECT count(*)::integer FROM batch),
-            (SELECT max(id) FROM batch),
-            (SELECT count(*)::integer FROM updated)
-        INTO batch_count, next_id, updated_count;
+        WHERE m.id = ANY(batch_ids)
+          AND m.review_status <> 'PENDING'
+          AND m.reviewed_at IS NULL;
 
         COMMIT;
-        EXIT WHEN batch_count = 0 OR next_id IS NULL;
         last_id := next_id;
     END LOOP;
 

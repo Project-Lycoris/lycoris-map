@@ -3,6 +3,7 @@ import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router'
 import { CategoryBadge, DesignButton } from '@/shared/ui/design-primitives'
 import { categoryBadges, categoryLabels, publicImageUrl } from '@/features/places/model'
+import { ApiError } from '@/shared/api/ApiError'
 import { readAccountPlace } from '@/shared/api/privatePlaces'
 import type { MarkerText } from '@/shared/api/markerWrites'
 import { useAdminUi } from './ui'
@@ -115,40 +116,35 @@ export function ReviewQueue() {
     editBaselines.forEach((item, index) => {
         const baseline = baselineQueries[index]
         if (!baseline || baseline.isPending || baseline.isError) {
+            verifyingKeys.add(item.key)
             blockedApproveKeys.add(item.key)
             return
         }
         const mismatch = editVerdictMismatch(item.edit, baseline.data)
         if (mismatch === 'list') {
             const seenVersion = baseline.data!.version
-            if (failedListVersions.get(item.key) === seenVersion) {
-                verifyingKeys.add(item.key)
-                blockedApproveKeys.add(item.key)
-                return
+            verifyingKeys.add(item.key)
+            blockedApproveKeys.add(item.key)
+            if (
+                failedListVersions.get(item.key) !== seenVersion &&
+                refetchedListVersions.get(item.key) !== seenVersion &&
+                refetchingListVersions.current.get(item.key) !== seenVersion
+            ) {
+                pendingListRefetches.push([item.key, seenVersion])
             }
-            if (refetchedListVersions.get(item.key) !== seenVersion) {
-                verifyingKeys.add(item.key)
-                blockedApproveKeys.add(item.key)
-                if (refetchingListVersions.current.get(item.key) !== seenVersion) {
-                    pendingListRefetches.push([item.key, seenVersion])
-                }
-                return
-            }
+            return
         } else if (mismatch === 'detail') {
             const listVersion = item.edit.currentMarkerVersion!
-            if (failedDetailVersions.get(item.key) === listVersion) {
-                verifyingKeys.add(item.key)
-                blockedApproveKeys.add(item.key)
-                return
+            verifyingKeys.add(item.key)
+            blockedApproveKeys.add(item.key)
+            if (
+                failedDetailVersions.get(item.key) !== listVersion &&
+                refetchedDetailVersions.get(item.key) !== listVersion &&
+                refetchingDetailVersions.current.get(item.key) !== listVersion
+            ) {
+                pendingDetailRefetches.push([item.key, listVersion, index])
             }
-            if (refetchedDetailVersions.get(item.key) !== listVersion) {
-                verifyingKeys.add(item.key)
-                blockedApproveKeys.add(item.key)
-                if (refetchingDetailVersions.current.get(item.key) !== listVersion) {
-                    pendingDetailRefetches.push([item.key, listVersion, index])
-                }
-                return
-            }
+            return
         }
         if (isEditProposalStale(item.edit, baseline.data)) {
             staleKeys.add(item.key)
@@ -208,13 +204,17 @@ export function ReviewQueue() {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [detailRefetchSignature])
 
-    const handleRefresh = () => {
+    const resetVerdictTrackers = useCallback(() => {
         refetchingListVersions.current.clear()
         refetchingDetailVersions.current.clear()
         setRefetchedListVersions(new Map())
         setFailedListVersions(new Map())
         setRefetchedDetailVersions(new Map())
         setFailedDetailVersions(new Map())
+    }, [])
+
+    const handleRefresh = () => {
+        resetVerdictTrackers()
         void query.refetch()
         void client.invalidateQueries({ queryKey: [...work.prefix, 'current'] })
     }
@@ -256,6 +256,10 @@ export function ReviewQueue() {
         },
         [client, work.prefix, work.session.scope],
     )
+    const handleConflict = useCallback(() => {
+        resetVerdictTrackers()
+        void refreshModeration(client, work.prefix, work.session.scope)
+    }, [client, resetVerdictTrackers, work.prefix, work.session.scope])
     // This view is keyed by account, so the owner is fixed for its lifetime.
     const owner = useRef(work.session.scope).current
     const undo = useUndoQueue({
@@ -266,6 +270,7 @@ export function ReviewQueue() {
         language: 'zh',
         onRestore: restore,
         onCommit: commit,
+        onConflict: handleConflict,
     })
 
     useEffect(() => {
@@ -340,21 +345,26 @@ export function ReviewQueue() {
         changes: MarkerText,
         expectedVersion?: number,
     ) => {
-        await work.run((signal) =>
-            api.moderate(
-                item.kind === 'marker' ? 'markers' : 'edits',
-                item.id,
-                'approve',
-                'zh',
-                signal,
-                {
-                    changes,
-                    ...(item.kind === 'marker'
-                        ? { expectedVersion: expectedVersion ?? item.marker.version }
-                        : {}),
-                },
-            ),
-        )
+        try {
+            await work.run((signal) =>
+                api.moderate(
+                    item.kind === 'marker' ? 'markers' : 'edits',
+                    item.id,
+                    'approve',
+                    'zh',
+                    signal,
+                    {
+                        changes,
+                        ...(item.kind === 'marker'
+                            ? { expectedVersion: expectedVersion ?? item.marker.version }
+                            : {}),
+                    },
+                ),
+            )
+        } catch (error) {
+            if (error instanceof ApiError && error.status === 409) handleConflict()
+            throw error
+        }
         removeAndSelectNext([item])
         commit([item])
     }

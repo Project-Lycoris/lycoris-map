@@ -62,20 +62,33 @@ impl MarkerRepository {
         .await
     }
 
-    /// 译文模糊匹配（keyset 分页，哈希有效性由服务层校验）。
+    /// 译文模糊匹配（keyset 分页，首页与后续页拆分使通用计划可走无条件主键下界；哈希有效性由服务层校验）。
     pub async fn search_translations(
         &self,
         pattern: &str,
         after_id: Option<i64>,
     ) -> Result<Vec<SearchTranslationRow>, sqlx::Error> {
-        sqlx::query_file_as!(
-            SearchTranslationRow,
-            "src/modules/markers/sql/search_translations.sql",
-            pattern,
-            after_id
-        )
-        .fetch_all(&self.pool)
-        .await
+        match after_id {
+            None => {
+                sqlx::query_file_as!(
+                    SearchTranslationRow,
+                    "src/modules/markers/sql/search_translations.sql",
+                    pattern,
+                )
+                .fetch_all(&self.pool)
+                .await
+            }
+            Some(after_id) => {
+                sqlx::query_file_as!(
+                    SearchTranslationRow,
+                    "src/modules/markers/sql/search_translations_after.sql",
+                    pattern,
+                    after_id,
+                )
+                .fetch_all(&self.pool)
+                .await
+            }
+        }
     }
 
     /// 可解析坐标的容差匹配。
