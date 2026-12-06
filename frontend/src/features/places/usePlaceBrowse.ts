@@ -369,6 +369,7 @@ export function usePlaceBrowse(
         openNowOnly,
         hasActiveFilters,
         filterEvent,
+        isPlaceholder: activeQuery.isPlaceholderData,
         toggleCategoryFilter,
         toggleOpenNow,
         clearFilters,

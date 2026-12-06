@@ -559,3 +559,124 @@ it('tracks wrapped filter bar height and mobile notice clearance to avoid obscur
         expect(mobileShell.style.getPropertyValue('--map-notices-clearance')).toBe('0px'),
     )
 })
+
+it('waits for placeholderData to settle before announcing updated category filter counts', async () => {
+    vi.stubGlobal('innerWidth', 1440)
+    vi.stubGlobal('matchMedia', () => ({
+        matches: false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+    }))
+    vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(
+        () => [{ width: 100, height: 40 }] as unknown as DOMRectList,
+    )
+    const toilet = syntheticPlace({
+        id: 21,
+        title: 'Station Toilet',
+        category: 'accessible_toilet',
+        categories: ['accessible_toilet'],
+    })
+    const nursing = syntheticPlace({
+        id: 22,
+        title: 'Mall Nursing',
+        category: 'baby_room',
+        categories: ['baby_room'],
+    })
+    let resolveBoth: ((response: Response) => void) | undefined
+    vi.stubGlobal(
+        'fetch',
+        vi.fn((input) => {
+            const parsed = new URL(String(input), 'http://localhost')
+            const categories = (parsed.searchParams.get('categories') ?? '')
+                .split(',')
+                .filter(Boolean)
+            if (categories.includes('accessible_toilet') && categories.includes('baby_room')) {
+                return new Promise<Response>((resolve) => {
+                    resolveBoth = resolve
+                })
+            }
+            if (categories.includes('accessible_toilet')) {
+                return Promise.resolve(
+                    new Response(JSON.stringify([toilet]), {
+                        headers: { 'Content-Type': 'application/json' },
+                    }),
+                )
+            }
+            return Promise.resolve(
+                new Response(JSON.stringify([toilet, nursing]), {
+                    headers: { 'Content-Type': 'application/json' },
+                }),
+            )
+        }),
+    )
+    const client = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    clients.push(client)
+    render(
+        <QueryClientProvider client={client}>
+            <MemoryRouter initialEntries={['/?lang=en']}>
+                <LanguageProvider override="en">
+                    <PreferencesProvider>
+                        <MapPage />
+                    </PreferencesProvider>
+                </LanguageProvider>
+            </MemoryRouter>
+        </QueryClientProvider>,
+    )
+    await waitFor(() => expect(document.querySelector('#map-place-21')).not.toBeNull())
+    fireEvent.click(screen.getByRole('button', { name: 'Filter: Accessible Toilets' }))
+    expect(await screen.findByText('Showing 1 matching places')).toBeInTheDocument()
+
+    // Add Nursing while its viewport fetch is still in flight (placeholderData holds Toilets only).
+    fireEvent.click(screen.getByRole('button', { name: 'Filter: Nursing Rooms' }))
+    await waitFor(() => expect(resolveBoth).toBeDefined())
+    resolveBoth!(
+        new Response(JSON.stringify([toilet, nursing]), {
+            headers: { 'Content-Type': 'application/json' },
+        }),
+    )
+    expect(await screen.findByText('Showing 2 matching places')).toBeInTheDocument()
+})
+
+it('handles mobile skip links on Settings and Nearby panels, and applies OS prefers-contrast: more', async () => {
+    // Mobile Settings panel: Skip to map controls closes the full-screen panel and focuses #map-source.
+    mountMapPage('/maps?panel=settings&lang=en', true)
+    expect(document.getElementById('map-shell')).toHaveAttribute('data-panel', 'settings')
+    fireEvent.click(screen.getByRole('link', { name: 'Skip to map controls' }))
+    await waitFor(() =>
+        expect(document.getElementById('map-shell')).toHaveAttribute('data-snap', 'collapsed'),
+    )
+    await waitFor(() => expect(document.getElementById('map-source')).toHaveFocus())
+
+    // Mobile Nearby panel: Skip to search and places focuses the Nearby heading.
+    cleanup()
+    mountMapPage('/maps?panel=nearby&lang=en', true)
+    const nearbyHeading = await screen.findByRole('heading', { name: 'Nearby' })
+    fireEvent.click(screen.getByRole('link', { name: 'Skip to search and places' }))
+    expect(nearbyHeading).toHaveFocus()
+
+    // OS prefers-contrast: more activates full data-contrast="high" and turns off in one click.
+    cleanup()
+    vi.stubGlobal('matchMedia', (query: string) => ({
+        media: query,
+        matches: query === '(prefers-contrast: more)',
+        addEventListener: () => {},
+        removeEventListener: () => {},
+    }))
+    render(
+        <MemoryRouter>
+            <LanguageProvider override="en">
+                <PreferencesProvider>
+                    <SettingsContent panel="display" />
+                </PreferencesProvider>
+            </LanguageProvider>
+        </MemoryRouter>,
+    )
+    expect(document.documentElement.getAttribute('data-contrast')).toBe('high')
+    const contrastSwitch = screen.getByRole('switch', { name: 'High contrast mode' })
+    expect(contrastSwitch).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(contrastSwitch)
+    expect(contrastSwitch).toHaveAttribute('aria-checked', 'false')
+    expect(document.documentElement.getAttribute('data-contrast')).toBe('standard')
+})

@@ -425,7 +425,7 @@ export function MapShell({
     useEffect(() => {
         const event = browse?.filterEvent
         if (!event || event.id === announcedFilterId.current) return
-        if (browse.state.pending) return
+        if (browse.state.pending || browse.isPlaceholder) return
         announcedFilterId.current = event.id
         if (event.kind === 'clear' || !browse.hasActiveFilters) {
             setFilterAnnouncement(ui.text('Filters cleared'))
@@ -437,6 +437,7 @@ export function MapShell({
     }, [
         browse?.filterEvent,
         browse?.state.pending,
+        browse?.isPlaceholder,
         browse?.hasActiveFilters,
         browse?.markers.length,
         ui,
@@ -487,12 +488,88 @@ export function MapShell({
             target?.focus({ preventScroll: true })
         }
         if (mobile && sheetTop < 142) {
-            setSnap('collapsed')
+            const nextParams = new URLSearchParams(location.search)
+            for (const field of ['panel', 'markerId', 'nearbyCategory']) nextParams.delete(field)
+            nextParams.set(mobileFixture ? 'screen' : 'snap', 'collapsed')
+            void navigate(
+                { pathname: location.pathname, search: nextParams.toString(), hash: location.hash },
+                { replace: true, state: null },
+            )
             requestAnimationFrame(focusControl)
             return
         }
         focusControl()
     }
+    const politeNotices: {
+        key: string
+        message: string
+        onRetry?: (() => void) | undefined
+        autoDismissMs?: number | undefined
+    }[] = []
+    if (editNotice) politeNotices.push({ key: `edit:${editNotice}`, message: editNotice })
+    if (sourceFailure) {
+        politeNotices.push({
+            key: `source:${sourceFailure.id}`,
+            message: sourceFailure.exhausted
+                ? 'Map sources are unavailable. Check your connection and try again.'
+                : ui.text('Map could not load. Switched to {source}.', {
+                      source: mapSourceNames[preferences.source],
+                  }),
+            onRetry: sourceFailure.exhausted ? retrySource : undefined,
+        })
+    }
+    if (browse && (browse.location.error || browse.location.pending)) {
+        politeNotices.push({
+            key: browse.location.pending
+                ? 'locating'
+                : `${browse.location.errorId}:${browse.location.error}`,
+            message: browse.location.pending ? 'Finding your location…' : browse.location.error!,
+            onRetry:
+                !browse.location.pending && browse.location.error
+                    ? () => browse.location.locate()
+                    : undefined,
+            autoDismissMs:
+                !browse.location.pending && browse.location.automaticError ? 6000 : undefined,
+        })
+    }
+    if (browse?.state.loading) {
+        politeNotices.push({ key: 'places-loading', message: 'Loading places…' })
+    }
+    if (browse && (browse.state.error || browse.detailState.error)) {
+        politeNotices.push({
+            key: `places:${browse.detailState.error || browse.state.error}`,
+            message: (browse.detailState.error || browse.state.error)!,
+            onRetry: browse.detailState.error
+                ? browse.detailState.retryable === false
+                    ? undefined
+                    : browse.detailState.retry
+                : browse.state.retry,
+        })
+    }
+    const [dismissedNotices, setDismissedNotices] = useState<ReadonlySet<string>>(() => new Set())
+    const activeNoticeKeys = politeNotices.map((notice) => notice.key).join('\0')
+    useEffect(() => {
+        const active = new Set(activeNoticeKeys ? activeNoticeKeys.split('\0') : [])
+        setDismissedNotices((previous) => {
+            if (!previous.size) return previous
+            let changed = false
+            const next = new Set<string>()
+            for (const key of previous) {
+                if (active.has(key)) next.add(key)
+                else changed = true
+            }
+            return changed ? next : previous
+        })
+    }, [activeNoticeKeys])
+    const visiblePoliteNotices = politeNotices.filter((notice) => !dismissedNotices.has(notice.key))
+    const dismissPoliteNotice = useCallback((key: string) => {
+        setDismissedNotices((previous) => {
+            if (previous.has(key)) return previous
+            const next = new Set(previous)
+            next.add(key)
+            return next
+        })
+    }, [])
     const filterBarRef = useRef<HTMLDivElement>(null)
     const noticesRef = useRef<HTMLDivElement>(null)
     const [overlayMetrics, setOverlayMetrics] = useState<{
@@ -811,7 +888,11 @@ export function MapShell({
                             className="map-filter-chip chip-clear"
                             onClick={() => {
                                 browse.clearFilters()
-                                firstFilterChipRef.current?.focus({ preventScroll: true })
+                                firstFilterChipRef.current?.focus()
+                                firstFilterChipRef.current?.scrollIntoView?.({
+                                    inline: 'nearest',
+                                    block: 'nearest',
+                                })
                             }}
                         >
                             <span>{ui.text('Clear filters')}</span>
@@ -822,7 +903,11 @@ export function MapShell({
                             className="map-filter-chip chip-search-area"
                             onClick={() => {
                                 browse.refreshNearbyHere()
-                                firstFilterChipRef.current?.focus({ preventScroll: true })
+                                firstFilterChipRef.current?.focus()
+                                firstFilterChipRef.current?.scrollIntoView?.({
+                                    inline: 'nearest',
+                                    block: 'nearest',
+                                })
                             }}
                         >
                             <span>{ui.text('Search this area')}</span>
@@ -841,32 +926,14 @@ export function MapShell({
             >
                 {sessionNotice ? ui.message(sessionNotice) : ''}
             </div>
-            <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-                {[
-                    editNotice ? ui.message(editNotice) : '',
-                    sourceFailure
-                        ? sourceFailure.exhausted
-                            ? ui.text(
-                                  'Map sources are unavailable. Check your connection and try again.',
-                              )
-                            : ui.text('Map could not load. Switched to {source}.', {
-                                  source: mapSourceNames[preferences.source],
-                              })
-                        : '',
-                    browse && (browse.location.error || browse.location.pending)
-                        ? ui.message(
-                              browse.location.pending
-                                  ? 'Finding your location…'
-                                  : browse.location.error!,
-                          )
-                        : '',
-                    browse?.state.loading ? ui.text('Loading places…') : '',
-                    browse && (browse.state.error || browse.detailState.error)
-                        ? ui.message((browse.detailState.error || browse.state.error)!)
-                        : '',
-                ]
-                    .filter(Boolean)
-                    .join(' ')}
+            <div
+                className="sr-only"
+                data-live-region="notices"
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+            >
+                {visiblePoliteNotices.map((notice) => ui.message(notice.message)).join(' ')}
             </div>
             {mobile && !picking && (
                 <MobileSheet
@@ -1020,61 +1087,16 @@ export function MapShell({
                         onDismiss={onDismissSessionNotice}
                     />
                 )}
-                {editNotice && <MapNotice key={editNotice} message={editNotice} />}
-                {sourceFailure && (
-                    <MapNotice
-                        key={sourceFailure.id}
-                        message={
-                            sourceFailure.exhausted
-                                ? 'Map sources are unavailable. Check your connection and try again.'
-                                : ui.text('Map could not load. Switched to {source}.', {
-                                      source: mapSourceNames[preferences.source],
-                                  })
-                        }
-                        onRetry={sourceFailure.exhausted ? retrySource : undefined}
-                    />
-                )}
                 {!sample && <HeadingPermission />}
-                {browse && (browse.location.error || browse.location.pending) && (
+                {visiblePoliteNotices.map((notice) => (
                     <MapNotice
-                        key={
-                            browse.location.pending
-                                ? 'locating'
-                                : `${browse.location.errorId}:${browse.location.error}`
-                        }
-                        message={
-                            browse.location.pending
-                                ? 'Finding your location…'
-                                : browse.location.error!
-                        }
-                        onRetry={
-                            !browse.location.pending && browse.location.error
-                                ? () => browse.location.locate()
-                                : undefined
-                        }
-                        autoDismissMs={
-                            !browse.location.pending && browse.location.automaticError
-                                ? 6000
-                                : undefined
-                        }
+                        key={notice.key}
+                        message={notice.message}
+                        onRetry={notice.onRetry}
+                        autoDismissMs={notice.autoDismissMs}
+                        onDismiss={() => dismissPoliteNotice(notice.key)}
                     />
-                )}
-                {browse?.state.loading && (
-                    <MapNotice key="places-loading" message="Loading places…" />
-                )}
-                {browse && (browse.state.error || browse.detailState.error) && (
-                    <MapNotice
-                        key={`places:${browse.detailState.error || browse.state.error}`}
-                        message={(browse.detailState.error || browse.state.error)!}
-                        onRetry={
-                            browse.detailState.error
-                                ? browse.detailState.retryable === false
-                                    ? undefined
-                                    : browse.detailState.retry
-                                : browse.state.retry
-                        }
-                    />
-                )}
+                ))}
             </div>
         </main>
     )

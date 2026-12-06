@@ -151,7 +151,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
         const root = document.documentElement
         if (preferences.theme === 'system') root.removeAttribute('data-theme')
         else root.setAttribute('data-theme', preferences.theme)
-        if (stored.highContrast === true) root.setAttribute('data-contrast', 'high')
+        if (preferences.highContrast) root.setAttribute('data-contrast', 'high')
         else if (stored.highContrast === false) root.setAttribute('data-contrast', 'standard')
         else root.removeAttribute('data-contrast')
         if (preferences.textScale === 'large') root.setAttribute('data-text-scale', 'large')
@@ -161,7 +161,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
             root.removeAttribute('data-contrast')
             root.removeAttribute('data-text-scale')
         }
-    }, [preferences.theme, stored.highContrast, preferences.textScale])
+    }, [preferences.theme, preferences.highContrast, stored.highContrast, preferences.textScale])
     const sourceFailure: SourceFailure = failed.length
         ? { exhausted: !available, id: `${sourceAttempt}/${failed.length}` }
         : null
