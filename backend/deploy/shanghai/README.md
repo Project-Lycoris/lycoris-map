@@ -62,6 +62,24 @@ the changed services with this stack's
 `compose.yml` and `/opt/lycoris/private/deploy.env`. Do not deploy against the retired
 Korea stack or copy its historical database over new Shanghai writes.
 
+### Mixed-version rolling upgrade (`RESUMABLE_UPLOAD_CHUNKS_ENABLED`)
+
+On single-instance in-place cutover (stop the old container, run `--migrate`, then
+start the new container), the default `RESUMABLE_UPLOAD_CHUNKS_ENABLED=true` is safe:
+the new binary transparently completes in-flight 0013 uploads staged in
+`marker_image_uploads.staged_bytes` while storing new uploads in
+`marker_image_upload_chunks`.
+
+If a 0013 instance and a post-0016 instance will ever share live traffic during a
+rolling rollout:
+1. Run `--migrate` and set `RESUMABLE_UPLOAD_CHUNKS_ENABLED=false` in
+   `/opt/lycoris/private/app.env` **before** routing traffic to any post-0016
+   instance, so both versions write to `staged_bytes` and can complete each other's
+   in-flight uploads.
+2. Drain and stop the last 0013 instance.
+3. Remove `RESUMABLE_UPLOAD_CHUNKS_ENABLED=false` (or set it to `true`) and recreate
+   the app container to switch new uploads onto `marker_image_upload_chunks`.
+
 An application rollback must preserve new user writes. Do not blindly restore the
 old source database after public cutover, drop volumes, or lower ID sequences.
 

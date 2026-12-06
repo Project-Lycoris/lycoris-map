@@ -9,14 +9,16 @@ use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
 use common::{TempDatabase, connect_redis, test_redis_url, unique_cache_namespace};
+use fred::prelude::KeysInterface as _;
 use image::{ExtendedColorType, ImageEncoder};
 use lycoris_backend::app::{AppState, build_router};
 use lycoris_backend::config::Config;
-use lycoris_backend::migrate::{self, MIGRATOR};
+use lycoris_backend::migrate::{self, MANAGED_CONCURRENT_INDEXES, MIGRATOR, MigrationError};
 use lycoris_backend::modules::markers::cache::MarkerCache;
 use lycoris_backend::modules::markers::localization::source_hash_components;
 use lycoris_backend::modules::markers::write::MarkerWriteService;
 use lycoris_backend::modules::markers::write_model::{Actor, MarkerUpdateRequest, WriteError};
+use lycoris_backend::ratelimit::{RateLimitOutcome, RegisterRateLimiter, request_id_key};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -228,31 +230,30 @@ async fn migration_0014_0015_validated_constraints_and_real_analyzed_query_plans
         "全部 CHECK 约束必须已验证（兼容 verify-copy.py）"
     );
 
-    for index in [
-        "idx_map_markers_active_location_geom_gist",
-        "idx_map_markers_active_location_geog_gist",
-        "idx_map_markers_active_search_trgm",
-        "idx_map_marker_translations_search_trgm",
-        "idx_map_markers_pending_public",
-        "idx_map_markers_user_public_id",
-        "idx_map_markers_mark_image",
-        "idx_marker_edit_proposals_pending",
-        "idx_marker_image_proposals_pending",
-        "idx_marker_image_proposals_image_url",
-        "idx_marker_favorites_user_id",
-        "idx_marker_favorites_marker_id",
-        "idx_users_username",
-        "idx_users_lower_username",
-        "idx_users_lower_email",
-    ] {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = $1)",
+    // 所有 22 个托管并发索引必须与 MANAGED_CONCURRENT_INDEXES 规格的 pg_get_indexdef 精确一致。
+    for spec in MANAGED_CONCURRENT_INDEXES {
+        let actual: Option<(String, bool, bool, String)> = sqlx::query_as(
+            "SELECT tbl.relname::text, i.indisunique, i.indisvalid, pg_get_indexdef(i.indexrelid)
+             FROM pg_index i
+             JOIN pg_class c ON c.oid = i.indexrelid
+             JOIN pg_class tbl ON tbl.oid = i.indrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND c.relname = $1",
         )
-        .bind(index)
-        .fetch_one(&pool)
+        .bind(spec.name)
+        .fetch_optional(&pool)
         .await
         .unwrap();
-        assert!(exists, "缺少预期索引 {index}");
+        let (tbl, unique, valid, def) =
+            actual.unwrap_or_else(|| panic!("缺少预期索引 {}", spec.name));
+        assert_eq!(tbl, spec.table);
+        assert!(!unique);
+        assert!(valid);
+        assert_eq!(
+            def, spec.expected_def,
+            "pg_get_indexdef 与 MANAGED_CONCURRENT_INDEXES 不一致: {}",
+            spec.name
+        );
     }
 
     // 2. 注入有统计代表性的 1500 条公开分布点位 + 1 条待审点位，运行 ANALYZE 后在不关闭顺序扫描的情况下
@@ -450,9 +451,12 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .unwrap();
 
     // 插入 0013 存量点位：
-    // 1) 普通 5 分类越界数组（测试 0015 裁剪 + 0014 在途上传兼容）；
-    // 2) venue_type 非空且 'accessible_toilet' 位于第 5 位的合法 0013 点位与编辑提案（测试 venue-safe 裁剪）；
-    // 3) 先被 reject、再经 0013 管理员直编（action='edit'）恢复 APPROVED、随后又被再次 edit 的点位（测试 reviewed_at 精确回填）。
+    // 1) 普通 5 分类越界数组（测试 0021 裁剪 + 0016 在途上传兼容）；
+    // 2) venue_type 非空且 slots 2..4 含 NULL、第 5 位为 'accessible_toilet' 的合法 0013 点位与编辑提案（测试 null-safe venue 修复）；
+    // 3) 显式 id <= 0（id = 0）且 5 分类越界的历史导入点位（测试 0021 无下界首批游标）；
+    // 4) 先被 reject、再经 0013 管理员直编恢复 APPROVED、随后又被再次 edit 的点位；
+    // 5) 历史 PENDING 经管理员直编（action='edit'）首次通过、随后停用恢复的点位；
+    // 6) 历史 PENDING 经编辑提案通过（target_kind='edit', action='approve'）首次通过、随后停用的点位。
     let marker_id: i64 = sqlx::query_scalar(
         "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
             review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
@@ -466,12 +470,24 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .await
     .unwrap();
 
+    sqlx::query(
+        "INSERT INTO map_markers (id, lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (0, 31.2305, 121.4705, 'accessible_toilet',
+            ARRAY['accessible_toilet','baby_room','friendly_clinic','self_definition','zero_id_extra'],
+            '零号历史导入点', true, true, 'APPROVED', 'legacy-u', $1, true, 1, now() - interval '2 days', now() - interval '1 day')",
+    )
+    .bind(&owner_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
     let venue_marker_id: i64 = sqlx::query_scalar(
         "INSERT INTO map_markers (lat, lng, category, categories, venue_type, title, is_public, is_active,
             review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
          VALUES (31.231, 121.471, 'baby_room',
-            ARRAY['baby_room','friendly_clinic','self_definition','extra_legacy','accessible_toilet'],
-            'mall', '0013商场第5位无障碍', true, true, 'APPROVED', 'legacy-u', $1, true, 1, now() - interval '2 days', now() - interval '1 day')
+            ARRAY['baby_room', NULL, 'friendly_clinic', 'self_definition', 'accessible_toilet'],
+            'mall', '0013商场含NULL第5位无障碍', true, true, 'APPROVED', 'legacy-u', $1, true, 1, now() - interval '2 days', now() - interval '1 day')
          RETURNING id",
     )
     .bind(&owner_str)
@@ -482,9 +498,9 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     let venue_proposal_id: i64 = sqlx::query_scalar(
         "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, venue_type, title,
             is_public, is_active, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
-         VALUES ($1, 31.231, 121.471, '0013商场第5位无障碍', 'baby_room',
-            ARRAY['baby_room','friendly_clinic','self_definition','extra_legacy','accessible_toilet'],
-            'mall', '0013提案第5位无障碍', true, true, 'PENDING', 'legacy-u', $2, true, now())
+         VALUES ($1, 31.231, 121.471, '0013商场含NULL第5位无障碍', 'baby_room',
+            ARRAY['baby_room', NULL, 'friendly_clinic', 'self_definition', 'accessible_toilet'],
+            'mall', '0013提案含NULL第5位无障碍', true, true, 'PENDING', 'legacy-u', $2, true, now())
          RETURNING id",
     )
     .bind(venue_marker_id)
@@ -532,6 +548,75 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         .unwrap();
     }
 
+    // 历史 PENDING 仅凭管理员直编（action='edit'）通过，随后被 deactivate/restore 修改了 updated_at。
+    let direct_edit_first_approve_at = chrono::DateTime::parse_from_rfc3339("2026-06-04T09:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let later_restore_at = chrono::DateTime::parse_from_rfc3339("2026-06-05T18:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let pending_approved_by_edit_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.2321, 121.4721, 'accessible_toilet', ARRAY['accessible_toilet'],
+            '直编首审点', true, true, 'APPROVED', 'legacy-u', $1, false, 3, $2, $3)
+         RETURNING id",
+    )
+    .bind(&owner_str)
+    .bind(direct_edit_first_approve_at - chrono::Duration::hours(1))
+    .bind(later_restore_at)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for (action, ts) in [
+        ("edit", direct_edit_first_approve_at),
+        ("deactivate", later_restore_at - chrono::Duration::hours(1)),
+        ("restore", later_restore_at),
+    ] {
+        sqlx::query(
+            "INSERT INTO moderation_events (created_at, actor_public_id, actor_username, action, target_kind, target_id, marker_id)
+             VALUES ($1, 'adm-1', 'admin', $2, 'marker', $3, $3)",
+        )
+        .bind(ts)
+        .bind(action)
+        .bind(pending_approved_by_edit_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // 历史 PENDING 凭编辑提案通过（target_kind='edit', action='approve'）首次通过，随后被停用修改 updated_at。
+    let proposal_approve_at = chrono::DateTime::parse_from_rfc3339("2026-06-06T08:30:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let proposal_later_deact_at = chrono::DateTime::parse_from_rfc3339("2026-06-07T11:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let pending_approved_by_prop_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (31.2322, 121.4722, 'accessible_toilet', ARRAY['accessible_toilet'],
+            '提案首审点', true, true, 'APPROVED', 'legacy-u', $1, false, 2, $2, $3)
+         RETURNING id",
+    )
+    .bind(&owner_str)
+    .bind(proposal_approve_at - chrono::Duration::hours(1))
+    .bind(proposal_later_deact_at)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO moderation_events (created_at, actor_public_id, actor_username, action, target_kind, target_id, marker_id)
+         VALUES ($1, 'adm-1', 'admin', 'approve', 'edit', 9001, $2),
+                ($3, 'adm-1', 'admin', 'deactivate', 'marker', $2, $2)",
+    )
+    .bind(proposal_approve_at)
+    .bind(pending_approved_by_prop_id)
+    .bind(proposal_later_deact_at)
+    .execute(&pool)
+    .await
+    .unwrap();
+
     // 插入 0013 在途断点续传（已写第 1 分片到 staged_bytes）。
     let png = make_large_png();
     let upload_id = Uuid::new_v4();
@@ -553,66 +638,178 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .await
     .unwrap();
 
-    // 先推进到 0016，再模拟一次被中断的 CREATE INDEX CONCURRENTLY 遗留 INVALID 索引：
-    // 1) 裸 MIGRATOR.run 不得静默通过并标记 0017 成功；
-    // 2) migrate::run 应安全清理该 INVALID 索引后重建为有效索引并通过 verify_applied。
-    let up_to_16 = Migrator::with_migrations(
+    // 推进到 0022（所有 DDL + 回填 + VALIDATE CONSTRAINT 完成，并发建索引 0023..0044 尚未应用）。
+    let up_to_22 = Migrator::with_migrations(
         MIGRATOR
             .iter()
-            .filter(|m| m.version <= 16)
+            .filter(|m| m.version <= 22)
             .cloned()
             .collect(),
     );
-    up_to_16.run(&pool).await.unwrap();
+    up_to_22.run(&pool).await.unwrap();
 
-    let invalid_err = sqlx::query(
+    // 场景 A：同名但定义不符的无关索引（UNIQUE B-tree）——即使 INVALID，migrate::run 也必须硬失败且不得误删！
+    let unrelated_err = sqlx::query(
         "CREATE UNIQUE INDEX CONCURRENTLY idx_map_markers_active_location_geom_gist
          ON public.map_markers (user_public_id)",
     )
     .execute(&pool)
     .await;
+    assert!(unrelated_err.is_err());
+    let mismatch_res = migrate::run(&pool).await;
     assert!(
-        invalid_err.is_err(),
-        "重复 user_public_id 应使 UNIQUE CONCURRENTLY 失败并留下 INVALID 索引"
+        matches!(
+            mismatch_res,
+            Err(MigrationError::IndexDefinitionMismatch { .. })
+        ),
+        "定义不符的无关索引必须触发 IndexDefinitionMismatch 硬失败，实际: {mismatch_res:?}"
     );
-    let is_valid_before: bool = sqlx::query_scalar(
-        "SELECT i.indisvalid FROM pg_index i
-         JOIN pg_class c ON c.oid = i.indexrelid
-         JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = 'public' AND c.relname = 'idx_map_markers_active_location_geom_gist'",
+    let unrelated_still_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relname = 'idx_map_markers_active_location_geom_gist')",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(!is_valid_before, "预期前置遗留 INVALID 索引");
-
     assert!(
-        MIGRATOR.run(&pool).await.is_err(),
-        "裸 MIGRATOR.run 遇到遗留 INVALID 索引时必须失败，不得静默标记成功"
+        unrelated_still_exists,
+        "migrate::run 绝不得自动删除定义不符的无关索引"
     );
-    let v17_recorded: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 17)")
+    sqlx::query("DROP INDEX CONCURRENTLY public.idx_map_markers_active_location_geom_gist")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 场景 B：真实中断 0023 的 CREATE INDEX CONCURRENTLY（持 ROW EXCLUSIVE 锁：与 Phase 1 兼容，
+    // 但在 Phase 2 等待写事务结束处确定性阻塞，cancel 后留下精确定义匹配且 indisvalid = false 的真实遗留索引）。
+    let mut blocker_tx = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE public.map_markers IN ROW EXCLUSIVE MODE")
+        .execute(&mut *blocker_tx)
+        .await
+        .unwrap();
+    let mut build_conn = pool.acquire().await.unwrap().detach();
+    let build_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut build_conn)
+        .await
+        .unwrap();
+    let m23_sql = MIGRATOR
+        .iter()
+        .find(|m| m.version == 23)
+        .unwrap()
+        .sql
+        .clone();
+    let build_task = tokio::spawn(async move {
+        let res = sqlx::raw_sql(m23_sql).execute(&mut build_conn).await;
+        let _ = sqlx::Connection::close(build_conn).await;
+        res
+    });
+    // 等待 Phase 1 写完目录项（indisvalid = false）且构建会话进入等待锁状态后取消。
+    for _ in 0..100 {
+        let ready_to_cancel: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM pg_index i
+                JOIN pg_class c ON c.oid = i.indexrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public'
+                  AND c.relname = 'idx_map_markers_active_location_geom_gist'
+                  AND NOT i.indisvalid
+            ) AND EXISTS(
+                SELECT 1 FROM pg_stat_activity
+                WHERE pid = $1 AND wait_event IS NOT NULL
+            )",
+        )
+        .bind(build_pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if ready_to_cancel {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let _: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+        .bind(build_pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let build_res = build_task.await.unwrap();
+    assert!(build_res.is_err(), "被取消的并发建索引应返回取消错误");
+    blocker_tx.rollback().await.unwrap();
+
+    // 场景 B-1：若 _sqlx_migrations 存在脏记录（success=false），migrate::run 必须在历史校验阶段直接失败且不动该索引。
+    sqlx::query("UPDATE _sqlx_migrations SET success = false WHERE version = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dirty_res = migrate::run(&pool).await;
+    assert!(
+        matches!(
+            dirty_res,
+            Err(MigrationError::Execute(sqlx::migrate::MigrateError::Dirty(
+                1
+            )))
+        ),
+        "脏历史必须在索引恢复前被拒绝，实际: {dirty_res:?}"
+    );
+    let invalid_preserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relname = 'idx_map_markers_active_location_geom_gist' AND NOT i.indisvalid)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(invalid_preserved, "脏历史被拒绝时不得动用索引恢复");
+    sqlx::query("UPDATE _sqlx_migrations SET success = true WHERE version = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 场景 B-2：裸 MIGRATOR.run 遇到精确匹配但 INVALID 的索引必须失败且不记账（在独占物理连接上调用，避免 SQLx 失败时向池泄漏会话锁）。
+    let mut raw_conn = pool.acquire().await.unwrap().detach();
+    assert!(MIGRATOR.run(&mut raw_conn).await.is_err());
+    let _ = sqlx::Connection::close(raw_conn).await;
+    let v23_recorded: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 23)")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(!v17_recorded, "失败的 0017 不得写入 _sqlx_migrations");
+    assert!(!v23_recorded, "失败的 0023 不得写入 _sqlx_migrations");
 
+    // 场景 C：Window B 中断——0024 的 CREATE INDEX CONCURRENTLY 已成功构建为 VALID，但尚未写入 _sqlx_migrations。
+    let m24_sql = MIGRATOR
+        .iter()
+        .find(|m| m.version == 24)
+        .unwrap()
+        .sql
+        .clone();
+    sqlx::raw_sql(m24_sql).execute(&pool).await.unwrap();
+
+    // migrate::run 应同时恢复 0023（精准删 INVALID 后重建）与 0024（校验精确定义后补记账），完成全部迁移！
     migrate::run(&pool).await.unwrap();
+    migrate::verify_applied(&pool).await.unwrap();
+
+    // 场景 D（P2-3）：删掉一个已应用的托管索引后，启动校验 verify_applied 必须拒绝启动；重建后恢复通过。
+    sqlx::query("DROP INDEX CONCURRENTLY public.idx_users_lower_email")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let missing_res = migrate::verify_applied(&pool).await;
+    assert!(
+        matches!(missing_res, Err(MigrationError::InvalidIndex(ref n)) if n == "idx_users_lower_email"),
+        "缺失托管索引时 verify_applied 必须报错，实际: {missing_res:?}"
+    );
+    let m43_sql = MIGRATOR
+        .iter()
+        .find(|m| m.version == 43)
+        .unwrap()
+        .sql
+        .clone();
+    sqlx::raw_sql(m43_sql).execute(&pool).await.unwrap();
     migrate::verify_applied(&pool).await.unwrap();
     pool.close().await;
 
     let pool = temp.connect_pool().await;
-    let is_valid_after: bool = sqlx::query_scalar(
-        "SELECT i.indisvalid FROM pg_index i
-         JOIN pg_class c ON c.oid = i.indexrelid
-         JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = 'public' AND c.relname = 'idx_map_markers_active_location_geom_gist'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(is_valid_after, "migrate::run 恢复后索引必须处于 VALID 状态");
-
     let (cats, reviewed_at): (Vec<String>, Option<chrono::DateTime<chrono::Utc>>) =
         sqlx::query_as("SELECT categories, reviewed_at FROM map_markers WHERE id = $1")
             .bind(marker_id)
@@ -625,25 +822,46 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         "非 PENDING 存量点位应回填 reviewed_at"
     );
 
-    let venue_marker_cats: Vec<String> =
+    let zero_id_cats: Vec<String> =
+        sqlx::query_scalar("SELECT categories FROM map_markers WHERE id = 0")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        zero_id_cats.len(),
+        4,
+        "显式导入的 id = 0 行也必须被 0021 修复"
+    );
+
+    let venue_marker_cats: Vec<Option<String>> =
         sqlx::query_scalar("SELECT categories FROM map_markers WHERE id = $1")
             .bind(venue_marker_id)
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(venue_marker_cats.len(), 4);
-    assert_eq!(venue_marker_cats[0], "baby_room");
-    assert!(venue_marker_cats.iter().any(|c| c == "accessible_toilet"));
+    assert_eq!(venue_marker_cats[0].as_deref(), Some("baby_room"));
+    assert!(
+        venue_marker_cats
+            .iter()
+            .any(|c| c.as_deref() == Some("accessible_toilet")),
+        "数组含 NULL 时仍必须保留第 5 位 accessible_toilet，实际: {venue_marker_cats:?}"
+    );
 
-    let venue_prop_cats: Vec<String> =
+    let venue_prop_cats: Vec<Option<String>> =
         sqlx::query_scalar("SELECT categories FROM marker_edit_proposals WHERE id = $1")
             .bind(venue_proposal_id)
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(venue_prop_cats.len(), 4);
-    assert_eq!(venue_prop_cats[0], "baby_room");
-    assert!(venue_prop_cats.iter().any(|c| c == "accessible_toilet"));
+    assert_eq!(venue_prop_cats[0].as_deref(), Some("baby_room"));
+    assert!(
+        venue_prop_cats
+            .iter()
+            .any(|c| c.as_deref() == Some("accessible_toilet")),
+        "编辑提案数组含 NULL 时仍必须保留第 5 位 accessible_toilet，实际: {venue_prop_cats:?}"
+    );
 
     let exact_reviewed_at: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("SELECT reviewed_at FROM map_markers WHERE id = $1")
@@ -655,6 +873,30 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         exact_reviewed_at,
         Some(legacy_approve_edit_at),
         "reject 后经旧版 edit 恢复 APPROVED 时应精确回填该 edit 时间，而非更早的 reject 或更晚的 edit"
+    );
+
+    let edit_first_reviewed_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT reviewed_at FROM map_markers WHERE id = $1")
+            .bind(pending_approved_by_edit_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        edit_first_reviewed_at,
+        Some(direct_edit_first_approve_at),
+        "PENDING 经旧版直编首次通过后，后续停用/恢复不得覆盖其 reviewed_at"
+    );
+
+    let prop_first_reviewed_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT reviewed_at FROM map_markers WHERE id = $1")
+            .bind(pending_approved_by_prop_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        prop_first_reviewed_at,
+        Some(proposal_approve_at),
+        "PENDING 经编辑提案通过后，后续停用不得覆盖其 reviewed_at"
     );
 
     // 验证 0014 触发器在混合版本（旧 0013 实例未写 reviewed_at）下自动记录审核时间。
@@ -954,12 +1196,38 @@ async fn nearby_duplicates_sets_no_store_and_handles_legacy_categories_and_wrapp
     let padded_cat_id: i64 = sqlx::query_scalar(
         "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
             review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
-         VALUES (31.2304, 121.4737, ' baby_room ', ARRAY[' baby_room '], '空格母婴点',
+         VALUES (31.2304, 121.4737, E'\tbaby_room\n', ARRAY[E'\tbaby_room\n'], '制表符母婴点',
             true, true, 'APPROVED', 'dup-owner', $1, true, 0, now(), now())
          RETURNING id",
     )
     .bind(&owner_public_id)
     .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let legacy_huge_lng_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES (0.0, 100000000000000.0, 'accessible_toilet', ARRAY['accessible_toilet'], '超大经度点',
+            true, true, 'APPROVED', 'dup-owner', $1, true, 0, now(), now())
+         RETURNING id",
+    )
+    .bind(&owner_public_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    // 注入非有限历史坐标（Infinity / NaN），确认查重查询永不抛 numeric 溢出异常。
+    sqlx::query(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, created_at, updated_at)
+         VALUES ('Infinity'::double precision, 0.0, 'accessible_toilet', ARRAY['accessible_toilet'], '无穷大点',
+            true, true, 'APPROVED', 'dup-owner', $1, true, 0, now(), now()),
+                ('NaN'::double precision, 0.0, 'accessible_toilet', ARRAY['accessible_toilet'], '非数字点',
+            true, true, 'APPROVED', 'dup-owner', $1, true, 0, now(), now())",
+    )
+    .bind(&owner_public_id)
+    .execute(&env.pool)
     .await
     .unwrap();
 
@@ -1122,6 +1390,27 @@ async fn nearby_duplicates_sets_no_store_and_handles_legacy_categories_and_wrapp
     assert!((-90.0..=90.0).contains(&polar_lat));
     assert!((-180.0..=180.0).contains(&polar_lng));
     assert!((polar_lat - 80.0).abs() < 1e-6 && (polar_lng + 170.0).abs() < 1e-6);
+
+    // 超大有限经度 (0, 1e14) 在约简后的精确坐标 (0, -80) 50m 内命中且返回 (0, -80)。
+    let (status, _, body) = env
+        .send_raw(
+            Method::GET,
+            "/api/markers/nearby-duplicates?lat=0.0&lng=-80.0&radius=50",
+            None,
+            vec![],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let huge_hits = parse_json(&body);
+    let huge_item = huge_hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == legacy_huge_lng_id)
+        .expect("超大经度 1e14 必须在 (0, -80) 50m 内精确命中");
+    assert!(huge_item["lat"].as_f64().unwrap().abs() < 1e-6);
+    assert!((huge_item["lng"].as_f64().unwrap() + 80.0).abs() < 1e-6);
 }
 
 #[tokio::test]
@@ -1771,6 +2060,7 @@ async fn ugc_rate_limits_handle_concurrent_idempotent_retries_expose_retry_after
                     "lng": 121.47,
                     "category": "accessible_toilet",
                     "title": format!("管理员创建-{idx}"),
+                    "isPublic": true,
                 }),
                 Some(&admin_cookie),
             )
@@ -1806,4 +2096,183 @@ async fn ugc_rate_limits_handle_concurrent_idempotent_retries_expose_retry_after
     assert_eq!(results[0]["ok"], json!(false));
     assert_eq!(results[0]["status"], json!(409));
     assert_eq!(results[1]["ok"], json!(true));
+
+    // 5. Redis 去重键 TTL 严格受当前窗口剩余 TTL 约束：窗口末端失败重试不得跨窗口绕过下一窗口已耗尽的配额。
+    let redis = connect_redis().await;
+    let boundary_ns = format!(
+        "lycoris:test:rl:window-boundary:{}",
+        Uuid::new_v4().simple()
+    );
+    let limiter = RegisterRateLimiter::new(
+        redis.clone(),
+        boundary_ns.clone(),
+        2,
+        std::time::Duration::from_millis(800),
+        std::time::Duration::from_secs(2),
+    );
+    assert_eq!(
+        limiter
+            .try_acquire_subject_idempotent("subj-1", "req-win1-a")
+            .await,
+        RateLimitOutcome::Allowed
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(
+        limiter
+            .try_acquire_subject_idempotent("subj-1", "req-win1-failed-db")
+            .await,
+        RateLimitOutcome::Allowed
+    );
+    let count_key = format!("{boundary_ns}:subj-1");
+    let dedup_key = format!(
+        "{boundary_ns}:req:subj-1:{}",
+        request_id_key("req-win1-failed-db")
+    );
+    let count_pttl: i64 = redis.pttl(&count_key).await.unwrap();
+    let dedup_pttl: i64 = redis.pttl(&dedup_key).await.unwrap();
+    assert!(
+        dedup_pttl > 0 && dedup_pttl <= count_pttl.max(1) && dedup_pttl <= 500,
+        "去重键 TTL({dedup_pttl}ms) 必须不超过计数键剩余 TTL({count_pttl}ms)，不得被刷成完整 800ms"
+    );
+    // 确定性等待窗口 1 的计数键在 Redis 过期（此刻若未修复，去重键仍有约 400ms 残余）。
+    for _ in 0..80 {
+        let pttl: i64 = redis.pttl(&count_key).await.unwrap();
+        if pttl < 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        limiter
+            .try_acquire_subject_idempotent("subj-1", "req-win2-a")
+            .await,
+        RateLimitOutcome::Allowed
+    );
+    assert_eq!(
+        limiter
+            .try_acquire_subject_idempotent("subj-1", "req-win2-b")
+            .await,
+        RateLimitOutcome::Allowed
+    );
+    assert!(
+        matches!(
+            limiter
+                .try_acquire_subject_idempotent("subj-1", "req-win1-failed-db")
+                .await,
+            RateLimitOutcome::Limited { .. }
+        ),
+        "窗口 1 末端的去重键必须随窗口 1 一同过期，不得在窗口 2 满额后继续放行"
+    );
+
+    // 6. 断点续传 start：无锁预检命中过期回执，但加锁前该回执被并发清理时，必须补做 Redis 限流校验，绝不无配额建单。
+    let race_marker_id = fresh_id;
+    let (race_cookie, race_owner_str) = env.create_logged_in_user("rl-prune-race", "USER").await;
+    let race_owner_uuid = Uuid::parse_str(&race_owner_str).unwrap();
+    // 先消耗完该用户 1/1 的续传限流配额。
+    let (status, _, _) = env
+        .send_json(
+            Method::POST,
+            &format!("/api/markers/{race_marker_id}/image-uploads"),
+            json!({
+                "clientRequestId": Uuid::new_v4().to_string(),
+                "totalBytes": png.len(),
+                "sha256": sha256_hex(&png),
+            }),
+            Some(&race_cookie),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 插入一条已过期可被并发清理的回执，然后占住该用户的 advisory lock，让 start() 越过无锁预检后卡在等锁点。
+    let race_req_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO marker_image_uploads
+            (upload_id, owner_public_id, marker_id, client_request_id, total_bytes, sha256, received_bytes, staged_bytes, status, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 0, ''::bytea, 'EXPIRED', now() - interval '40 days')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(race_owner_uuid)
+    .bind(race_marker_id)
+    .bind(race_req_id)
+    .bind(png.len() as i32)
+    .bind(sha256_hex(&png))
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    let mut lock_tx = env.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5345))")
+        .bind(&race_owner_str)
+        .execute(&mut *lock_tx)
+        .await
+        .unwrap();
+
+    let router = env.router.clone();
+    let cookie_name = env.cookie_name.clone();
+    let race_body = json!({
+        "clientRequestId": race_req_id.to_string(),
+        "totalBytes": png.len(),
+        "sha256": sha256_hex(&png),
+    })
+    .to_string();
+    let race_uri = format!("/api/markers/{race_marker_id}/image-uploads");
+    let req_task = tokio::spawn(async move {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(&race_uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, ALLOWED_ORIGIN)
+            .header(header::COOKIE, format!("{cookie_name}={race_cookie}"))
+            .body(Body::from(race_body))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+        router.oneshot(req).await.unwrap().status()
+    });
+
+    // 等待 start() 越过无锁预检并阻塞在 pg_advisory_xact_lock 上，随后删除该过期回执并提交释放锁。
+    for _ in 0..100 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM pg_stat_activity
+                WHERE wait_event_type = 'Lock' AND wait_event = 'advisory'
+                  AND query LIKE '%pg_advisory_xact_lock(hashtextextended%'
+            )",
+        )
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    sqlx::query(
+        "DELETE FROM marker_image_uploads WHERE owner_public_id = $1 AND client_request_id = $2",
+    )
+    .bind(race_owner_uuid)
+    .bind(race_req_id)
+    .execute(&mut *lock_tx)
+    .await
+    .unwrap();
+    lock_tx.commit().await.unwrap();
+
+    let race_status = req_task.await.unwrap();
+    assert_eq!(
+        race_status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "过期回执在无锁预检后被并发清理时，必须补做 Redis 限流校验并返回 429"
+    );
+    let inserted_after_race: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM marker_image_uploads WHERE owner_public_id = $1 AND client_request_id = $2)",
+    )
+    .bind(race_owner_uuid)
+    .bind(race_req_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(
+        !inserted_after_race,
+        "被限流拒绝的请求绝不得漏网插入上传记录"
+    );
 }

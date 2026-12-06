@@ -240,6 +240,9 @@ async fn start(
     }
     // Check rate limit BEFORE opening a PG transaction or running any expiry cleanup,
     // and use atomic (owner, clientRequestId) dedup so concurrent retries consume at most 1 slot.
+    // If an unlocked replay probe sees an expired receipt that concurrent pruning deletes before
+    // SELECT ... FOR UPDATE, release the transaction and re-admit through the Redis limiter so no
+    // new upload can ever bypass quota.
     let owner_uuid = identity(&user);
     let already_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM marker_image_uploads WHERE owner_public_id=$1 AND client_request_id=$2)",
@@ -248,69 +251,69 @@ async fn start(
     .bind(request_id)
     .fetch_one(&state.db)
     .await?;
-    if !already_exists && !user.0.is_admin() {
-        match state
-            .marker_image_rate_limiter
-            .try_acquire_subject_idempotent(&owner_uuid.to_string(), &request_id.to_string())
-            .await
-        {
-            RateLimitOutcome::Allowed => {}
-            RateLimitOutcome::Limited {
-                retry_after_seconds,
-            } => return Err(UploadError::rate_limited(retry_after_seconds)),
-            RateLimitOutcome::Unavailable => {
-                return Err(UploadError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Upload service temporarily unavailable",
-                ));
-            }
-        }
+    let mut quota_checked = user.0.is_admin();
+    if !already_exists && !quota_checked {
+        acquire_upload_start_quota(&state, owner_uuid, request_id).await?;
+        quota_checked = true;
     }
 
-    let mut tx = state.db.begin().await?;
-    // Serialize per-account quota admission, including concurrent new UUIDs.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5345))")
-        .bind(owner_uuid.to_string())
-        .execute(&mut *tx)
-        .await?;
-    let old = sqlx::query_as::<_, Upload>("SELECT upload_id, marker_id, total_bytes, sha256, received_bytes, status, expires_at FROM marker_image_uploads WHERE owner_public_id=$1 AND client_request_id=$2 FOR UPDATE")
-        .bind(owner_uuid).bind(request_id).fetch_optional(&mut *tx).await?;
-    if let Some(mut old) = old {
-        if old.marker_id != id || old.total_bytes != input.total_bytes || old.sha256 != input.sha256
-        {
+    let row = loop {
+        let mut tx = state.db.begin().await?;
+        // Serialize per-account quota admission, including concurrent new UUIDs.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5345))")
+            .bind(owner_uuid.to_string())
+            .execute(&mut *tx)
+            .await?;
+        let old = sqlx::query_as::<_, Upload>("SELECT upload_id, marker_id, total_bytes, sha256, received_bytes, status, expires_at FROM marker_image_uploads WHERE owner_public_id=$1 AND client_request_id=$2 FOR UPDATE")
+            .bind(owner_uuid).bind(request_id).fetch_optional(&mut *tx).await?;
+        if let Some(mut old) = old {
+            if old.marker_id != id
+                || old.total_bytes != input.total_bytes
+                || old.sha256 != input.sha256
+            {
+                return Err(UploadError::new(
+                    StatusCode::CONFLICT,
+                    "Upload ID belongs to different content",
+                ));
+            }
+            // Replaying a single expired upload reclaims its staged chunks/bytes immediately.
+            if old.status == "UPLOADING" && old.expires_at <= Utc::now() {
+                sqlx::query("DELETE FROM marker_image_upload_chunks WHERE upload_id=$1")
+                    .bind(old.upload_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("UPDATE marker_image_uploads SET status='EXPIRED', staged_bytes=''::bytea WHERE upload_id=$1")
+                    .bind(old.upload_id)
+                    .execute(&mut *tx)
+                    .await?;
+                old.status = "EXPIRED".to_owned();
+            }
+            tx.commit().await?;
+            old.active()?;
+            return Ok(old.receipt());
+        }
+        if !quota_checked {
+            // The receipt seen by the unlocked probe disappeared (e.g. pruned by concurrent cleanup).
+            // Release the transaction and advisory lock before calling Redis, then re-enter under lock.
+            drop(tx);
+            acquire_upload_start_quota(&state, owner_uuid, request_id).await?;
+            quota_checked = true;
+            continue;
+        }
+        let (count, bytes): (i64, i64) = sqlx::query_as("SELECT count(*), COALESCE(sum(total_bytes),0)::bigint FROM marker_image_uploads WHERE owner_public_id=$1 AND status='UPLOADING' AND expires_at > now()")
+            .bind(owner_uuid).fetch_one(&mut *tx).await?;
+        if count >= 4 || bytes + i64::from(input.total_bytes) > 20 * 1024 * 1024 {
             return Err(UploadError::new(
-                StatusCode::CONFLICT,
-                "Upload ID belongs to different content",
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many unfinished photo uploads",
             ));
         }
-        // Replaying a single expired upload reclaims its staged chunks/bytes immediately.
-        if old.status == "UPLOADING" && old.expires_at <= Utc::now() {
-            sqlx::query("DELETE FROM marker_image_upload_chunks WHERE upload_id=$1")
-                .bind(old.upload_id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("UPDATE marker_image_uploads SET status='EXPIRED', staged_bytes=''::bytea WHERE upload_id=$1")
-                .bind(old.upload_id)
-                .execute(&mut *tx)
-                .await?;
-            old.status = "EXPIRED".to_owned();
-        }
+        let row = sqlx::query_as::<_, Upload>("INSERT INTO marker_image_uploads (upload_id, owner_public_id, marker_id, client_request_id, total_bytes, sha256) VALUES ($1,$2,$3,$4,$5,$6) RETURNING upload_id, marker_id, total_bytes, sha256, received_bytes, status, expires_at")
+            .bind(Uuid::new_v4()).bind(owner_uuid).bind(id).bind(request_id).bind(input.total_bytes).bind(input.sha256)
+            .fetch_one(&mut *tx).await?;
         tx.commit().await?;
-        old.active()?;
-        return Ok(old.receipt());
-    }
-    let (count, bytes): (i64, i64) = sqlx::query_as("SELECT count(*), COALESCE(sum(total_bytes),0)::bigint FROM marker_image_uploads WHERE owner_public_id=$1 AND status='UPLOADING' AND expires_at > now()")
-        .bind(owner_uuid).fetch_one(&mut *tx).await?;
-    if count >= 4 || bytes + i64::from(input.total_bytes) > 20 * 1024 * 1024 {
-        return Err(UploadError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many unfinished photo uploads",
-        ));
-    }
-    let row = sqlx::query_as::<_, Upload>("INSERT INTO marker_image_uploads (upload_id, owner_public_id, marker_id, client_request_id, total_bytes, sha256) VALUES ($1,$2,$3,$4,$5,$6) RETURNING upload_id, marker_id, total_bytes, sha256, received_bytes, status, expires_at")
-        .bind(Uuid::new_v4()).bind(owner_uuid).bind(id).bind(request_id).bind(input.total_bytes).bind(input.sha256)
-        .fetch_one(&mut *tx).await?;
-    tx.commit().await?;
+        break row;
+    };
 
     // Run bounded opportunistic expiry & stale-receipt cleanup ONLY after a new upload actually commits,
     // so rejected requests (429/409) and replays never execute global cleanup writes.
@@ -349,6 +352,28 @@ async fn start(
 
     Ok(row.receipt())
 }
+
+async fn acquire_upload_start_quota(
+    state: &AppState,
+    owner_uuid: Uuid,
+    request_id: Uuid,
+) -> Result<()> {
+    match state
+        .marker_image_rate_limiter
+        .try_acquire_subject_idempotent(&owner_uuid.to_string(), &request_id.to_string())
+        .await
+    {
+        RateLimitOutcome::Allowed => Ok(()),
+        RateLimitOutcome::Limited {
+            retry_after_seconds,
+        } => Err(UploadError::rate_limited(retry_after_seconds)),
+        RateLimitOutcome::Unavailable => Err(UploadError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Upload service temporarily unavailable",
+        )),
+    }
+}
+
 async fn status(
     State(state): State<AppState>,
     user: CurrentUser,

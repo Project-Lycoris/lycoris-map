@@ -26,7 +26,8 @@ return {count, redis.call('PTTL', KEYS[1])}
 
 /// 幂等限流：KEYS `[count_key, dedup_key]`，ARGV `[max_attempts, window_ms]`；
 /// 若 `dedup_key` 已存在则直接放行（不重复扣减配额）；否则若 `count >= max_attempts`
-/// 返回限流与剩余 TTL，未达上限时原子递增并写入 `dedup_key`（与计数同窗口过期）。
+/// 返回限流与剩余 TTL，未达上限时原子递增并写入 `dedup_key`，其过期时间严格受当前计数窗口
+/// 剩余 TTL 约束（避免窗口末端的失败请求跨窗口绕过下一窗口配额）。
 const INCR_IDEMPOTENT_SCRIPT: &str = r#"
 if redis.call('EXISTS', KEYS[2]) == 1 then
   return {0, 0}
@@ -37,10 +38,18 @@ if current >= max_attempts then
   return {1, redis.call('PTTL', KEYS[1])}
 end
 local count = redis.call('INCR', KEYS[1])
+local ttl = tonumber(ARGV[2])
 if count == 1 then
-  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+  redis.call('PEXPIRE', KEYS[1], ttl)
+else
+  local remaining = redis.call('PTTL', KEYS[1])
+  if remaining > 0 then
+    ttl = remaining
+  else
+    redis.call('PEXPIRE', KEYS[1], ttl)
+  end
 end
-redis.call('SET', KEYS[2], '1', 'PX', ARGV[2])
+redis.call('SET', KEYS[2], '1', 'PX', ttl)
 return {0, 0}
 "#;
 

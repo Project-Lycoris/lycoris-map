@@ -379,6 +379,40 @@ it('approves with changes and sends the changes payload', async () => {
     )
 })
 
+it('keeps the captured version when the queue refreshes while Modify and approve is open', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        pendingMarker({ id: 1, title: 'Version 7 title', version: 7 }),
+    ])
+    mount()
+    await screen.findByRole('heading', { name: 'Version 7 title' })
+    fireEvent.click(screen.getByRole('button', { name: 'Modify and approve' }))
+    expect(screen.getByLabelText('Title')).toHaveValue('Version 7 title')
+
+    // Another admin edits the marker to version 8 and the queue refreshes while the editor stays open.
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        pendingMarker({ id: 1, title: 'Version 8 title', version: 8 }),
+    ])
+    await act(async () => {
+        await client.invalidateQueries()
+    })
+    await screen.findByRole('heading', { name: 'Version 8 title' })
+
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'My edit on v7' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Approve with changes' }))
+    await waitFor(() => expect(api.moderate).toHaveBeenCalledTimes(1))
+    expect(api.moderate).toHaveBeenCalledWith(
+        'markers',
+        1,
+        'approve',
+        'zh',
+        expect.any(AbortSignal),
+        expect.objectContaining({
+            expectedVersion: 7,
+            changes: expect.objectContaining({ title: 'My edit on v7' }),
+        }),
+    )
+})
+
 it('batches three approvals and restores only the failed result', async () => {
     const one = pendingMarker({ id: 1, title: 'One' })
     const two = pendingMarker({ id: 2, title: 'Two' })

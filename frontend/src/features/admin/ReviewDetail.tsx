@@ -38,7 +38,11 @@ export function ReviewDetail({
     item: ReviewItem | null
     onApprove: (item: ReviewItem) => void
     onReject: (item: ReviewItem, reason: string) => void
-    onApproveWithChanges: (item: ReviewItem, changes: MarkerText) => Promise<void>
+    onApproveWithChanges: (
+        item: ReviewItem,
+        changes: MarkerText,
+        expectedVersion?: number,
+    ) => Promise<void>
     onOverlayChange?: (open: boolean) => void
     rejectRequest?: number
     editRequest?: number
@@ -70,7 +74,11 @@ function DetailBody({
     item: ReviewItem
     onApprove: (item: ReviewItem) => void
     onReject: (item: ReviewItem, reason: string) => void
-    onApproveWithChanges: (item: ReviewItem, changes: MarkerText) => Promise<void>
+    onApproveWithChanges: (
+        item: ReviewItem,
+        changes: MarkerText,
+        expectedVersion?: number,
+    ) => Promise<void>
     onOverlayChange: ((open: boolean) => void) | undefined
     rejectRequest: number
     editRequest: number
@@ -189,7 +197,9 @@ function DetailBody({
                 <ApproveWithChanges
                     item={item}
                     close={() => setEditing(false)}
-                    submit={(changes) => onApproveWithChanges(item, changes)}
+                    submit={(changes, expectedVersion) =>
+                        onApproveWithChanges(item, changes, expectedVersion)
+                    }
                 />
             )}
         </aside>
@@ -501,9 +511,12 @@ function ApproveWithChanges({
 }: {
     item: ReviewItem
     close: () => void
-    submit: (changes: MarkerText) => Promise<void>
+    submit: (changes: MarkerText, expectedVersion?: number) => Promise<void>
 }) {
     const ui = useAdminUi(),
+        [baseVersion] = useState<number | undefined>(() =>
+            item.kind === 'marker' ? item.marker.version : undefined,
+        ),
         [draft, setDraft] = useState<MarkerText | null>(() => {
             if (item.kind === 'marker') return draftFromMarker(item.marker)
             return proposalDraft(item)
@@ -524,7 +537,7 @@ function ApproveWithChanges({
                     }
                     setError('')
                     setSending(true)
-                    submit(result.data)
+                    submit(result.data, baseVersion)
                         .catch((reason: unknown) => {
                             setError(moderationError(reason))
                         })

@@ -11,6 +11,7 @@ use sqlx::AssertSqlSafe;
 use sqlx::Connection as _;
 use sqlx::Executor as _;
 use sqlx::PgConnection;
+use sqlx::PgExecutor;
 use sqlx::PgPool;
 use sqlx::Row as _;
 use sqlx::migrate::{Migrate as _, Migration, Migrator};
@@ -21,6 +22,150 @@ use crate::baseline::expected;
 
 /// 编译期内嵌的迁移集合（源目录 `migrations/`）。
 pub static MIGRATOR: Migrator = sqlx::migrate!();
+
+/// 由 `-- no-transaction` 并发建索引迁移托管的索引精确规格（用于安全恢复与启动校验）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedConcurrentIndex {
+    pub version: i64,
+    pub name: &'static str,
+    pub table: &'static str,
+    pub expected_def: &'static str,
+}
+
+pub const MANAGED_CONCURRENT_INDEXES: &[ManagedConcurrentIndex] = &[
+    ManagedConcurrentIndex {
+        version: 23,
+        name: "idx_map_markers_active_location_geom_gist",
+        table: "map_markers",
+        expected_def: "CREATE INDEX idx_map_markers_active_location_geom_gist ON public.map_markers USING gist (((location)::geometry)) WHERE (is_public AND ((review_status)::text = 'APPROVED'::text) AND (NOT deactivated) AND (location IS NOT NULL))",
+    },
+    ManagedConcurrentIndex {
+        version: 24,
+        name: "idx_map_markers_active_location_geog_gist",
+        table: "map_markers",
+        expected_def: "CREATE INDEX idx_map_markers_active_location_geog_gist ON public.map_markers USING gist (location) WHERE (is_public AND ((review_status)::text = 'APPROVED'::text) AND (NOT deactivated) AND (location IS NOT NULL))",
+    },
+    ManagedConcurrentIndex {
+        version: 25,
+        name: "idx_map_markers_active_legacy_null",
+        table: "map_markers",
+        expected_def: "CREATE INDEX idx_map_markers_active_legacy_null ON public.map_markers USING btree (category, id) WHERE (is_public AND ((review_status)::text = 'APPROVED'::text) AND (NOT deactivated) AND (location IS NULL))",
+    },
+    ManagedConcurrentIndex {
+        version: 26,
+        name: "idx_map_markers_active_search_trgm",
+        table: "map_markers",
+        expected_def: "CREATE INDEX idx_map_markers_active_search_trgm ON public.map_markers USING gin (marker_search_text((title)::text, description, (category)::text, categories, opening_hours_note) gin_trgm_ops) WHERE (is_public AND ((review_status)::text = 'APPROVED'::text) AND (NOT deactivated))",
+    },
+    ManagedConcurrentIndex {
+        version: 27,
+        name: "idx_map_marker_translations_search_trgm",
+        table: "map_marker_translations",
+        expected_def: "CREATE INDEX idx_map_marker_translations_search_trgm ON public.map_marker_translations USING gin (translation_search_text((title)::text, description) gin_trgm_ops)",
+    },
+    ManagedConcurrentIndex {
+        version: 28,
+        name: "idx_map_markers_pending_public",
+        table: "map_markers",
+        expected_def: "CREATE INDEX idx_map_markers_pending_public ON public.map_markers USING btree (updated_at DESC, id DESC) WHERE (is_public AND ((review_status)::text = 'PENDING'::text) AND (NOT deactivated))",
+    },
+    ManagedConcurrentIndex {
+        version: 29,
+        name: "idx_map_markers_user_public_id",
+        table: "map_markers",
+        expected_def: "CREATE INDEX idx_map_markers_user_public_id ON public.map_markers USING btree (user_public_id, created_at DESC, id DESC) WHERE (user_public_id IS NOT NULL)",
+    },
+    ManagedConcurrentIndex {
+        version: 30,
+        name: "idx_map_markers_mark_image",
+        table: "map_markers",
+        expected_def: "CREATE INDEX idx_map_markers_mark_image ON public.map_markers USING btree (mark_image) WHERE (mark_image IS NOT NULL)",
+    },
+    ManagedConcurrentIndex {
+        version: 31,
+        name: "idx_map_markers_updated_id",
+        table: "map_markers",
+        expected_def: "CREATE INDEX idx_map_markers_updated_id ON public.map_markers USING btree (updated_at DESC, id DESC)",
+    },
+    ManagedConcurrentIndex {
+        version: 32,
+        name: "idx_marker_edit_proposals_pending",
+        table: "marker_edit_proposals",
+        expected_def: "CREATE INDEX idx_marker_edit_proposals_pending ON public.marker_edit_proposals USING btree (created_at DESC, id DESC) WHERE ((status)::text = 'PENDING'::text)",
+    },
+    ManagedConcurrentIndex {
+        version: 33,
+        name: "idx_marker_edit_proposals_marker_status",
+        table: "marker_edit_proposals",
+        expected_def: "CREATE INDEX idx_marker_edit_proposals_marker_status ON public.marker_edit_proposals USING btree (marker_id, status)",
+    },
+    ManagedConcurrentIndex {
+        version: 34,
+        name: "idx_marker_edit_proposals_proposer",
+        table: "marker_edit_proposals",
+        expected_def: "CREATE INDEX idx_marker_edit_proposals_proposer ON public.marker_edit_proposals USING btree (proposer_public_id, created_at DESC, id DESC) WHERE (proposer_public_id IS NOT NULL)",
+    },
+    ManagedConcurrentIndex {
+        version: 35,
+        name: "idx_marker_image_proposals_pending",
+        table: "marker_image_proposals",
+        expected_def: "CREATE INDEX idx_marker_image_proposals_pending ON public.marker_image_proposals USING btree (created_at DESC, id DESC) WHERE ((status)::text = 'PENDING'::text)",
+    },
+    ManagedConcurrentIndex {
+        version: 36,
+        name: "idx_marker_image_proposals_image_url",
+        table: "marker_image_proposals",
+        expected_def: "CREATE INDEX idx_marker_image_proposals_image_url ON public.marker_image_proposals USING btree (image_url)",
+    },
+    ManagedConcurrentIndex {
+        version: 37,
+        name: "idx_marker_image_proposals_marker_status",
+        table: "marker_image_proposals",
+        expected_def: "CREATE INDEX idx_marker_image_proposals_marker_status ON public.marker_image_proposals USING btree (marker_id, status)",
+    },
+    ManagedConcurrentIndex {
+        version: 38,
+        name: "idx_marker_image_proposals_proposer",
+        table: "marker_image_proposals",
+        expected_def: "CREATE INDEX idx_marker_image_proposals_proposer ON public.marker_image_proposals USING btree (proposer_public_id, created_at DESC, id DESC) WHERE (proposer_public_id IS NOT NULL)",
+    },
+    ManagedConcurrentIndex {
+        version: 39,
+        name: "idx_marker_favorites_user_id",
+        table: "marker_favorites",
+        expected_def: "CREATE INDEX idx_marker_favorites_user_id ON public.marker_favorites USING btree (user_public_id, id)",
+    },
+    ManagedConcurrentIndex {
+        version: 40,
+        name: "idx_marker_favorites_marker_id",
+        table: "marker_favorites",
+        expected_def: "CREATE INDEX idx_marker_favorites_marker_id ON public.marker_favorites USING btree (marker_id)",
+    },
+    ManagedConcurrentIndex {
+        version: 41,
+        name: "idx_users_username",
+        table: "users",
+        expected_def: "CREATE INDEX idx_users_username ON public.users USING btree (username) WHERE (username IS NOT NULL)",
+    },
+    ManagedConcurrentIndex {
+        version: 42,
+        name: "idx_users_lower_username",
+        table: "users",
+        expected_def: "CREATE INDEX idx_users_lower_username ON public.users USING btree (lower((username)::text)) WHERE (username IS NOT NULL)",
+    },
+    ManagedConcurrentIndex {
+        version: 43,
+        name: "idx_users_lower_email",
+        table: "users",
+        expected_def: "CREATE INDEX idx_users_lower_email ON public.users USING btree (lower((email)::text)) WHERE (email IS NOT NULL)",
+    },
+    ManagedConcurrentIndex {
+        version: 44,
+        name: "idx_marker_image_uploads_expired_cleanup",
+        table: "marker_image_uploads",
+        expected_def: "CREATE INDEX idx_marker_image_uploads_expired_cleanup ON public.marker_image_uploads USING btree (expires_at) WHERE ((status)::text = 'EXPIRED'::text)",
+    },
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum MigrationError {
@@ -34,8 +179,16 @@ pub enum MigrationError {
     ChecksumMismatch(i64),
     #[error("迁移 {0} 未成功完成，目标库处于未完成状态")]
     Failed(i64),
-    #[error("托管并发索引 {0} 处于 INVALID 状态，请先清理并重新运行 `lycoris-backend --migrate`")]
+    #[error(
+        "托管并发索引 {0} 缺失或处于 INVALID 状态，请先修复并重新运行 `lycoris-backend --migrate`"
+    )]
     InvalidIndex(String),
+    #[error("已存在同名索引 {index} 但定义与预期不符，拒绝自动删除或接管（实际: {actual}）")]
+    IndexDefinitionMismatch {
+        index: String,
+        expected: String,
+        actual: String,
+    },
     #[error(
         "检测到已有业务表但缺少基线迁移记录，请先运行 `lycoris-backend --adopt-baseline` 核对接管，禁止重复建表"
     )]
@@ -52,6 +205,10 @@ pub enum MigrationError {
     Execute(#[from] sqlx::migrate::MigrateError),
     #[error("数据库错误")]
     Database(#[from] sqlx::Error),
+}
+
+fn normalize_sql_ws(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// 从单语句 `-- no-transaction` 并发索引迁移中提取目标索引名（严格限定小写 ASCII 标识符）。
@@ -86,9 +243,10 @@ pub fn concurrent_index_target(migration: &Migration) -> Option<String> {
 /// 若目标库已存在基线业务表却还没有对应迁移记录，则拒绝直接建表并提示使用
 /// `--adopt-baseline`；只有空库或已由 SQLx 管理的库才会执行迁移。
 ///
-/// 迁移在**独占物理连接**上执行（与已验收的接管一致）：先持有 SQLx 同款迁移 advisory lock，
-/// 自动清理未完成并发建索引迁移遗留的 `INVALID` 索引后再执行 `MIGRATOR.run`，完成后校验所有托管
-/// 并发索引均为 `indisvalid = true`；退出时主动关闭物理连接确保锁不泄漏。
+/// 迁移在**独占物理连接**上执行：先持有 SQLx 同款迁移 advisory lock 并校验既有迁移历史，
+/// 仅在历史干净且索引表名/定义精确匹配时才对未登记并发索引执行恢复（`INVALID` 执行
+/// `DROP INDEX CONCURRENTLY` 重建；`VALID` 补记 `_sqlx_migrations`），不匹配则直接报错；
+/// 迁移完成后校验全部托管索引均存在、有效且定义精确匹配。
 pub async fn run(pool: &PgPool) -> Result<(), MigrationError> {
     if needs_adoption(pool).await? {
         return Err(MigrationError::ExistingSchemaNeedsAdoption);
@@ -103,96 +261,209 @@ pub async fn run(pool: &PgPool) -> Result<(), MigrationError> {
 
 async fn run_locked(connection: &mut PgConnection) -> Result<(), MigrationError> {
     connection.lock().await?;
-    recover_invalid_concurrent_indexes(connection).await?;
+    let applied_ok = validate_history_before_recovery(connection).await?;
+    recover_managed_concurrent_indexes(connection, &applied_ok).await?;
     MIGRATOR
         .run(&mut *connection)
         .await
         .map_err(MigrationError::from)?;
-    verify_managed_indexes_valid(connection).await?;
+    verify_managed_indexes_valid(&mut *connection).await?;
     let _ = connection.unlock().await;
     Ok(())
 }
 
-/// 在已持有迁移锁的前提下，若某个尚未记录为成功的并发索引迁移遗留了同名 `INVALID` 索引
-/// （例如前一次 `CREATE INDEX CONCURRENTLY` 中断），执行 `DROP INDEX CONCURRENTLY` 清理以便安全重试。
-/// 已处于 `VALID` 状态的未登记同名索引绝不自动删除，交由后续迁移显式报错等待人工核查。
-async fn recover_invalid_concurrent_indexes(
+/// 在执行任何索引恢复动作之前，先核验 `_sqlx_migrations` 历史表本身没有脏记录、未知版本或校验和冲突。
+async fn validate_history_before_recovery(
     connection: &mut PgConnection,
-) -> Result<(), MigrationError> {
+) -> Result<HashSet<i64>, MigrationError> {
     let history_exists: bool =
         sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
             .fetch_one(&mut *connection)
             .await?;
-    let applied_ok: HashSet<i64> = if history_exists {
-        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = true")
-            .fetch_all(&mut *connection)
-            .await?
-            .into_iter()
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    if !history_exists {
+        return Ok(HashSet::new());
+    }
 
+    let rows: Vec<PgRow> = sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations")
+        .fetch_all(&mut *connection)
+        .await?;
+    let mut applied = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let version: i64 = row.try_get("version")?;
+        let checksum: Vec<u8> = row.try_get("checksum")?;
+        let success: bool = row.try_get("success")?;
+        if !success {
+            return Err(MigrationError::Execute(sqlx::migrate::MigrateError::Dirty(
+                version,
+            )));
+        }
+        if !MIGRATOR.version_exists(version) {
+            return Err(MigrationError::Execute(
+                sqlx::migrate::MigrateError::VersionMissing(version),
+            ));
+        }
+        applied.insert(version, checksum);
+    }
     for migration in MIGRATOR.iter() {
-        if applied_ok.contains(&migration.version) {
+        if let Some(checksum) = applied.get(&migration.version)
+            && checksum.as_slice() != migration.checksum.as_ref()
+        {
+            return Err(MigrationError::Execute(
+                sqlx::migrate::MigrateError::VersionMismatch(migration.version),
+            ));
+        }
+    }
+    Ok(applied.into_keys().collect())
+}
+
+/// 在已持有迁移锁且历史校验干净的前提下，安全恢复未记录成功的托管并发索引迁移：
+/// - 同名索引表名/唯一性/完整定义与预期不一致（无论 valid 或 invalid）：硬失败，绝不误删无关索引；
+/// - 精确匹配预期定义且 `indisvalid = false`（中断遗留）：`DROP INDEX CONCURRENTLY` 后交由 `MIGRATOR.run` 重建；
+/// - 精确匹配预期定义且 `indisvalid = true && indisready = true`（建完后断连未记账）：补写 `_sqlx_migrations`。
+async fn recover_managed_concurrent_indexes(
+    connection: &mut PgConnection,
+    applied_ok: &HashSet<i64>,
+) -> Result<(), MigrationError> {
+    for spec in MANAGED_CONCURRENT_INDEXES {
+        if applied_ok.contains(&spec.version) {
             continue;
         }
-        let Some(index_name) = concurrent_index_target(migration) else {
-            continue;
-        };
-        let valid: Option<bool> = sqlx::query_scalar(
-            "SELECT i.indisvalid
+        let existing: Option<(String, bool, bool, bool, String)> = sqlx::query_as(
+            "SELECT t.relname::text, i.indisunique, i.indisvalid, i.indisready, pg_get_indexdef(i.indexrelid)
              FROM pg_index i
              JOIN pg_class c ON c.oid = i.indexrelid
+             JOIN pg_class t ON t.oid = i.indrelid
              JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = 'public' AND c.relname = $1",
         )
-        .bind(&index_name)
+        .bind(spec.name)
         .fetch_optional(&mut *connection)
         .await?;
-        if valid == Some(false) {
+
+        let Some((table_name, is_unique, is_valid, is_ready, actual_def)) = existing else {
+            continue;
+        };
+
+        let def_matches = !is_unique
+            && table_name == spec.table
+            && normalize_sql_ws(&actual_def) == normalize_sql_ws(spec.expected_def);
+        if !def_matches {
+            return Err(MigrationError::IndexDefinitionMismatch {
+                index: spec.name.to_string(),
+                expected: spec.expected_def.to_string(),
+                actual: actual_def,
+            });
+        }
+
+        if !is_valid {
             tracing::warn!(
-                version = migration.version,
-                index = %index_name,
-                "dropping INVALID index left behind by an interrupted CREATE INDEX CONCURRENTLY"
+                version = spec.version,
+                index = spec.name,
+                table = spec.table,
+                "dropping verified INVALID index left behind by an interrupted CREATE INDEX CONCURRENTLY"
             );
             connection
                 .execute(AssertSqlSafe(format!(
-                    "DROP INDEX CONCURRENTLY IF EXISTS public.{index_name}"
+                    "DROP INDEX CONCURRENTLY IF EXISTS public.{}",
+                    spec.name
                 )))
                 .await?;
+        } else if is_ready {
+            let Some(migration) = MIGRATOR.iter().find(|m| m.version == spec.version) else {
+                continue;
+            };
+            tracing::info!(
+                version = spec.version,
+                index = spec.name,
+                "adopting verified VALID concurrent index whose migration history insert was interrupted"
+            );
+            connection
+                .ensure_migrations_table("_sqlx_migrations")
+                .await?;
+            connection.skip("_sqlx_migrations", migration).await?;
+        } else {
+            return Err(MigrationError::InvalidIndex(spec.name.to_string()));
         }
     }
     Ok(())
 }
 
-async fn verify_managed_indexes_valid(connection: &mut PgConnection) -> Result<(), MigrationError> {
-    let managed: Vec<String> = MIGRATOR
+#[derive(sqlx::FromRow)]
+struct ManagedIndexState {
+    name: String,
+    table_name: Option<String>,
+    indisunique: Option<bool>,
+    indisvalid: Option<bool>,
+    indisready: Option<bool>,
+    indexdef: Option<String>,
+}
+
+/// 统一校验：所有托管并发索引必须存在、`indisvalid = true`、`indisready = true`，且表名与定义精确匹配。
+/// 同时用于 `migrate::run` 收尾与服务启动只读校验 `verify_applied`，防止缺失、无效或被替换索引带病上线。
+async fn verify_managed_indexes_valid<'e, E>(executor: E) -> Result<(), MigrationError>
+where
+    E: PgExecutor<'e>,
+{
+    let managed_names: Vec<&'static str> = MANAGED_CONCURRENT_INDEXES
         .iter()
-        .filter_map(concurrent_index_target)
+        .map(|spec| spec.name)
         .collect();
-    if managed.is_empty() {
+    if managed_names.is_empty() {
         return Ok(());
     }
-    let bad: Option<String> = sqlx::query_scalar(
-        "SELECT name
+    let rows: Vec<ManagedIndexState> = sqlx::query_as(
+        "SELECT t.name, idx.table_name, idx.indisunique, idx.indisvalid, idx.indisready, idx.indexdef
          FROM unnest($1::text[]) AS t(name)
          LEFT JOIN (
-             SELECT c.relname::text AS relname, i.indisvalid
+             SELECT
+                 c.relname::text AS relname,
+                 tbl.relname::text AS table_name,
+                 i.indisunique,
+                 i.indisvalid,
+                 i.indisready,
+                 pg_get_indexdef(i.indexrelid) AS indexdef
              FROM pg_index i
              JOIN pg_class c ON c.oid = i.indexrelid
+             JOIN pg_class tbl ON tbl.oid = i.indrelid
              JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = 'public'
-         ) idx ON idx.relname = t.name
-         WHERE idx.indisvalid IS DISTINCT FROM true
-         ORDER BY name
-         LIMIT 1",
+         ) idx ON idx.relname = t.name",
     )
-    .bind(&managed)
-    .fetch_optional(&mut *connection)
+    .bind(&managed_names)
+    .fetch_all(executor)
     .await?;
-    if let Some(name) = bad {
-        return Err(MigrationError::InvalidIndex(name));
+
+    let by_name: HashMap<String, ManagedIndexState> = rows
+        .into_iter()
+        .map(|row| (row.name.clone(), row))
+        .collect();
+
+    for spec in MANAGED_CONCURRENT_INDEXES {
+        let Some(state) = by_name.get(spec.name) else {
+            return Err(MigrationError::InvalidIndex(spec.name.to_string()));
+        };
+        let (Some(table_name), Some(is_unique), Some(is_valid), Some(is_ready), Some(actual_def)) = (
+            state.table_name.as_deref(),
+            state.indisunique,
+            state.indisvalid,
+            state.indisready,
+            state.indexdef.as_deref(),
+        ) else {
+            return Err(MigrationError::InvalidIndex(spec.name.to_string()));
+        };
+        if !is_valid || !is_ready {
+            return Err(MigrationError::InvalidIndex(spec.name.to_string()));
+        }
+        if is_unique
+            || table_name != spec.table
+            || normalize_sql_ws(actual_def) != normalize_sql_ws(spec.expected_def)
+        {
+            return Err(MigrationError::IndexDefinitionMismatch {
+                index: spec.name.to_string(),
+                expected: spec.expected_def.to_string(),
+                actual: actual_def.to_string(),
+            });
+        }
     }
     Ok(())
 }
@@ -229,11 +500,8 @@ async fn needs_adoption(pool: &PgPool) -> Result<bool, sqlx::Error> {
     Ok(present > 0)
 }
 
-/// 只读校验：确认所有内嵌迁移都已在目标库成功应用且校验和一致。
+/// 只读校验：确认所有内嵌迁移都已在目标库成功应用、校验和一致且全部托管并发索引完整有效。
 /// 不修改数据库结构；普通启动调用它。
-///
-/// 同时拒绝三类脏状态：应用过但代码中已不存在的未知版本、`success=false`
-/// 的未完成记录、以及校验和不一致的被篡改记录。
 pub async fn verify_applied(pool: &PgPool) -> Result<(), MigrationError> {
     let present: Option<String> =
         sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
@@ -279,31 +547,8 @@ pub async fn verify_applied(pool: &PgPool) -> Result<(), MigrationError> {
         }
     }
 
-    // 所有托管并发索引必须有效（与 verify-copy.py 保持一致，避免带病启动）。
-    let managed: Vec<String> = MIGRATOR
-        .iter()
-        .filter_map(concurrent_index_target)
-        .collect();
-    if !managed.is_empty() {
-        let invalid: Option<String> = sqlx::query_scalar(
-            "SELECT c.relname::text
-             FROM pg_index i
-             JOIN pg_class c ON c.oid = i.indexrelid
-             JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = 'public'
-               AND c.relname = ANY($1)
-               AND NOT i.indisvalid
-             ORDER BY c.relname
-             LIMIT 1",
-        )
-        .bind(&managed)
-        .fetch_optional(pool)
-        .await?;
-        if let Some(name) = invalid {
-            return Err(MigrationError::InvalidIndex(name));
-        }
-    }
-    Ok(())
+    // 与 migrate::run 共用同一左连接校验器：缺失、无效或定义被替换的托管并发索引均拒绝启动。
+    verify_managed_indexes_valid(pool).await
 }
 
 #[cfg(test)]
@@ -311,13 +556,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognizes_all_concurrent_index_migrations() {
-        let targets: Vec<(i64, String)> = MIGRATOR
+    fn managed_concurrent_index_specs_cover_all_migrator_concurrent_indexes() {
+        let from_migrator: Vec<(i64, String)> = MIGRATOR
             .iter()
             .filter_map(|m| concurrent_index_target(m).map(|idx| (m.version, idx)))
             .collect();
-        assert_eq!(targets.len(), 22);
-        assert_eq!(targets.first().map(|(v, _)| *v), Some(17));
-        assert_eq!(targets.last().map(|(v, _)| *v), Some(38));
+        let from_specs: Vec<(i64, String)> = MANAGED_CONCURRENT_INDEXES
+            .iter()
+            .map(|spec| (spec.version, spec.name.to_string()))
+            .collect();
+        assert_eq!(from_migrator, from_specs);
+        assert_eq!(from_specs.len(), 22);
+        assert_eq!(from_specs.first().map(|(v, _)| *v), Some(23));
+        assert_eq!(from_specs.last().map(|(v, _)| *v), Some(44));
     }
 }

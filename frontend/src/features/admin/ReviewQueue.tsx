@@ -211,7 +211,11 @@ export function ReviewQueue() {
         removeAndSelectNext([item])
         undo.schedule({ items: [item], decision: 'reject', reason })
     }
-    const approveWithChanges = async (item: ReviewItem, changes: MarkerText) => {
+    const approveWithChanges = async (
+        item: ReviewItem,
+        changes: MarkerText,
+        expectedVersion?: number,
+    ) => {
         await work.run((signal) =>
             api.moderate(
                 item.kind === 'marker' ? 'markers' : 'edits',
@@ -221,7 +225,9 @@ export function ReviewQueue() {
                 signal,
                 {
                     changes,
-                    ...(item.kind === 'marker' ? { expectedVersion: item.marker.version } : {}),
+                    ...(item.kind === 'marker'
+                        ? { expectedVersion: expectedVersion ?? item.marker.version }
+                        : {}),
                 },
             ),
         )
