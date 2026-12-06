@@ -35,6 +35,36 @@ body {
     box-shadow: 0 0 0 5px var(--ui-focus-halo);
 }
 
+/* Text and numeric form controls use an integrated single-frame focus ring
+   (no detached inner+outer double border) while preserving WCAG 2.2 contrast. */
+:is(
+    input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='button']):not(
+            [type='submit']
+        ):not([type='reset']),
+    textarea,
+    select
+):focus-visible {
+    border-color: var(--ui-focus-ring);
+    outline: 2px solid transparent;
+    outline-offset: 0;
+    box-shadow:
+        inset 0 0 0 1px var(--ui-focus-ring),
+        0 0 0 3px color-mix(in srgb, var(--ui-focus-ring) 26%, transparent);
+}
+:root[data-contrast='high']
+    :is(
+        input:not([type='checkbox']):not([type='radio']):not([type='range']):not(
+                [type='button']
+            ):not([type='submit']):not([type='reset']),
+        textarea,
+        select
+    ):focus-visible {
+    border-color: var(--ui-focus-ring);
+    outline: 3px solid var(--ui-focus-ring);
+    outline-offset: 0;
+    box-shadow: 0 0 0 3px var(--ui-focus-halo);
+}
+
 /* Screen-reader-only utility that remains accessible to assistive technologies. */
 .sr-only {
     position: absolute;
