@@ -8,26 +8,24 @@ SELECT
         upper(m.review_status COLLATE "C") <> 'REJECTED'
         AND p.base_marker_version IS NOT NULL
         AND p.base_marker_version <= m.version
-        AND CASE
-            WHEN p.base_content IS NOT NULL THEN p.base_content = jsonb_build_object(
-                'category', m.category,
-                'categories', to_jsonb(m.categories),
-                'opening_hours_note', m.opening_hours_note,
-                'title', m.title,
-                'description', m.description,
-                'source_language', m.source_language,
-                'lat', encode(float8send(m.lat), 'hex'),
-                'lng', encode(float8send(m.lng), 'hex'),
-                'is_public', m.is_public,
-                'is_active', m.is_active,
-                'open_time_start', m.open_time_start,
-                'open_time_end', m.open_time_end,
-                'venue_type', m.venue_type,
-                'deactivated', m.deactivated,
-                'last_deactivated_version', m.last_deactivated_version
-            )
-            ELSE p.base_marker_version = m.version
-        END,
+        AND p.base_content IS NOT NULL
+        AND p.base_content = jsonb_build_object(
+            'category', m.category,
+            'categories', to_jsonb(m.categories),
+            'opening_hours_note', m.opening_hours_note,
+            'title', m.title,
+            'description', m.description,
+            'source_language', m.source_language,
+            'lat', encode(float8send(m.lat), 'hex'),
+            'lng', encode(float8send(m.lng), 'hex'),
+            'is_public', m.is_public,
+            'is_active', m.is_active,
+            'open_time_start', m.open_time_start,
+            'open_time_end', m.open_time_end,
+            'venue_type', m.venue_type,
+            'deactivated', m.deactivated,
+            'last_deactivated_version', m.last_deactivated_version
+        ),
         false
     ) AS "base_content_current!"
 FROM marker_edit_proposals p

@@ -161,13 +161,13 @@ it('sends reason, changes, and expectedVersion bodies only when supplied', async
     )
     expect(fetcher.mock.calls.map(([url, init]) => [url, (init as RequestInit).body])).toEqual([
         [
-            '/api/admin/markers/1/approve?lang=zh',
+            '/api/admin/v2/markers/1/approve?lang=zh',
             expect.stringMatching(/"changes".*"expectedVersion":4/),
         ],
         ['/api/admin/markers/edit-proposals/2/reject?lang=zh', '{"reason":"duplicate"}'],
         ['/api/admin/markers/image-proposals/3/approve?lang=zh', undefined],
         [
-            '/api/admin/moderation/batch',
+            '/api/admin/v2/moderation/batch',
             '{"items":[{"kind":"marker","id":1,"decision":"approve","expectedVersion":4},{"kind":"edit","id":2,"decision":"reject","reason":"duplicate"}]}',
         ],
     ])
@@ -259,10 +259,14 @@ it('sends status-preserving admin edits to the dedicated /content endpoint so 00
             language: 'zh',
         },
         new AbortController().signal,
+        { expectedVersion: 1 },
     )
     expect(updated.reviewStatus).toBe('REJECTED')
     expect(fetcher).toHaveBeenCalledWith(
         '/api/admin/markers/7/content?lang=zh',
-        expect.objectContaining({ method: 'PATCH' }),
+        expect.objectContaining({
+            method: 'PATCH',
+            body: expect.stringContaining('"expectedVersion":1'),
+        }),
     )
 })

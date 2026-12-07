@@ -205,9 +205,28 @@ async fn seed_edit(
         "INSERT INTO marker_edit_proposals (
             marker_id, marker_title, marker_lat, marker_lng, proposer_username,
             proposer_public_id, proposer_is_owner, category, title, description, language,
-            is_public, is_active, base_marker_version, categories, status, created_at)
-         VALUES ($1,$2,1.0,2.0,$3,$4,false,'accessible_toilet',$5,NULL,'zh',true,true,$6,
-                 ARRAY['accessible_toilet'],$7,now())
+            is_public, is_active, base_marker_version, base_content, categories, status, created_at)
+         SELECT $1,$2,1.0,2.0,$3,$4,false,'accessible_toilet',$5,NULL,'zh',true,true,$6,
+                CASE WHEN m.version = $6 THEN jsonb_build_object(
+                    'category', m.category,
+                    'categories', to_jsonb(m.categories),
+                    'opening_hours_note', m.opening_hours_note,
+                    'title', m.title,
+                    'description', m.description,
+                    'source_language', m.source_language,
+                    'lat', encode(float8send(m.lat), 'hex'),
+                    'lng', encode(float8send(m.lng), 'hex'),
+                    'is_public', m.is_public,
+                    'is_active', m.is_active,
+                    'open_time_start', m.open_time_start,
+                    'open_time_end', m.open_time_end,
+                    'venue_type', m.venue_type,
+                    'deactivated', m.deactivated,
+                    'last_deactivated_version', m.last_deactivated_version
+                ) ELSE NULL END,
+                ARRAY['accessible_toilet'],$7,now()
+         FROM map_markers m
+         WHERE m.id = $1
          RETURNING id",
     )
     .bind(marker_id)

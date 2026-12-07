@@ -69,8 +69,16 @@ pub fn router() -> Router<AppState> {
             "/api/admin/markers/{id}",
             patch(admin_update).delete(admin_delete),
         )
-        // 显式保留审核状态的内容编辑路由：0013 实例无此路由会返回 404，防止混部滚动升级期间误把 REJECTED/PENDING 自动发布。
+        // 显式保留审核状态与版本校验的管理路由：0013 实例无此路由会返回 404，防止混部滚动升级期间
+        // 忽略 expectedVersion、放过已驳回点位的提案审批，或误把 REJECTED/PENDING 自动发布。
         .route("/api/admin/markers/{id}/content", patch(admin_update))
+        .route("/api/admin/v2/markers/{id}/approve", post(admin_approve))
+        .route("/api/admin/v2/markers/{id}/reject", post(admin_reject))
+        .route(
+            "/api/admin/v2/markers/edit-proposals/{id}/approve",
+            post(admin_approve_proposal),
+        )
+        .route("/api/admin/v2/moderation/batch", post(admin_batch))
         .route(
             "/api/admin/markers/edit-proposals/{id}/approve",
             post(admin_approve_proposal),
@@ -786,20 +794,35 @@ async fn admin_reject(
     }
 }
 
-/// PATCH /api/admin/markers/{id}：管理员直接编辑，不生成提案。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminUpdateBody {
+    #[serde(flatten)]
+    changes: MarkerUpdateRequest,
+    #[serde(default)]
+    expected_version: Option<i64>,
+}
+
+/// PATCH /api/admin/markers/{id} 与 /content：管理员直接编辑，不生成提案，支持可选 expectedVersion。
 async fn admin_update(
     State(state): State<AppState>,
     admin: AdminUser,
     Path(id): Path<i64>,
     headers: HeaderMap,
     Query(query): Query<LangQuery>,
-    MarkerJsonBody(request): MarkerJsonBody<MarkerUpdateRequest>,
+    MarkerJsonBody(body): MarkerJsonBody<AdminUpdateBody>,
 ) -> Response {
     let actor = actor_of(&admin.0);
     let request_language = localization::from_headers(&headers);
     match state
         .markers_write
-        .admin_update_marker(&actor, request_language, id, request)
+        .admin_update_marker_with_version(
+            &actor,
+            request_language,
+            id,
+            body.changes,
+            body.expected_version,
+        )
         .await
     {
         Ok(row) => {

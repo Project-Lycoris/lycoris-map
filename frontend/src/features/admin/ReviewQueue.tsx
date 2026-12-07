@@ -118,12 +118,9 @@ export function ReviewQueue() {
     const [conflictedLegacyEditsAt, setConflictedLegacyEditsAt] = useState<Map<string, number>>(
         () => new Map(),
     )
-    const [conflictedNullBaseEditKeys, setConflictedNullBaseEditKeys] = useState<Set<string>>(
-        () => new Set(),
-    )
-    const cancelConflictedRef = useRef<((predicate: (item: ReviewItem) => boolean) => void) | null>(
-        null,
-    )
+    const cancelConflictedRef = useRef<
+        ((predicate: (item: ReviewItem, decision: 'approve' | 'reject') => boolean) => void) | null
+    >(null)
     const refetchingListVersions = useRef<Map<string, number>>(new Map())
     const refetchingDetailVersions = useRef<Map<string, number>>(new Map())
     const staleKeys = new Set<string>()
@@ -140,12 +137,7 @@ export function ReviewQueue() {
                 blockedApproveKeys.add(item.key)
             }
         } else if (item.kind === 'edit') {
-            if (
-                item.edit.baseMarkerVersion === null &&
-                conflictedNullBaseEditKeys.has(item.key)
-            ) {
-                // Both 0013 and post-0016 always return 409 when base_marker_version is NULL;
-                // once a 409 confirms it, keep the proposal permanently stale across refreshes.
+            if (isEditProposalPermanentlyStale(item.edit)) {
                 staleKeys.add(item.key)
                 blockedApproveKeys.add(item.key)
             } else if (item.edit.currentMarkerVersion == null) {
@@ -361,19 +353,6 @@ export function ReviewQueue() {
                 }
                 return changed ? next : previous
             })
-            setConflictedNullBaseEditKeys((previous) => {
-                let changed = false
-                const next = new Set(previous)
-                for (const item of items) {
-                    if (item.kind !== 'edit') continue
-                    if (item.edit.baseMarkerVersion !== null) continue
-                    if (!next.has(item.key)) {
-                        next.add(item.key)
-                        changed = true
-                    }
-                }
-                return changed ? next : previous
-            })
             setConflictedLegacyEditsAt((previous) => {
                 let changed = false
                 const next = new Map(previous)
@@ -390,12 +369,15 @@ export function ReviewQueue() {
                 }
                 return changed ? next : previous
             })
-            cancelConflictedRef.current?.((queued) => {
+            cancelConflictedRef.current?.((queued, decision) => {
                 if (queued.kind === 'marker') {
                     const maxVersion = batchMarkerMaxVersions.get(queued.marker.id)
                     return maxVersion !== undefined && queued.marker.version <= maxVersion
                 }
                 if (queued.kind === 'edit') {
+                    // Rejecting a stale pending edit proposal is always valid on the backend;
+                    // only queued edit approvals depend on the proposal baseline.
+                    if (decision !== 'approve') return false
                     if (!batchEditMaxVersions.has(queued.key)) return false
                     const maxVersion = batchEditMaxVersions.get(queued.key)
                     return (
@@ -943,11 +925,6 @@ export function ReviewQueue() {
                         verifying={selectedItem ? verifyingKeys.has(selectedItem.key) : false}
                         versionConflicted={
                             selectedItem ? conflictedMarkerKeys.has(selectedItem.key) : false
-                        }
-                        permanentlyStale={
-                            selectedItem?.kind === 'edit' &&
-                            selectedItem.edit.baseMarkerVersion === null &&
-                            conflictedNullBaseEditKeys.has(selectedItem.key)
                         }
                     />
                 </div>

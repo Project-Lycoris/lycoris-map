@@ -1017,13 +1017,32 @@ async fn admin_pending_all_reject_and_translation_invalidation() {
         0
     );
 
-    // 显式状态保留编辑路由 `/content`：编辑已驳回点位时必须保留 REJECTED 状态与拒绝理由。
+    // 显式状态保留编辑路由 `/content`：带 expectedVersion 时行锁下校验版本（旧版本返回 409 不覆盖），
+    // 且编辑已驳回点位时必须保留 REJECTED 状态与拒绝理由。
+    let stale_edit = patch(
+        &env,
+        &format!("/api/admin/markers/{pending_id}/content"),
+        json!({
+            "language": "zh",
+            "title": "旧版本不应覆盖",
+            "expectedVersion": 0,
+        }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(
+        stale_edit.status,
+        StatusCode::CONFLICT,
+        "{}",
+        stale_edit.text()
+    );
     let rejected_edited = patch(
         &env,
         &format!("/api/admin/markers/{pending_id}/content"),
         json!({
             "language": "zh",
             "title": "驳回后勘误标题",
+            "expectedVersion": 1,
         }),
         Some(admin.as_str()),
     )
@@ -1039,6 +1058,48 @@ async fn admin_pending_all_reject_and_translation_invalidation() {
     assert_eq!(rejected_edited_json["title"], "驳回后勘误标题");
     assert_eq!(rejected_edited_json["reviewStatus"], "REJECTED");
     assert_eq!(rejected_edited_json["version"], json!(2));
+
+    // 版本校验 v2 审核路由：旧 expectedVersion 必须返回 409，匹配版本返回 200。
+    let stale_v2_approve = post(
+        &env,
+        &format!("/api/admin/v2/markers/{pending_id}/approve"),
+        json!({ "expectedVersion": 1 }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(
+        stale_v2_approve.status,
+        StatusCode::CONFLICT,
+        "{}",
+        stale_v2_approve.text()
+    );
+    let stale_v2_batch = post(
+        &env,
+        "/api/admin/v2/moderation/batch",
+        json!({ "items": [{ "kind": "marker", "id": pending_id, "decision": "approve", "expectedVersion": 1 }] }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(
+        stale_v2_batch.status,
+        StatusCode::OK,
+        "{}",
+        stale_v2_batch.text()
+    );
+    assert_eq!(stale_v2_batch.json()["results"][0]["status"], json!(409));
+    let ok_v2_reject = post(
+        &env,
+        &format!("/api/admin/v2/markers/{pending_id}/reject"),
+        json!({ "expectedVersion": 2, "reason": "保持驳回" }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(
+        ok_v2_reject.status,
+        StatusCode::OK,
+        "{}",
+        ok_v2_reject.text()
+    );
 
     // 管理员写译文：原文不变；`?lang=en` 读到译文，`?lang=zh` 读原文。
     let translated = patch(

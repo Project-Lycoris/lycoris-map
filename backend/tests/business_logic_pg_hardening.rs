@@ -2238,6 +2238,18 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .fetch_one(&retry_pool)
     .await
     .unwrap();
+    let runtime_null_base_equal_ver_prop_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.242, 121.482, '过期的历史旧标题', 'baby_room', ARRAY['baby_room'],
+            '运行时版本相等但缺失base_content快照提案', true, true, 3, NULL, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(valid_v2_marker_id)
+    .bind(&owner_str)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
     let runtime_pending = retry_write
         .pending_edit_proposals(&check_admin)
         .await
@@ -2250,6 +2262,10 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         (
             runtime_future_ver_matching_prop_id,
             "base_marker_version > m.version",
+        ),
+        (
+            runtime_null_base_equal_ver_prop_id,
+            "版本相等但 base_content IS NULL",
         ),
     ] {
         let row = runtime_pending
@@ -4371,11 +4387,28 @@ async fn admin_search_prioritizes_exact_signed_id_and_plain_approves_unknown_leg
     //    规范化且去重的类别列表，绝不返回 400 BadRequest。
     let legacy_prop_plain_id: i64 = sqlx::query_scalar(
         "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title,
-            category, categories, title, is_public, is_active, base_marker_version, status,
+            category, categories, title, is_public, is_active, base_marker_version, base_content, status,
             proposer_username, proposer_public_id, proposer_is_owner, created_at)
-         VALUES (0, 31.23, 121.47, '零号历史导入点',
+         SELECT 0, 31.23, 121.47, '零号历史导入点',
             'legacy_custom', ARRAY['legacy_custom', 'baby_room', 'legacy_other'],
-            '未知主分类直接通过标题', true, true, 1, 'PENDING', 'legacy-u', $1, true, now())
+            '未知主分类直接通过标题', true, true, m.version, jsonb_build_object(
+                'category', m.category,
+                'categories', to_jsonb(m.categories),
+                'opening_hours_note', m.opening_hours_note,
+                'title', m.title,
+                'description', m.description,
+                'source_language', m.source_language,
+                'lat', encode(float8send(m.lat), 'hex'),
+                'lng', encode(float8send(m.lng), 'hex'),
+                'is_public', m.is_public,
+                'is_active', m.is_active,
+                'open_time_start', m.open_time_start,
+                'open_time_end', m.open_time_end,
+                'venue_type', m.venue_type,
+                'deactivated', m.deactivated,
+                'last_deactivated_version', m.last_deactivated_version
+            ), 'PENDING', 'legacy-u', $1, true, now()
+         FROM map_markers m WHERE m.id = 0
          RETURNING id",
     )
     .bind(&owner)
@@ -4406,11 +4439,28 @@ async fn admin_search_prioritizes_exact_signed_id_and_plain_approves_unknown_leg
 
     let legacy_prop_partial_id: i64 = sqlx::query_scalar(
         "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title,
-            category, categories, title, is_public, is_active, base_marker_version, status,
+            category, categories, title, is_public, is_active, base_marker_version, base_content, status,
             proposer_username, proposer_public_id, proposer_is_owner, created_at)
-         VALUES (-7, 31.231, 121.471, '负七号历史导入点',
+         SELECT -7, 31.231, 121.471, '负七号历史导入点',
             'legacy_custom', ARRAY['legacy_custom', 'friendly_clinic', 'legacy_other'],
-            '原提案标题', true, true, 1, 'PENDING', 'legacy-u', $1, true, now())
+            '原提案标题', true, true, m.version, jsonb_build_object(
+                'category', m.category,
+                'categories', to_jsonb(m.categories),
+                'opening_hours_note', m.opening_hours_note,
+                'title', m.title,
+                'description', m.description,
+                'source_language', m.source_language,
+                'lat', encode(float8send(m.lat), 'hex'),
+                'lng', encode(float8send(m.lng), 'hex'),
+                'is_public', m.is_public,
+                'is_active', m.is_active,
+                'open_time_start', m.open_time_start,
+                'open_time_end', m.open_time_end,
+                'venue_type', m.venue_type,
+                'deactivated', m.deactivated,
+                'last_deactivated_version', m.last_deactivated_version
+            ), 'PENDING', 'legacy-u', $1, true, now()
+         FROM map_markers m WHERE m.id = -7
          RETURNING id",
     )
     .bind(&owner)

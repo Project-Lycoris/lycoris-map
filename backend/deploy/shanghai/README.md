@@ -70,16 +70,28 @@ the new binary transparently completes in-flight 0013 uploads staged in
 `marker_image_uploads.staged_bytes` while storing new uploads in
 `marker_image_upload_chunks`.
 
-If a 0013 instance and a post-0016 instance will ever share live traffic during a
-rolling rollout:
+If an **already-running** 0013 instance and a post-0016 instance will ever share
+live traffic during a rolling rollout:
 1. Run `--migrate` and set `RESUMABLE_UPLOAD_CHUNKS_ENABLED=false` in
    `/opt/lycoris/private/app.env` **before** routing traffic to any post-0016
    instance, so both versions write to `staged_bytes` and can complete each other's
-   in-flight uploads. Status-preserving admin edits from the new web UI target
-   `PATCH /api/admin/markers/{id}/content`, which fails closed (`404`) if routed
-   to a 0013 instance instead of invoking 0013's auto-approving
-   `PATCH /api/admin/markers/{id}`; wait until all 0013 instances are drained
-   before relying on All Places content edits.
+   in-flight uploads.
+   - **No 0013 restarts or in-place binary rollback after migration 0014**: once
+     `--migrate` records migration `0014`+ in `_sqlx_migrations`, any newly started
+     or restarted `0013` container rejects the unknown migration version at startup
+     (`verify_applied`). `RESUMABLE_UPLOAD_CHUNKS_ENABLED=false` keeps existing live
+     `0013` processes serving uploads only until they drain; it cannot bring back a
+     replaced `0013` replica or roll back the binary to `0013`. Take a pre-upgrade
+     database backup before running `--migrate`, and plan forward-fix upgrades (or
+     single-instance in-place cutover) rather than restarting `0013` replicas.
+   - **Fail-closed admin routes during drain**: version-checked moderation
+     (`POST /api/admin/v2/markers/{id}/approve|reject`,
+     `POST /api/admin/v2/markers/edit-proposals/{id}/approve`,
+     `POST /api/admin/v2/moderation/batch`) and status-preserving content edits
+     (`PATCH /api/admin/markers/{id}/content`) fail closed (`404`) if routed to a
+     draining `0013` instance instead of invoking `0013`'s unchecked or
+     auto-approving handlers; wait until all `0013` instances are drained before
+     relying on new admin writes.
 2. Drain and stop the last 0013 instance.
 3. Remove `RESUMABLE_UPLOAD_CHUNKS_ENABLED=false` (or set it to `true`) and recreate
    the app container to switch new uploads onto `marker_image_upload_chunks`.

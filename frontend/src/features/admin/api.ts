@@ -128,12 +128,17 @@ export function moderationPath(
     kind: 'markers' | 'edits' | 'images',
     value: number,
     decision: 'approve' | 'reject',
+    options?: { versionChecked?: boolean | undefined },
 ) {
     const path =
         kind === 'markers'
             ? `${id.parse(value)}`
             : `${kind === 'edits' ? 'edit' : 'image'}-proposals/${id.parse(value)}`
-    return `${prefix}/${path}/${decision}`
+    const needsV2 =
+        (kind === 'markers' && !!options?.versionChecked) ||
+        (kind === 'edits' && decision === 'approve')
+    const base = needsV2 ? '/api/admin/v2/markers' : prefix
+    return `${base}/${path}/${decision}`
 }
 export async function moderate(
     kind: 'markers' | 'edits' | 'images',
@@ -148,9 +153,9 @@ export async function moderate(
     if (kind !== 'images' && payload.changes !== undefined) body.changes = payload.changes
     if (payload.reason !== undefined && payload.reason.trim() !== '')
         body.reason = payload.reason.trim()
-    if (kind === 'markers' && payload.expectedVersion !== undefined)
-        body.expectedVersion = payload.expectedVersion
-    await request(moderationPath(kind, value, decision), {
+    const versionChecked = kind === 'markers' && payload.expectedVersion !== undefined
+    if (versionChecked) body.expectedVersion = payload.expectedVersion
+    await request(moderationPath(kind, value, decision, { versionChecked }), {
         method: 'POST',
         query: { lang: language },
         signal,
@@ -179,9 +184,17 @@ export type BatchRequestItem = {
     reason?: string
     expectedVersion?: number
 }
+export function batchModerationPath(items: BatchRequestItem[]): string {
+    const needsV2 = items.some(
+        (item) =>
+            (item.kind === 'marker' && item.expectedVersion !== undefined) ||
+            (item.kind === 'edit' && item.decision === 'approve'),
+    )
+    return needsV2 ? '/api/admin/v2/moderation/batch' : '/api/admin/moderation/batch'
+}
 export async function batchModerate(items: BatchRequestItem[], signal: AbortSignal) {
     return batchResultSchema.parse(
-        await request('/api/admin/moderation/batch', {
+        await request(batchModerationPath(items), {
             method: 'POST',
             json: { items },
             signal,
@@ -190,12 +203,20 @@ export async function batchModerate(items: BatchRequestItem[], signal: AbortSign
     )
 }
 
-export async function editMarker(value: number, text: MarkerText, signal: AbortSignal) {
+export async function editMarker(
+    value: number,
+    text: MarkerText,
+    signal: AbortSignal,
+    options?: { expectedVersion?: number | undefined },
+) {
     const payload = markerTextSchema.parse(text)
     return markerSchema.parse(
         await request(`${prefix}/${id.parse(value)}/content`, {
             method: 'PATCH',
-            json: payload,
+            json:
+                options?.expectedVersion !== undefined
+                    ? { ...payload, expectedVersion: options.expectedVersion }
+                    : payload,
             query: { lang: payload.language },
             signal,
             cache: 'no-store',

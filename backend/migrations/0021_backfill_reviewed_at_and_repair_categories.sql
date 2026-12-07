@@ -8,10 +8,11 @@
 --      确保步骤 1.5 与步骤 3 能准确匹配所有 `PENDING` 提案且 0017/0018/0022 CHECK 校验全部通过；
 --   3. 步骤 1.5 在修改任何 `map_markers` 行之前，分两遍按 `p.id` 分批（`LIMIT 1000 FOR UPDATE OF p`，不锁 `map_markers`）
 --      把以下升级前即已过期的 `PENDING` 提案同时置空 `base_content` 与 `base_marker_version`：
---      (1.5a) 先快速扫描所有 `p.base_marker_version > m.version` 的历史异常导入行，以及即便在混部 0013
+--      (1.5a) 先快速扫描所有缺失快照（`p.base_content IS NULL`，0008 已为全部当时有效提案回填快照，缺失快照
+--             即无法核验内容基线）、`p.base_marker_version > m.version` 的历史异常导入行，以及即便在混部 0013
 --             并发写入期间 `m.version` 恰好已追平 `p.base_marker_version` 但完整 `base_content` 快照已过期的行
 --             （崩溃重跑时豁免尚待步骤 3 同步的 `_lycoris_0021_marker_repairs` 修复前合法快照）；
---      (1.5b) 再扫描指向待修复点位、`p.base_marker_version < m.version` 且快照为空或类别/场所不符的行（防止步骤 2
+--      (1.5b) 再扫描指向待修复点位、`p.base_marker_version < m.version` 且非空快照类别/场所不符的行（防止步骤 2
 --             裁剪点位后在中断窗口、旧 0013 实例或迁移完成后因裁剪重合而被误审批）；
 --   4. 步骤 2 分批锁行清洗 `map_markers.categories`/`venue_type` 并规范化可识别的混合大小写 `review_status`
 --      （重排首位与锁定主类别不一致时先保留 `l.category` 再截断），仅对类别/场所实际变动的点位在同一事务内
@@ -202,9 +203,11 @@ BEGIN
         last_id := next_id;
     END LOOP;
 
-    -- 1.5a 先独立快速扫描历史异常导入的未来版本号（p.base_marker_version > m.version）与
-    --      “版本号恰好相等但完整 base_content 快照已过期”的 PENDING 提案（防止混部 0013 在分批间隙
-    --      把 m.version 递增追平 proposal.base_marker_version 后仍凭版本号相等误审批），
+    -- 1.5a 先独立快速扫描无法核验基线的 PENDING 提案：
+    --      (1) 缺失快照（p.base_content IS NULL：0008 已为全部有效提案回填快照，缺失即不可验证）；
+    --      (2) 历史异常导入的未来版本号（p.base_marker_version > m.version）；
+    --      (3) 版本号恰好相等但完整 base_content 快照已过期（防止混部 0013 在分批间隙把 m.version
+    --          递增追平 proposal.base_marker_version 后仍凭版本号相等误审批），
     --      同时在崩溃重跑时豁免尚待步骤 3 同步的 _lycoris_0021_marker_repairs 修复前合法快照。
     last_id := NULL;
     LOOP
@@ -219,10 +222,10 @@ BEGIN
                 WHERE p.status = 'PENDING'
                   AND p.base_marker_version IS NOT NULL
                   AND (
-                      p.base_marker_version > m.version
+                      p.base_content IS NULL
+                      OR p.base_marker_version > m.version
                       OR (
                           p.base_marker_version = m.version
-                          AND p.base_content IS NOT NULL
                           AND p.base_content IS DISTINCT FROM jsonb_build_object(
                               'category', m.category,
                               'categories', to_jsonb(m.categories),
@@ -278,10 +281,10 @@ BEGIN
                   AND p.status = 'PENDING'
                   AND p.base_marker_version IS NOT NULL
                   AND (
-                      p.base_marker_version > m.version
+                      p.base_content IS NULL
+                      OR p.base_marker_version > m.version
                       OR (
                           p.base_marker_version = m.version
-                          AND p.base_content IS NOT NULL
                           AND p.base_content IS DISTINCT FROM jsonb_build_object(
                               'category', m.category,
                               'categories', to_jsonb(m.categories),

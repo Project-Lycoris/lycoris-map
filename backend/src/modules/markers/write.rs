@@ -689,14 +689,15 @@ impl MarkerWriteService {
                 "关联点位已驳回，无法直接通过修改提案".to_string(),
             ));
         }
-        // 只要存在 base_content 快照，就必须校验内容与当前点位一致（不可因版本号巧合相等而放过过期快照）；
-        // 同时拒绝历史异常导入的 future version（base_marker_version > marker.version）。
+        // 必须同时具备有效 base_marker_version（<= marker.version）且存在与当前点位内容完全一致的
+        // base_content 快照：0008 已为全部升级前有效提案回填快照、create_edit_proposal 始终写入快照，
+        // 任何缺失 base_content 的行均属于无法核验内容基线的历史遗留/异常行，必须 fail-closed 拒绝（409）。
         let baseline_current = match (proposal.base_marker_version, proposal.base_content.as_ref())
         {
-            (None, _) => false,
-            (Some(base_version), _) if base_version > marker.version => false,
-            (Some(_), Some(base)) => base == &content_snapshot(&mut tx, &marker).await?,
-            (Some(base_version), None) => base_version == marker.version,
+            (Some(base_version), Some(base)) if base_version <= marker.version => {
+                base == &content_snapshot(&mut tx, &marker).await?
+            }
+            _ => false,
         };
         if !baseline_current {
             return Err(WriteError::Conflict(MSG_STALE_VERSION.to_string()));
@@ -840,6 +841,20 @@ impl MarkerWriteService {
         marker_id: i64,
         req: MarkerUpdateRequest,
     ) -> Result<MarkerRow, WriteError> {
+        self.admin_update_marker_with_version(actor, request_language, marker_id, req, None)
+            .await
+    }
+
+    /// `PATCH /api/admin/markers/{id}/content`（及带 `expectedVersion` 的直编）：
+    /// 行锁下校验可选 `expected_version`，防止两位管理员基于同一旧版本并发编辑时后者静默覆盖前者修改。
+    pub async fn admin_update_marker_with_version(
+        &self,
+        actor: &Actor,
+        request_language: &str,
+        marker_id: i64,
+        req: MarkerUpdateRequest,
+        expected_version: Option<i64>,
+    ) -> Result<MarkerRow, WriteError> {
         ensure_admin(actor)?;
         validate_actor(actor)?;
         let mut tx = self
@@ -855,6 +870,11 @@ impl MarkerWriteService {
             return Err(WriteError::Conflict(
                 "点位已停用，请先恢复后再编辑".to_string(),
             ));
+        }
+        if let Some(expected) = expected_version
+            && marker.version != expected
+        {
+            return Err(WriteError::Conflict(MSG_STALE_VERSION.to_string()));
         }
         let attribution = Attribution {
             username: &actor.username,

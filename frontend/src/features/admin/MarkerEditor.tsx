@@ -155,6 +155,7 @@ export function MarkerEditor({ marker, close }: { marker: Marker; close: () => v
     const ui = useAdminUi(),
         work = useAdminWork(),
         [error, setError] = useState('')
+    const [baseVersion] = useState<number>(() => marker.version)
     const [draft, setDraft] = useState<MarkerText>(() => draftFromMarker(marker))
     return (
         <section className="admin-card admin-editor">
@@ -176,7 +177,9 @@ export function MarkerEditor({ marker, close }: { marker: Marker; close: () => v
                             'This saves changes while keeping the current review status.',
                         ),
                         action: async (signal) => {
-                            await editMarker(marker.id, result.data, signal)
+                            await editMarker(marker.id, result.data, signal, {
+                                expectedVersion: baseVersion,
+                            })
                             close()
                         },
                     })

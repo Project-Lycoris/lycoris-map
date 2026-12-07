@@ -55,7 +55,9 @@ export function moderationError(error: unknown): string {
 
 function singlePath(entry: QueueEntry, language: Language): string {
     const item = entry.items[0]!
-    return `${api.moderationPath(plural[item.kind], item.id, entry.decision)}?lang=${language}`
+    return `${api.moderationPath(plural[item.kind], item.id, entry.decision, {
+        versionChecked: item.kind === 'marker',
+    })}?lang=${language}`
 }
 
 function singleBody(entry: QueueEntry): api.ModerationPayload | undefined {
@@ -101,7 +103,7 @@ export function sendKeepalive(requests: QueueEntry[], language: Language) {
             // Navigation must obey the same 50-item API limit as normal saves.
             for (let offset = 0; offset < entry.items.length; offset += 50) {
                 const body = batchBody(entry, entry.items.slice(offset, offset + 50))
-                void fetch('/api/admin/moderation/batch', {
+                void fetch(api.batchModerationPath(body.items), {
                     method: 'POST',
                     credentials: 'include',
                     keepalive: true,
@@ -135,6 +137,7 @@ export function useUndoQueue({
     const [version, setVersion] = useState(0)
     const entries = useRef<QueueEntry[]>([])
     const timers = useRef(new Map<string, number>())
+    const dispatchedCounts = useRef(new Map<string, number>())
     const counter = useRef(0)
     const runRef = useRef(run)
     const isCurrentRef = useRef(isCurrent)
@@ -212,59 +215,67 @@ export function useUndoQueue({
                 const okItems: ReviewItem[] = []
                 const failedItems: ReviewItem[] = []
                 const conflictItems: ReviewItem[] = []
-                for (let offset = 0; offset < entry.items.length; offset += 50) {
-                    const chunk = entry.items.slice(offset, offset + 50)
-                    let results: api.BatchResult[]
-                    try {
-                        const response = await runRef.current(
-                            (signal) =>
-                                api.batchModerate(
-                                    chunk.map((item) => ({
-                                        kind: item.kind,
-                                        id: item.id,
-                                        decision: entry.decision,
-                                        ...(entry.reason?.trim()
-                                            ? { reason: entry.reason.trim() }
-                                            : {}),
-                                        ...(item.kind === 'marker'
-                                            ? { expectedVersion: item.marker.version }
-                                            : {}),
-                                    })),
-                                    signal,
-                                ),
-                            undefined,
-                        )
-                        results = response.results
-                    } catch (error) {
-                        if (error instanceof ApiError && error.status === 409)
-                            conflictItems.push(...chunk)
-                        failures.push(moderationError(error))
-                        failedItems.push(...chunk)
-                        continue
-                    }
-                    const failedKeys = new Set<string>()
-                    const conflictKeys = new Set<string>()
-                    for (const result of results) {
-                        if (result.ok)
-                            okItems.push(
-                                ...chunk.filter(
-                                    (item) => item.key === `${result.kind}-${result.id}`,
-                                ),
-                            )
-                        else {
-                            if (result.status === 409)
-                                conflictKeys.add(`${result.kind}-${result.id}`)
-                            failedKeys.add(`${result.kind}-${result.id}`)
-                            failures.push(
-                                result.message ||
-                                    moderationError(
-                                        new ApiError(result.status ?? 0, result.message ?? ''),
+                dispatchedCounts.current.set(entry.id, 0)
+                try {
+                    let offset = 0
+                    while (offset < entry.items.length) {
+                        const chunk = entry.items.slice(offset, offset + 50)
+                        offset += chunk.length
+                        dispatchedCounts.current.set(entry.id, offset)
+                        let results: api.BatchResult[]
+                        try {
+                            const response = await runRef.current(
+                                (signal) =>
+                                    api.batchModerate(
+                                        chunk.map((item) => ({
+                                            kind: item.kind,
+                                            id: item.id,
+                                            decision: entry.decision,
+                                            ...(entry.reason?.trim()
+                                                ? { reason: entry.reason.trim() }
+                                                : {}),
+                                            ...(item.kind === 'marker'
+                                                ? { expectedVersion: item.marker.version }
+                                                : {}),
+                                        })),
+                                        signal,
                                     ),
+                                undefined,
                             )
+                            results = response.results
+                        } catch (error) {
+                            if (error instanceof ApiError && error.status === 409)
+                                conflictItems.push(...chunk)
+                            failures.push(moderationError(error))
+                            failedItems.push(...chunk)
+                            continue
                         }
+                        const failedKeys = new Set<string>()
+                        const conflictKeys = new Set<string>()
+                        for (const result of results) {
+                            if (result.ok)
+                                okItems.push(
+                                    ...chunk.filter(
+                                        (item) => item.key === `${result.kind}-${result.id}`,
+                                    ),
+                                )
+                            else {
+                                if (result.status === 409)
+                                    conflictKeys.add(`${result.kind}-${result.id}`)
+                                failedKeys.add(`${result.kind}-${result.id}`)
+                                failures.push(
+                                    result.message ||
+                                        moderationError(
+                                            new ApiError(result.status ?? 0, result.message ?? ''),
+                                        ),
+                                )
+                            }
+                        }
+                        conflictItems.push(...chunk.filter((item) => conflictKeys.has(item.key)))
+                        failedItems.push(...chunk.filter((item) => failedKeys.has(item.key)))
                     }
-                    conflictItems.push(...chunk.filter((item) => conflictKeys.has(item.key)))
-                    failedItems.push(...chunk.filter((item) => failedKeys.has(item.key)))
+                } finally {
+                    dispatchedCounts.current.delete(entry.id)
                 }
                 entry.status = 'done'
                 entry.summary = {
@@ -428,18 +439,41 @@ export function useUndoQueue({
     )
 
     const cancelConflicted = useCallback(
-        (predicate: (item: ReviewItem) => boolean) => {
+        (predicate: (item: ReviewItem, decision: 'approve' | 'reject') => boolean) => {
             const restored: ReviewItem[] = []
             let changed = false
             const nextEntries: QueueEntry[] = []
             for (const entry of entries.current) {
+                if (entry.status === 'sending') {
+                    const dispatched = dispatchedCounts.current.get(entry.id)
+                    if (dispatched !== undefined && dispatched < entry.items.length) {
+                        const alreadySent = entry.items.slice(0, dispatched)
+                        const keptUnsent: ReviewItem[] = []
+                        let prunedCount = 0
+                        for (const item of entry.items.slice(dispatched)) {
+                            if (predicate(item, entry.decision)) {
+                                restored.push(item)
+                                prunedCount += 1
+                            } else {
+                                keptUnsent.push(item)
+                            }
+                        }
+                        if (prunedCount > 0) {
+                            entry.items = [...alreadySent, ...keptUnsent]
+                            entry.skippedUnverified += prunedCount
+                            changed = true
+                        }
+                    }
+                    nextEntries.push(entry)
+                    continue
+                }
                 if (entry.status !== 'pending') {
                     nextEntries.push(entry)
                     continue
                 }
                 const kept: ReviewItem[] = []
                 for (const item of entry.items) {
-                    if (predicate(item)) {
+                    if (predicate(item, entry.decision)) {
                         restored.push(item)
                         changed = true
                     } else {

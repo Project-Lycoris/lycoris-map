@@ -20,6 +20,8 @@ import type { User } from '@/shared/api/users'
 import type { Marker } from '@/shared/api/markers'
 import { syntheticPlace } from '@/features/dev/placeFixtures'
 import * as api from './api'
+import { markerItem, type ReviewItem } from './reviewModel'
+import { useUndoQueue } from './undoQueue'
 import * as privatePlaces from '@/shared/api/privatePlaces'
 import AdminPage from './AdminPage'
 
@@ -191,7 +193,7 @@ it('flushes pending decisions on pagehide with keepalive', async () => {
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     fireEvent(window, new Event('pagehide'))
     expect(fetcher).toHaveBeenCalledWith(
-        '/api/admin/markers/1/approve?lang=zh',
+        '/api/admin/v2/markers/1/approve?lang=zh',
         expect.objectContaining({
             method: 'POST',
             credentials: 'include',
@@ -272,6 +274,7 @@ it('splits a large selection into accepted batch sizes when leaving the page', a
     const bodies = fetcher.mock.calls.map(
         ([, init]) => JSON.parse(init.body).items as api.BatchRequestItem[],
     )
+    expect(fetcher.mock.calls.every(([url]) => url === '/api/admin/v2/moderation/batch')).toBe(true)
     expect(bodies.flat()).toHaveLength(51)
     expect(bodies.every((items) => items.length <= 50)).toBe(true)
 })
@@ -797,7 +800,7 @@ it('does not flag proposals when the base version matches or is unknown', async 
             id: 41,
             markerId: 10,
             markerTitle: 'Legacy proposal',
-            baseMarkerVersion: null,
+            baseMarkerVersion: undefined,
         }),
     ])
     vi.mocked(privatePlaces.readAccountPlace).mockImplementation(async (value) =>
@@ -1608,53 +1611,30 @@ it('clears a checked v7 marker snapshot on Modify-and-approve 409 so bulk action
     expect(screen.queryByRole('region', { name: 'Bulk actions' })).not.toBeInTheDocument()
 })
 
-it('keeps an explicit baseMarkerVersion=null 0013 edit permanently stale after 409 even when refresh succeeds', async () => {
+it('treats an explicit baseMarkerVersion=null 0013 edit as permanently stale immediately and across remount', async () => {
     vi.mocked(api.readPendingMarkers).mockResolvedValue([])
-    vi.mocked(api.readEdits)
-        .mockResolvedValueOnce([
-            editProposal({
-                id: 62,
-                markerId: 9,
-                markerTitle: 'Legacy null-base 0013 edit',
-                baseMarkerVersion: null,
-            }),
-        ])
-        .mockResolvedValue([
-            editProposal({
-                id: 62,
-                markerId: 9,
-                markerTitle: 'Legacy null-base 0013 edit refreshed',
-                baseMarkerVersion: null,
-            }),
-        ])
-    vi.mocked(api.moderate).mockRejectedValueOnce(new ApiError(409, 'stale'))
-    mount('/admin?item=edit-62')
-    await screen.findByRole('heading', { name: 'Current place title' }, { timeout: 1000 })
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled(), {
-        timeout: 1000,
-    })
-
-    vi.useFakeTimers()
-    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
-    await act(async () => {
-        await vi.advanceTimersByTimeAsync(5000)
-    })
-    await act(async () => {
-        await vi.advanceTimersByTimeAsync(0)
-    })
-    vi.useRealTimers()
-
-    // Even after conflict refresh succeeds, an explicit null baseMarkerVersion will always 409
-    // on both 0013 and post-0016 servers, so Approve must stay permanently disabled.
+    vi.mocked(api.readEdits).mockResolvedValue([
+        editProposal({
+            id: 62,
+            markerId: 9,
+            markerTitle: 'Legacy null-base 0013 edit',
+            baseMarkerVersion: null,
+        }),
+    ])
+    const first = mount('/admin?item=edit-62')
     await screen.findByRole('heading', { name: 'Current place title' }, { timeout: 1000 })
     expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeDisabled()
     expect(screen.getAllByText('Out of date').length).toBeGreaterThan(0)
+    first.unmount()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
-    await waitFor(() => expect(api.readEdits).toHaveBeenCalledTimes(3), { timeout: 1500 })
+    // Remounting Review (leaving and coming back) must still treat explicit null as permanently stale.
+    mount('/admin?item=edit-62')
+    await screen.findByRole('heading', { name: 'Current place title' }, { timeout: 1000 })
     expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeDisabled()
+    expect(screen.getAllByText('Out of date').length).toBeGreaterThan(0)
+    expect(api.moderate).not.toHaveBeenCalled()
 })
 
 it('blocks retrying a legacy edit without baseMarkerVersion after a 409 and failed refresh until refresh succeeds', async () => {
@@ -1761,6 +1741,132 @@ it('cancels a queued bulk Approve for v7 if an in-flight Modify and approve retu
 
     expect(api.batchModerate).not.toHaveBeenCalled()
     await screen.findByRole('heading', { name: 'Queued conflict v8' })
+})
+
+it('does not cancel a queued bulk Reject for an edit when an in-flight Modify and approve returns 409', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits).mockResolvedValue([
+        editProposal({
+            id: 70,
+            markerId: 9,
+            markerTitle: 'Edit reject survives approve 409',
+            baseMarkerVersion: 2,
+            currentMarkerVersion: 2,
+            baseContentCurrent: true,
+        }),
+    ])
+    vi.mocked(privatePlaces.readAccountPlace).mockResolvedValue(
+        syntheticPlace({ id: 9, title: 'Place 9', version: 2 }),
+    )
+    let rejectModify!: (reason: unknown) => void
+    vi.mocked(api.moderate).mockImplementationOnce(
+        () =>
+            new Promise<void>((_, reject) => {
+                rejectModify = reject
+            }),
+    )
+    vi.mocked(api.batchModerate).mockResolvedValue({
+        results: [{ kind: 'edit', id: 70, ok: true }],
+    })
+    mount('/admin?item=edit-70')
+    await screen.findByRole('heading', { name: 'Place 9' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Edit reject survives approve 409' }))
+
+    vi.useFakeTimers()
+    try {
+        fireEvent.click(screen.getByRole('button', { name: 'Modify and approve' }))
+        fireEvent.click(screen.getByRole('button', { name: 'Approve with changes' }))
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(0)
+        })
+        expect(api.moderate).toHaveBeenCalledTimes(1)
+
+        // Queue a bulk Reject for the same edit while Modify and approve is in flight.
+        const bulk = screen.getByRole('region', { name: 'Bulk actions' })
+        fireEvent.click(within(bulk).getByRole('button', { name: 'Reject' }))
+        fireEvent.change(within(bulk).getByLabelText('Shared reason (optional)'), {
+            target: { value: 'Stale proposal' },
+        })
+        fireEvent.click(within(bulk).getByRole('button', { name: 'Confirm reject' }))
+
+        // Approval 409 must NOT discard the valid queued edit rejection.
+        await act(async () => {
+            rejectModify(new ApiError(409, 'stale'))
+            await vi.advanceTimersByTimeAsync(0)
+        })
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(5000)
+        })
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(0)
+        })
+    } finally {
+        vi.useRealTimers()
+    }
+
+    expect(api.batchModerate).toHaveBeenCalledWith(
+        [{ kind: 'edit', id: 70, decision: 'reject', reason: 'Stale proposal' }],
+        expect.any(AbortSignal),
+    )
+})
+
+it('prunes unsent chunks of an already-sending 51-item batch when item 51 conflicts before chunk 2 dispatches', async () => {
+    const fiftyOne: ReviewItem[] = Array.from({ length: 51 }, (_, index) =>
+        markerItem(
+            pendingMarker({
+                id: index + 1,
+                title: `Chunked item ${index + 1}`,
+                version: 7,
+            }),
+        ),
+    )
+    const sentBatches: api.BatchRequestItem[][] = []
+    let releaseChunk1!: () => void
+    vi.mocked(api.batchModerate).mockImplementation(async (items) => {
+        sentBatches.push(items)
+        if (sentBatches.length === 1) {
+            await new Promise<void>((resolve) => {
+                releaseChunk1 = resolve
+            })
+        }
+        return {
+            results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+        }
+    })
+    const restored: ReviewItem[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            onRestore: (items) => restored.push(...items),
+            onCommit: () => undefined,
+        })
+        return null
+    }
+    render(<Host />)
+
+    await act(async () => {
+        queueApi.schedule({ items: fiftyOne, batch: true, decision: 'approve' })
+        queueApi.flush(false)
+        await Promise.resolve()
+    })
+    expect(sentBatches).toHaveLength(1)
+    expect(sentBatches[0]).toHaveLength(50)
+
+    // Item 51 conflicts while chunk 1 (items 1..50) is still in flight; chunk 2 must NOT dispatch.
+    await act(async () => {
+        queueApi.cancelConflicted((item) => item.id === 51)
+        releaseChunk1()
+        await Promise.resolve()
+    })
+    await waitFor(() => expect(queueApi.entries[0]?.status).toBe('done'))
+
+    expect(sentBatches).toHaveLength(1)
+    expect(restored.map((item) => item.id)).toEqual([51])
+    expect(queueApi.entries[0]?.summary?.skippedUnverified).toBe(1)
 })
 
 it('disables an already-open Modify and approve form if a refresh reports the underlying marker REJECTED', async () => {

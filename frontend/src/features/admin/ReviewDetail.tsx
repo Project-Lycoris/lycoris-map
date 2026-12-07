@@ -43,7 +43,6 @@ export function ReviewDetail({
     editRequest = 0,
     verifying = false,
     versionConflicted = false,
-    permanentlyStale = false,
 }: {
     item: ReviewItem | null
     onApprove: (item: ReviewItem) => void
@@ -58,7 +57,6 @@ export function ReviewDetail({
     editRequest?: number
     verifying?: boolean
     versionConflicted?: boolean
-    permanentlyStale?: boolean
 }) {
     if (!item) return <aside className="review-detail review-detail-empty" aria-label="Details" />
     return (
@@ -73,7 +71,6 @@ export function ReviewDetail({
             editRequest={editRequest}
             verifying={verifying}
             versionConflicted={versionConflicted}
-            permanentlyStale={permanentlyStale}
         />
     )
 }
@@ -88,7 +85,6 @@ function DetailBody({
     editRequest,
     verifying,
     versionConflicted,
-    permanentlyStale,
 }: {
     item: ReviewItem
     onApprove: (item: ReviewItem) => void
@@ -103,7 +99,6 @@ function DetailBody({
     editRequest: number
     verifying: boolean
     versionConflicted: boolean
-    permanentlyStale: boolean
 }) {
     const ui = useAdminUi(),
         work = useAdminWork()
@@ -120,8 +115,7 @@ function DetailBody({
     })
     const stale =
         item.kind === 'edit' &&
-        (permanentlyStale ||
-            isEditProposalPermanentlyStale(item.edit) ||
+        (isEditProposalPermanentlyStale(item.edit) ||
             (!verifying &&
                 !current.isPending &&
                 !current.isError &&

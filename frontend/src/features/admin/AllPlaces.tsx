@@ -131,9 +131,9 @@ export function AllPlaces() {
     )
     const selectedIdRef = useRef<number | null>(selectedId)
     selectedIdRef.current = selectedId
-    const cancelConflictedRef = useRef<((predicate: (item: ReviewItem) => boolean) => void) | null>(
-        null,
-    )
+    const cancelConflictedRef = useRef<
+        ((predicate: (item: ReviewItem, decision: 'approve' | 'reject') => boolean) => void) | null
+    >(null)
     const selectedVersionConflicted =
         selected != null && (conflictedVersions.get(selected.id) ?? -Infinity) >= selected.version
 
@@ -201,12 +201,12 @@ export function AllPlaces() {
     })
     cancelConflictedRef.current = undo.cancelConflicted
 
-    const toggleActive = async (marker: api.AdminMarker) => {
+    const toggleActive = async (marker: api.AdminMarker, action: 'disable' | 'restore') => {
         if (toggling) return
         setToggling(true)
         try {
             await work.run((signal) =>
-                marker.deactivated
+                action === 'restore'
                     ? api.restoreMarker(marker.id, signal)
                     : api.deactivateMarker(marker.id, signal),
             )
@@ -480,11 +480,17 @@ function AllPlaceDetail({
     onCloseEdit: () => void
     onSaved: () => void
     onEditConflict: (marker: api.AdminMarker) => void
-    onToggleActive: (marker: api.AdminMarker) => Promise<unknown>
+    onToggleActive: (marker: api.AdminMarker, action: 'disable' | 'restore') => Promise<unknown>
 }) {
     const ui = useAdminUi()
-    const [confirming, setConfirming] = useState(false)
+    const [confirmAction, setConfirmAction] = useState<'disable' | 'restore' | null>(null)
     const [error, setError] = useState('')
+    useEffect(() => {
+        setConfirmAction(null)
+    }, [marker.deactivated])
+    const confirmValid =
+        (confirmAction === 'disable' && marker.deactivated === false) ||
+        (confirmAction === 'restore' && marker.deactivated === true)
     const image = publicImageUrl(marker.markImage)
     return (
         <aside className="review-detail" aria-label={ui.message('Details')}>
@@ -582,7 +588,7 @@ function AllPlaceDetail({
                     disabled={busy || marker.deactivated === undefined}
                     onClick={() => {
                         setError('')
-                        setConfirming(true)
+                        setConfirmAction(marker.deactivated ? 'restore' : 'disable')
                     }}
                 >
                     {ui.message(
@@ -606,13 +612,14 @@ function AllPlaceDetail({
                     marker={marker}
                     close={onCloseEdit}
                     saved={onSaved}
-                    onConflict={(message) => {
+                    onConflict={(message, baseVersion) => {
+                        setConfirmAction(null)
                         setError(message)
-                        onEditConflict(marker)
+                        onEditConflict({ ...marker, version: baseVersion })
                     }}
                 />
             )}
-            {confirming && (
+            {confirmValid && confirmAction && (
                 <section
                     className="review-reject"
                     role="alertdialog"
@@ -620,11 +627,11 @@ function AllPlaceDetail({
                     aria-labelledby="disable-title"
                 >
                     <h3 id="disable-title">
-                        {ui.message(marker.deactivated ? 'Restore' : 'Disable')}
+                        {ui.message(confirmAction === 'restore' ? 'Restore' : 'Disable')}
                     </h3>
                     <p>
                         {ui.message(
-                            marker.deactivated
+                            confirmAction === 'restore'
                                 ? 'Restore this place with its previous visibility and review status?'
                                 : 'This hides the place from the map. All data is kept and can be restored.',
                         )}
@@ -633,15 +640,16 @@ function AllPlaceDetail({
                         <DesignButton
                             disabled={busy}
                             onClick={() => {
-                                setConfirming(false)
-                                onToggleActive(marker).catch((reason: unknown) =>
+                                const intended = confirmAction
+                                setConfirmAction(null)
+                                onToggleActive(marker, intended).catch((reason: unknown) =>
                                     setError(moderationError(reason)),
                                 )
                             }}
                         >
                             {ui.message('Confirm')}
                         </DesignButton>
-                        <DesignButton onClick={() => setConfirming(false)}>
+                        <DesignButton onClick={() => setConfirmAction(null)}>
                             {ui.message('Cancel')}
                         </DesignButton>
                     </div>
@@ -661,10 +669,11 @@ export function AllPlaceEditor({
     marker: api.AdminMarker
     close: () => void
     saved?: () => void
-    onConflict?: (message: string) => void
+    onConflict?: (message: string, baseVersion: number) => void
 }) {
     const ui = useAdminUi(),
         work = useAdminWork(),
+        [baseVersion] = useState<number>(() => marker.version),
         [draft, setDraft] = useState<MarkerText>(() => draftFromMarker(marker)),
         [pending, setPending] = useState<MarkerText | null>(null),
         [error, setError] = useState(''),
@@ -709,7 +718,11 @@ export function AllPlaceEditor({
                             disabled={saving}
                             onClick={() => {
                                 setSaving(true)
-                                work.run((signal) => api.editMarker(marker.id, pending, signal))
+                                work.run((signal) =>
+                                    api.editMarker(marker.id, pending, signal, {
+                                        expectedVersion: baseVersion,
+                                    }),
+                                )
                                     .then(() => {
                                         setPending(null)
                                         saved?.()
@@ -719,7 +732,7 @@ export function AllPlaceEditor({
                                         setPending(null)
                                         if (reason instanceof ApiError && reason.status === 409) {
                                             const message = moderationError(reason)
-                                            if (onConflict) onConflict(message)
+                                            if (onConflict) onConflict(message, baseVersion)
                                             else setError(message)
                                             return
                                         }

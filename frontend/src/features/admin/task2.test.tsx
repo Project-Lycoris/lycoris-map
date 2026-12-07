@@ -732,3 +732,92 @@ it('dismisses the confirmation and reports server update required on empty 404 f
     await screen.findByText('Server update required')
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
 })
+
+it('sends the version captured when All Places Edit opened even after a background refresh', async () => {
+    vi.mocked(api.searchMarkers)
+        .mockResolvedValueOnce(
+            page([
+                adminMarker({
+                    id: 7,
+                    title: 'Concurrent v7',
+                    version: 7,
+                    deactivated: false,
+                }),
+            ]),
+        )
+        .mockResolvedValue(
+            page([
+                adminMarker({
+                    id: 7,
+                    title: 'Concurrent v8 from other admin',
+                    version: 8,
+                    deactivated: false,
+                }),
+            ]),
+        )
+    mount('/admin/all?markerId=7')
+    await screen.findByRole('heading', { name: 'Concurrent v7' })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+
+    // Background refresh updates the displayed row to v8 while the v7 editor stays open.
+    await act(async () => {
+        await client.invalidateQueries()
+    })
+    await screen.findByRole('heading', { name: 'Concurrent v8 from other admin' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Confirm' }),
+    )
+    await waitFor(() =>
+        expect(api.editMarker).toHaveBeenCalledWith(
+            7,
+            expect.any(Object),
+            expect.any(AbortSignal),
+            { expectedVersion: 7 },
+        ),
+    )
+})
+
+it('dismisses an open Disable confirmation instead of turning it into Restore after a Save 409', async () => {
+    vi.mocked(api.searchMarkers)
+        .mockResolvedValueOnce(
+            page([
+                adminMarker({
+                    id: 8,
+                    title: 'Dual dialog place',
+                    version: 1,
+                    deactivated: false,
+                }),
+            ]),
+        )
+        .mockResolvedValue(
+            page([
+                adminMarker({
+                    id: 8,
+                    title: 'Dual dialog place',
+                    version: 2,
+                    deactivated: true,
+                }),
+            ]),
+        )
+    vi.mocked(api.editMarker).mockRejectedValueOnce(new ApiError(409, 'disabled'))
+    mount('/admin/all?markerId=8')
+    await screen.findByRole('heading', { name: 'Dual dialog place' })
+
+    // Open both the Edit editor and the Disable confirmation simultaneously.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Disable' }))
+    expect(screen.getByRole('heading', { name: 'Disable' })).toBeInTheDocument()
+
+    // Submit Save -> Confirm (returns 409 because another admin disabled the place).
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    const dialogs = screen.getAllByRole('alertdialog')
+    const saveDialog = dialogs.find((el) => el.textContent?.includes('Edit place content'))!
+    fireEvent.click(within(saveDialog).getByRole('button', { name: 'Confirm' }))
+
+    await screen.findByText('The item changed. Review the refreshed list.')
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Restore' })).toBeInTheDocument())
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(api.restoreMarker).not.toHaveBeenCalled()
+})
