@@ -393,8 +393,12 @@ export function AllPlaces() {
                             editing={editing}
                             busy={work.busy || toggling}
                             versionConflicted={selectedVersionConflicted}
+                            conflictedMarkerVersion={conflictedVersions.get(selected.id)}
                             onReject={() => {
-                                if (!selectedVersionConflicted) setRejecting(true)
+                                if (!selectedVersionConflicted) {
+                                    setEditing(false)
+                                    setRejecting(true)
+                                }
                             }}
                             onCancelReject={() => setRejecting(false)}
                             onRejectConfirm={(reason, expectedVersion) =>
@@ -402,11 +406,16 @@ export function AllPlaces() {
                             }
                             onApprove={() => decide(selected, 'approve')}
                             onEdit={() => {
-                                if (!selectedVersionConflicted && !selected.deactivated)
+                                if (!selectedVersionConflicted && !selected.deactivated) {
+                                    setRejecting(false)
                                     setEditing(true)
+                                }
                             }}
                             onCloseEdit={() => setEditing(false)}
-                            onSaved={commit}
+                            onSaved={() => {
+                                setRejecting(false)
+                                void commit()
+                            }}
                             onEditConflict={(marker) => {
                                 void handleConflict([markerItem(marker)], true)
                             }}
@@ -457,6 +466,7 @@ function AllPlaceDetail({
     editing,
     busy,
     versionConflicted,
+    conflictedMarkerVersion,
     onReject,
     onCancelReject,
     onRejectConfirm,
@@ -472,6 +482,7 @@ function AllPlaceDetail({
     editing: boolean
     busy: boolean
     versionConflicted: boolean
+    conflictedMarkerVersion: number | undefined
     onReject: () => void
     onCancelReject: () => void
     onRejectConfirm: (reason: string, expectedVersion?: number) => void
@@ -603,6 +614,7 @@ function AllPlaceDetail({
             {rejecting && !versionConflicted && (
                 <RejectPanel
                     item={markerItem(marker)}
+                    conflictedMarkerVersion={conflictedMarkerVersion}
                     close={onCancelReject}
                     submit={onRejectConfirm}
                 />

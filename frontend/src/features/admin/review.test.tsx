@@ -1969,6 +1969,13 @@ it('stays under Fetch keepalive byte budget on pagehide for oversized 50-item Ch
     expect(unload.defaultPrevented).toBe(true)
 
     // pagehide flushes only what fits within KEEPALIVE_BYTE_BUDGET and retains overflow items.
+    let resolveKeepalive!: () => void
+    fetcher.mockImplementationOnce(
+        () =>
+            new Promise<Response>((resolve) => {
+                resolveKeepalive = () => resolve(new Response(null, { status: 204 }))
+            }),
+    )
     await act(async () => {
         window.dispatchEvent(new Event('pagehide'))
     })
@@ -1984,6 +1991,113 @@ it('stays under Fetch keepalive byte budget on pagehide for oversized 50-item Ch
     expect(queueApi.entries).toHaveLength(1)
     expect(queueApi.entries[0]!.status).toBe('pending')
     expect(queueApi.entries[0]!.items).toHaveLength(50 - flushedCount)
+
+    // While the first keepalive fetch is still in flight, a second beforeunload STILL warns
+    // and a second pagehide does NOT reset the budget or dispatch over-budget requests.
+    const secondUnload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(secondUnload)
+    expect(secondUnload.defaultPrevented).toBe(true)
+
+    const callsBeforeSecondHide = fetcher.mock.calls.length
+    await act(async () => {
+        window.dispatchEvent(new Event('pagehide'))
+    })
+    expect(fetcher.mock.calls).toHaveLength(callsBeforeSecondHide)
+    expect(queueApi.entries).toHaveLength(1)
+    expect(queueApi.entries[0]!.items).toHaveLength(50 - flushedCount)
+
+    // Once the first keepalive fetch completes, its in-flight bytes are released so a later
+    // pagehide can flush the remaining overflow items cleanly.
+    await act(async () => {
+        resolveKeepalive()
+        await Promise.resolve()
+        await Promise.resolve()
+    })
+    await act(async () => {
+        window.dispatchEvent(new Event('pagehide'))
+    })
+    expect(fetcher.mock.calls.length).toBeGreaterThan(callsBeforeSecondHide)
+    expect(queueApi.entries).toHaveLength(0)
+})
+
+it('warns on beforeunload and flushes undispatched lock-waiting sending items on pagehide without duplicating', async () => {
+    const fifty: ReviewItem[] = Array.from({ length: 50 }, (_, index) =>
+        markerItem(
+            pendingMarker({
+                id: index + 1,
+                title: `Locked unload ${index + 1}`,
+                version: 7,
+            }),
+        ),
+    )
+    const longChineseReason = '不'.repeat(414)
+    const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetcher)
+    const normalSentIds: number[] = []
+    vi.mocked(api.batchModerate).mockImplementation(async (items) => {
+        normalSentIds.push(...items.map((item) => item.id))
+        return {
+            results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+        }
+    })
+    let releaseLock!: () => void
+    const lock = new Promise<void>((resolve) => {
+        releaseLock = resolve
+    })
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: async (fn) => {
+                await lock
+                return fn(new AbortController().signal)
+            },
+            isCurrent: () => true,
+            language: 'zh',
+            onRestore: () => undefined,
+            onCommit: () => undefined,
+        })
+        return null
+    }
+    render(<Host />)
+
+    // Transition the entry to `sending` while waiting behind the held session lock (0 dispatched).
+    await act(async () => {
+        queueApi.schedule({
+            items: fifty,
+            batch: true,
+            decision: 'reject',
+            reason: longChineseReason,
+        })
+        queueApi.flush(false)
+        await Promise.resolve()
+    })
+    expect(queueApi.entries[0]!.status).toBe('sending')
+    expect(normalSentIds).toEqual([])
+
+    const unload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(unload)
+    expect(unload.defaultPrevented).toBe(true)
+
+    await act(async () => {
+        window.dispatchEvent(new Event('pagehide'))
+        await Promise.resolve()
+        await Promise.resolve()
+    })
+    const keepaliveIds = fetcher.mock.calls.flatMap(([, init]) =>
+        (JSON.parse(String(init.body)).items as api.BatchRequestItem[]).map((item) => item.id),
+    )
+    expect(keepaliveIds.length).toBeGreaterThan(0)
+    expect(keepaliveIds.length).toBeLessThan(50)
+
+    // If the page survives and the session lock releases, only the remaining overflow items
+    // dispatch via normal batchModerate (zero duplicates, zero lost items).
+    await act(async () => {
+        releaseLock()
+        await Promise.resolve()
+    })
+    await waitFor(() => expect(queueApi.entries[0]?.status).toBe('done'))
+    expect([...keepaliveIds, ...normalSentIds]).toHaveLength(50)
+    expect(new Set([...keepaliveIds, ...normalSentIds]).size).toBe(50)
 })
 
 it('dismisses an open v7 Reject panel when Modify and approve opens and blocks stale v7 rejection after 409', async () => {

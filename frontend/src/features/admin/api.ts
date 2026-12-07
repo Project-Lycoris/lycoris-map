@@ -207,16 +207,14 @@ export async function editMarker(
     value: number,
     text: MarkerText,
     signal: AbortSignal,
-    options?: { expectedVersion?: number | undefined },
+    options: { expectedVersion: number },
 ) {
     const payload = markerTextSchema.parse(text)
+    const expectedVersion = z.number().int().safe().parse(options.expectedVersion)
     return markerSchema.parse(
         await request(`${prefix}/${id.parse(value)}/content`, {
             method: 'PATCH',
-            json:
-                options?.expectedVersion !== undefined
-                    ? { ...payload, expectedVersion: options.expectedVersion }
-                    : payload,
+            json: { ...payload, expectedVersion },
             query: { lang: payload.language },
             signal,
             cache: 'no-store',

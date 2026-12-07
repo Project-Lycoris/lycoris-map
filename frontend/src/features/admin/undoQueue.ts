@@ -87,8 +87,23 @@ function batchBody(entry: QueueEntry, items: ReviewItem[]) {
 export const KEEPALIVE_BYTE_BUDGET = 60_000
 
 const textEncoder = new TextEncoder()
+let inFlightKeepaliveBytes = 0
+
 function utf8Bytes(value: string): number {
     return textEncoder.encode(value).byteLength
+}
+
+function dispatchKeepaliveFetch(url: string, init: RequestInit, size: number) {
+    inFlightKeepaliveBytes += size
+    try {
+        void Promise.resolve(fetch(url, init))
+            .catch(() => undefined)
+            .finally(() => {
+                inFlightKeepaliveBytes = Math.max(0, inFlightKeepaliveBytes - size)
+            })
+    } catch {
+        inFlightKeepaliveBytes = Math.max(0, inFlightKeepaliveBytes - size)
+    }
 }
 
 function pendingKeepaliveBytes(requests: QueueEntry[]): number {
@@ -113,11 +128,12 @@ function pendingKeepaliveBytes(requests: QueueEntry[]): number {
  * same-origin Origin header, cookies, JSON headers and contract paths.
  *
  * Respects both the 50-item API cap and Fetch's 64 KiB cumulative in-flight
- * keepalive byte budget; returns any entries/items that could not fit so the
- * caller retains them instead of silently dropping decisions.
+ * keepalive byte budget (including earlier keepalive requests still in flight);
+ * returns any entries/items that could not fit so the caller retains them
+ * instead of silently dropping decisions.
  */
 export function sendKeepalive(requests: QueueEntry[], language: Language): QueueEntry[] {
-    let remainingBytes = KEEPALIVE_BYTE_BUDGET
+    let remainingBytes = Math.max(0, KEEPALIVE_BYTE_BUDGET - inFlightKeepaliveBytes)
     const unflushed: QueueEntry[] = []
     for (const entry of requests) {
         if (entry.items.length === 1 && !entry.batch) {
@@ -129,16 +145,20 @@ export function sendKeepalive(requests: QueueEntry[], language: Language): Queue
                 continue
             }
             remainingBytes -= size
-            void fetch(singlePath(entry, language), {
-                method: 'POST',
-                credentials: 'include',
-                keepalive: true,
-                headers: {
-                    Accept: 'application/json, text/plain, */*',
-                    ...(serialized ? { 'Content-Type': 'application/json' } : {}),
+            dispatchKeepaliveFetch(
+                singlePath(entry, language),
+                {
+                    method: 'POST',
+                    credentials: 'include',
+                    keepalive: true,
+                    headers: {
+                        Accept: 'application/json, text/plain, */*',
+                        ...(serialized ? { 'Content-Type': 'application/json' } : {}),
+                    },
+                    ...(serialized ? { body: serialized } : {}),
                 },
-                ...(serialized ? { body: serialized } : {}),
-            }).catch(() => undefined)
+                size,
+            )
         } else {
             // Pack items into chunks that satisfy both <= 50 items and the remaining
             // cumulative keepalive byte budget.
@@ -171,16 +191,20 @@ export function sendKeepalive(requests: QueueEntry[], language: Language): Queue
                 }
                 remainingBytes -= bestBytes
                 cursor += lo
-                void fetch(api.batchModerationPath(bestBody.items), {
-                    method: 'POST',
-                    credentials: 'include',
-                    keepalive: true,
-                    headers: {
-                        Accept: 'application/json, text/plain, */*',
-                        'Content-Type': 'application/json',
+                dispatchKeepaliveFetch(
+                    api.batchModerationPath(bestBody.items),
+                    {
+                        method: 'POST',
+                        credentials: 'include',
+                        keepalive: true,
+                        headers: {
+                            Accept: 'application/json, text/plain, */*',
+                            'Content-Type': 'application/json',
+                        },
+                        body: bestJson,
                     },
-                    body: bestJson,
-                }).catch(() => undefined)
+                    bestBytes,
+                )
             }
             if (cursor < entry.items.length) {
                 unflushed.push({
@@ -479,14 +503,32 @@ export function useUndoQueue({
     const flush = useCallback(
         (leavingPage = true) => {
             const pending = entries.current.filter((entry) => entry.status === 'pending')
-            if (!pending.length) return
+            const sendingSlices: { entry: QueueEntry; dispatched: number; slice: QueueEntry }[] = []
+            if (leavingPage) {
+                for (const entry of entries.current) {
+                    if (entry.status !== 'sending') continue
+                    const dispatched = dispatchedCounts.current.get(entry.id)
+                    if (dispatched !== undefined && dispatched < entry.items.length) {
+                        sendingSlices.push({
+                            entry,
+                            dispatched,
+                            slice: { ...entry, items: entry.items.slice(dispatched) },
+                        })
+                    }
+                }
+            }
+            if (!pending.length && !sendingSlices.length) return
             for (const entry of pending) {
                 const timer = timers.current.get(entry.id)
                 if (timer !== undefined) window.clearTimeout(timer)
                 timers.current.delete(entry.id)
             }
             if (!isCurrentRef.current()) {
-                entries.current = entries.current.filter((entry) => !pending.includes(entry))
+                const pendingSet = new Set(pending)
+                entries.current = entries.current.filter((entry) => !pendingSet.has(entry))
+                for (const { entry, dispatched } of sendingSlices) {
+                    entry.items = entry.items.slice(0, dispatched)
+                }
                 bump()
                 return
             }
@@ -494,13 +536,23 @@ export function useUndoQueue({
                 for (const entry of pending) void executeRef.current(entry)
                 return
             }
-            const unflushed = sendKeepalive(pending, languageRef.current)
+            const toFlush = [...pending, ...sendingSlices.map((item) => item.slice)]
+            const unflushed = sendKeepalive(toFlush, languageRef.current)
+            const unflushedById = new Map(unflushed.map((entry) => [entry.id, entry]))
+            const sendingById = new Map(sendingSlices.map((item) => [item.entry.id, item]))
+            for (const { entry, dispatched } of sendingSlices) {
+                const remaining = unflushedById.get(entry.id)
+                entry.items = remaining
+                    ? [...entry.items.slice(0, dispatched), ...remaining.items]
+                    : entry.items.slice(0, dispatched)
+            }
+            const retainedPending = unflushed.filter((entry) => !sendingById.has(entry.id))
             const pendingSet = new Set(pending)
             entries.current = [
                 ...entries.current.filter((entry) => !pendingSet.has(entry)),
-                ...unflushed,
+                ...retainedPending,
             ]
-            for (const entry of unflushed) {
+            for (const entry of retainedPending) {
                 const delay = Math.max(0, entry.deadline - Date.now())
                 timers.current.set(
                     entry.id,
@@ -517,11 +569,21 @@ export function useUndoQueue({
     useEffect(() => {
         const hide = () => flush(true)
         const beforeUnload = (event: BeforeUnloadEvent) => {
-            const pending = entries.current.filter((entry) => entry.status === 'pending')
+            if (!isCurrentRef.current()) return
+            const unsent: QueueEntry[] = []
+            for (const entry of entries.current) {
+                if (entry.status === 'pending') {
+                    unsent.push(entry)
+                } else if (entry.status === 'sending') {
+                    const dispatched = dispatchedCounts.current.get(entry.id)
+                    if (dispatched !== undefined && dispatched < entry.items.length) {
+                        unsent.push({ ...entry, items: entry.items.slice(dispatched) })
+                    }
+                }
+            }
             if (
-                pending.length &&
-                isCurrentRef.current() &&
-                pendingKeepaliveBytes(pending) > KEEPALIVE_BYTE_BUDGET
+                unsent.length &&
+                inFlightKeepaliveBytes + pendingKeepaliveBytes(unsent) > KEEPALIVE_BYTE_BUDGET
             ) {
                 event.preventDefault()
                 event.returnValue = ''

@@ -821,3 +821,65 @@ it('dismisses an open Disable confirmation instead of turning it into Restore af
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
     expect(api.restoreMarker).not.toHaveBeenCalled()
 })
+
+it('closes an open Reject panel in All Places when opening Edit so a saved edit cannot leave a stale v7 rejection open', async () => {
+    vi.mocked(api.searchMarkers)
+        .mockResolvedValueOnce(
+            page([
+                adminMarker({
+                    id: 9,
+                    title: 'Pending v7',
+                    version: 7,
+                    reviewStatus: 'PENDING',
+                    deactivated: false,
+                }),
+            ]),
+        )
+        .mockResolvedValue(
+            page([
+                adminMarker({
+                    id: 9,
+                    title: 'Edited v8',
+                    version: 8,
+                    reviewStatus: 'PENDING',
+                    deactivated: false,
+                }),
+            ]),
+        )
+    mount('/admin/all?markerId=9')
+    await screen.findByRole('heading', { name: 'Pending v7' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    expect(screen.getByRole('region', { name: 'Reject reason' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    expect(screen.queryByRole('region', { name: 'Reject reason' })).not.toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Edit place content' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Confirm' }),
+    )
+    await screen.findByRole('heading', { name: 'Edited v8' })
+    expect(screen.queryByRole('region', { name: 'Reject reason' })).not.toBeInTheDocument()
+
+    // Reopening Reject now captures v8 cleanly.
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    vi.useFakeTimers()
+    try {
+        fireEvent.click(screen.getByRole('button', { name: 'Confirm reject' }))
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(5000)
+        })
+    } finally {
+        vi.useRealTimers()
+    }
+    expect(api.moderate).toHaveBeenLastCalledWith(
+        'markers',
+        9,
+        'reject',
+        'zh',
+        expect.any(AbortSignal),
+        { reason: '', expectedVersion: 8 },
+    )
+})
