@@ -1006,3 +1006,111 @@ it('does not close a reopened marker A editor or discard its draft when an earli
         'Fresh draft title',
     )
 })
+
+it('keeps a reopened editor draft intact when an earlier edit session returns 409', async () => {
+    const markerA = adminMarker({
+        id: 14,
+        title: 'Conflict reopened A',
+        version: 7,
+        reviewStatus: 'PENDING',
+    })
+    vi.mocked(api.searchMarkers).mockResolvedValue(page([markerA]))
+    let rejectFirstSave!: (error: unknown) => void
+    vi.mocked(api.editMarker).mockImplementationOnce(
+        () =>
+            new Promise((_resolve, reject) => {
+                rejectFirstSave = reject
+            }),
+    )
+    mount('/admin/all?markerId=14')
+    await screen.findByRole('heading', { name: 'Conflict reopened A' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Confirm' }),
+    )
+    await waitFor(() => expect(api.editMarker).toHaveBeenCalledTimes(1))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    const editor = screen.getByRole('region', { name: 'Edit place content' })
+    fireEvent.change(within(editor).getByLabelText(/Title/i), { target: { value: 'New draft' } })
+
+    await act(async () => {
+        rejectFirstSave(new ApiError(409, 'changed'))
+        await Promise.resolve()
+    })
+    expect(screen.getByRole('region', { name: 'Edit place content' })).toBeInTheDocument()
+    expect(
+        within(screen.getByRole('region', { name: 'Edit place content' })).getByLabelText(/Title/i),
+    ).toHaveValue('New draft')
+})
+
+it('closes a v7 editor on its own Save 409 even when the displayed row already advanced to v8', async () => {
+    vi.mocked(api.searchMarkers)
+        .mockResolvedValueOnce(
+            page([
+                adminMarker({
+                    id: 15,
+                    title: 'Row v7',
+                    version: 7,
+                    deactivated: false,
+                }),
+            ]),
+        )
+        .mockResolvedValue(
+            page([
+                adminMarker({
+                    id: 15,
+                    title: 'Row v8',
+                    version: 8,
+                    deactivated: false,
+                }),
+            ]),
+        )
+    vi.mocked(api.editMarker).mockRejectedValueOnce(new ApiError(409, 'stale'))
+    mount('/admin/all?markerId=15')
+    await screen.findByRole('heading', { name: 'Row v7' })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+
+    // Background refresh advances displayed row to v8 while v7 editor stays open.
+    await act(async () => {
+        await client.invalidateQueries()
+    })
+    await screen.findByRole('heading', { name: 'Row v8' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Confirm' }),
+    )
+    await screen.findByText('The item changed. Review the refreshed list.')
+    expect(screen.queryByRole('region', { name: 'Edit place content' })).not.toBeInTheDocument()
+})
+
+it('does not remount or wipe unsaved draft text when clicking Edit twice', async () => {
+    vi.mocked(api.searchMarkers).mockResolvedValue(
+        page([
+            adminMarker({
+                id: 16,
+                title: 'Original title',
+                version: 1,
+                deactivated: false,
+            }),
+        ]),
+    )
+    mount('/admin/all?markerId=16')
+    await screen.findByRole('heading', { name: 'Original title' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    const editor = screen.getByRole('region', { name: 'Edit place content' })
+    fireEvent.change(within(editor).getByLabelText(/Title/i), {
+        target: { value: 'Unsaved text' },
+    })
+
+    // Clicking Edit a second time while already open must keep the draft intact.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    expect(
+        within(screen.getByRole('region', { name: 'Edit place content' })).getByLabelText(/Title/i),
+    ).toHaveValue('Unsaved text')
+})

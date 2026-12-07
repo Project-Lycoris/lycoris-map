@@ -226,10 +226,7 @@ function interpretSingleKeepalive(
     items: ReviewItem[],
     result: KeepaliveFetchResult,
 ): KeepaliveChunkOutcome {
-    if (result.response?.ok) {
-        if (result.bodyComplete) {
-            return { okItems: items, failedItems: [], conflictItems: [], failures: [] }
-        }
+    if (!result.bodyComplete) {
         return {
             okItems: [],
             failedItems: items,
@@ -238,6 +235,9 @@ function interpretSingleKeepalive(
                 'The outcome could not be confirmed. Refresh and inspect the item before trying again.',
             ],
         }
+    }
+    if (result.response?.ok) {
+        return { okItems: items, failedItems: [], conflictItems: [], failures: [] }
     }
     const apiError = result.response
         ? new ApiError(result.response.status, result.bodyText || `HTTP ${result.response.status}`)
@@ -265,6 +265,7 @@ function interpretBatchKeepalive(
     chunk: ReviewItem[],
     result: KeepaliveFetchResult,
 ): KeepaliveChunkOutcome {
+    if (!result.bodyComplete) return unconfirmedBatchOutcome(chunk)
     if (!result.response?.ok) {
         const apiError = result.response
             ? new ApiError(
@@ -281,7 +282,6 @@ function interpretBatchKeepalive(
     }
     // Batch moderation always returns HTTP 200 with per-item outcomes in JSON `{ results: [...] }`.
     // If the body stream failed, timed out, was empty, or did not match the schema, never fabricate success.
-    if (!result.bodyComplete) return unconfirmedBatchOutcome(chunk)
     const text = result.bodyText?.trim()
     if (!text) return unconfirmedBatchOutcome(chunk)
     try {
@@ -924,7 +924,7 @@ export function useUndoQueue({
         (leavingPage = true) => {
             const pending = entries.current.filter((entry) => entry.status === 'pending')
             const sendingSlices: { entry: QueueEntry; dispatched: number; slice: QueueEntry }[] = []
-            if (leavingPage) {
+            if (leavingPage || !isCurrentRef.current()) {
                 for (const entry of entries.current) {
                     if (entry.status !== 'sending') continue
                     const dispatched = dispatchedCounts.current.get(entry.id)

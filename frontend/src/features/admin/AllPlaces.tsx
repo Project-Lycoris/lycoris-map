@@ -48,9 +48,17 @@ export function AllPlaces() {
     const [search, setSearch] = useState(() => params.get('q') ?? params.get('markerId') ?? '')
     const [removed, setRemoved] = useState<Set<number>>(() => new Set())
     const [rejecting, setRejecting] = useState(false)
-    const [editSession, setEditSession] = useState<number | null>(null)
+    const [editSession, setEditSession] = useState<{
+        id: number
+        markerId: number
+        baseVersion: number
+    } | null>(null)
     const editSessionSeq = useRef(0)
-    const editSessionRef = useRef<number | null>(null)
+    const editSessionRef = useRef<{
+        id: number
+        markerId: number
+        baseVersion: number
+    } | null>(null)
     editSessionRef.current = editSession
     const [toggling, setToggling] = useState(false)
 
@@ -158,7 +166,7 @@ export function AllPlaces() {
         [client, work.prefix, work.session.scope, restore],
     )
     const handleConflict = useCallback(
-        (list: ReviewItem[], shouldRefresh: boolean) => {
+        (list: ReviewItem[], shouldRefresh: boolean, sourceEditSessionId?: number) => {
             const batchMaxVersions = new Map<number, number>()
             for (const item of list) {
                 if (item.kind !== 'marker') continue
@@ -184,6 +192,16 @@ export function AllPlaces() {
                     const maxVersion = batchMaxVersions.get(queued.marker.id)
                     return maxVersion !== undefined && queued.marker.version <= maxVersion
                 })
+                const activeEdit = editSessionRef.current
+                if (
+                    activeEdit !== null &&
+                    batchMaxVersions.has(activeEdit.markerId) &&
+                    activeEdit.baseVersion <=
+                        (batchMaxVersions.get(activeEdit.markerId) ?? -Infinity) &&
+                    (sourceEditSessionId === undefined || sourceEditSessionId === activeEdit.id)
+                ) {
+                    setEditSession(null)
+                }
                 if (
                     selectedIdRef.current !== null &&
                     batchMaxVersions.has(selectedIdRef.current) &&
@@ -191,7 +209,6 @@ export function AllPlaces() {
                         selectedVersionRef.current <=
                             (batchMaxVersions.get(selectedIdRef.current) ?? -Infinity))
                 ) {
-                    setEditSession(null)
                     setRejecting(false)
                 }
             }
@@ -419,15 +436,22 @@ export function AllPlaces() {
                             onApprove={() => decide(selected, 'approve')}
                             onEdit={() => {
                                 if (!selectedVersionConflicted && !selected.deactivated) {
-                                    const nextSession = ++editSessionSeq.current
                                     setRejecting(false)
-                                    setEditSession(nextSession)
+                                    setEditSession((current) =>
+                                        current && current.markerId === selected.id
+                                            ? current
+                                            : {
+                                                  id: ++editSessionSeq.current,
+                                                  markerId: selected.id,
+                                                  baseVersion: selected.version,
+                                              },
+                                    )
                                 }
                             }}
                             onCloseEdit={(markerId, sessionId) => {
                                 if (
                                     selectedIdRef.current === markerId &&
-                                    editSessionRef.current === sessionId
+                                    editSessionRef.current?.id === sessionId
                                 ) {
                                     setEditSession(null)
                                 }
@@ -436,8 +460,8 @@ export function AllPlaces() {
                                 if (selectedIdRef.current === markerId) setRejecting(false)
                                 void commit()
                             }}
-                            onEditConflict={(marker) => {
-                                void handleConflict([markerItem(marker)], true)
+                            onEditConflict={(marker, sessionId) => {
+                                void handleConflict([markerItem(marker)], true, sessionId)
                             }}
                             onToggleActive={toggleActive}
                         />
@@ -499,7 +523,7 @@ function AllPlaceDetail({
 }: {
     marker: api.AdminMarker
     rejecting: boolean
-    editSession: number | null
+    editSession: { id: number; markerId: number; baseVersion: number } | null
     busy: boolean
     versionConflicted: boolean
     conflictedMarkerVersion: number | undefined
@@ -510,12 +534,14 @@ function AllPlaceDetail({
     onEdit: () => void
     onCloseEdit: (markerId: number, sessionId: number) => void
     onSaved: (markerId: number) => void
-    onEditConflict: (marker: api.AdminMarker) => void
+    onEditConflict: (marker: api.AdminMarker, sessionId: number) => void
     onToggleActive: (marker: api.AdminMarker, action: 'disable' | 'restore') => Promise<unknown>
 }) {
     const ui = useAdminUi()
     const [confirmAction, setConfirmAction] = useState<'disable' | 'restore' | null>(null)
     const [error, setError] = useState('')
+    const editSessionIdRef = useRef<number | null>(editSession?.id ?? null)
+    editSessionIdRef.current = editSession?.id ?? null
     useEffect(() => {
         setConfirmAction(null)
     }, [marker.deactivated])
@@ -639,16 +665,18 @@ function AllPlaceDetail({
                     submit={onRejectConfirm}
                 />
             )}
-            {editSession !== null && !versionConflicted && !marker.deactivated && (
+            {editSession !== null && editSession.markerId === marker.id && !marker.deactivated && (
                 <AllPlaceEditor
-                    key={editSession}
+                    key={editSession.id}
                     marker={marker}
-                    close={() => onCloseEdit(marker.id, editSession)}
+                    close={() => onCloseEdit(marker.id, editSession.id)}
                     saved={() => onSaved(marker.id)}
                     onConflict={(message, baseVersion) => {
-                        setConfirmAction(null)
-                        setError(message)
-                        onEditConflict({ ...marker, version: baseVersion })
+                        if (editSessionIdRef.current === editSession.id) {
+                            setConfirmAction(null)
+                            setError(message)
+                        }
+                        onEditConflict({ ...marker, version: baseVersion }, editSession.id)
                     }}
                 />
             )}

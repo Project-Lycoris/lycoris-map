@@ -3111,3 +3111,156 @@ it('ignores unrelated response item IDs in both keepalive and normal batch moder
         vi.unstubAllGlobals()
     }
 })
+
+it('reconciles confirmed keepalive writes immediately on account-switch unmount even when a sending remainder waits on the session lock', async () => {
+    const fortySix: ReviewItem[] = Array.from({ length: 46 }, (_, index) =>
+        markerItem(
+            pendingMarker({
+                id: index + 1,
+                title: `Locked switch ${index + 1}`,
+                version: 7,
+            }),
+        ),
+    )
+    const longChineseReason = '不'.repeat(414)
+    const fetcher = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+        const items = JSON.parse(String(init.body)).items as api.BatchRequestItem[]
+        return new Response(
+            JSON.stringify({
+                results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+    })
+    vi.stubGlobal('fetch', fetcher)
+    let releaseLock!: () => void
+    const lock = new Promise<void>((resolve) => {
+        releaseLock = resolve
+    })
+    let isCurrent = true
+    const committed: number[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: async (fn) => {
+                await lock
+                return fn(new AbortController().signal)
+            },
+            isCurrent: () => isCurrent,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: () => undefined,
+            onCommit: (items) => {
+                committed.push(...items.map((item) => item.id))
+            },
+        })
+        return null
+    }
+    try {
+        const view = render(<Host />)
+        await act(async () => {
+            queueApi.schedule({
+                items: fortySix,
+                batch: true,
+                decision: 'reject',
+                reason: longChineseReason,
+            })
+            queueApi.flush(false)
+            await Promise.resolve()
+        })
+        expect(queueApi.entries[0]?.status).toBe('sending')
+
+        // pagehide sends 45 via keepalive while 1 remains behind the held session lock.
+        await act(async () => {
+            window.dispatchEvent(new Event('pagehide'))
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        const remainingCount = queueApi.entries[0]?.items.length ?? 0
+        expect(remainingCount).toBeGreaterThan(0)
+        const keepaliveSentCount = 46 - remainingCount
+
+        // Account switches and component unmounts while session lock is STILL held:
+        // all 45 confirmed writes must reach onCommit immediately without waiting for lock release.
+        isCurrent = false
+        view.unmount()
+        await waitFor(() => expect(committed).toHaveLength(keepaliveSentCount))
+        expect(api.batchModerate).not.toHaveBeenCalled()
+
+        await act(async () => {
+            releaseLock()
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        expect(api.batchModerate).not.toHaveBeenCalled()
+        expect(committed).toHaveLength(keepaliveSentCount)
+    } finally {
+        vi.unstubAllGlobals()
+    }
+})
+
+it('reports an unconfirmed outcome when a 403 or 409 keepalive body stream stalls until timeout', async () => {
+    vi.useFakeTimers()
+    const itemA = markerItem(pendingMarker({ id: 1, title: 'Stalled 403', version: 2 }))
+    const itemB = markerItem(pendingMarker({ id: 2, title: 'Stalled 409', version: 2 }))
+    const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce({
+            ok: false,
+            status: 403,
+            text: () => new Promise<string>(() => {}),
+        })
+        .mockResolvedValueOnce({
+            ok: false,
+            status: 409,
+            text: () => new Promise<string>(() => {}),
+        })
+    vi.stubGlobal('fetch', fetcher)
+    const conflicted: number[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: () => undefined,
+            onCommit: () => undefined,
+            onConflict: (items) => {
+                conflicted.push(...items.map((item) => item.id))
+            },
+        })
+        return null
+    }
+    try {
+        render(<Host />)
+        await act(async () => {
+            queueApi.schedule({ items: [itemA], decision: 'approve' })
+            queueApi.schedule({ items: [itemB], batch: true, decision: 'approve' })
+        })
+        await act(async () => {
+            window.dispatchEvent(new Event('pagehide'))
+            await Promise.resolve()
+        })
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(KEEPALIVE_RESPONSE_TIMEOUT_MS)
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        expect(conflicted).toEqual([])
+        const singleEntry = queueApi.entries.find((entry) => !entry.batch)
+        const batchEntry = queueApi.entries.find((entry) => entry.batch)
+        expect(singleEntry?.status).toBe('failed')
+        expect(singleEntry?.error).toBe(
+            'The outcome could not be confirmed. Refresh and inspect the item before trying again.',
+        )
+        expect(batchEntry?.status).toBe('done')
+        expect(batchEntry?.summary?.failed).toBe(1)
+        expect(batchEntry?.summary?.failures).toEqual([
+            'The outcome could not be confirmed. Refresh and inspect the item before trying again.',
+        ])
+    } finally {
+        vi.useRealTimers()
+        vi.unstubAllGlobals()
+    }
+})
