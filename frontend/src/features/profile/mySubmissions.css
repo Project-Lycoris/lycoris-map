@@ -2,8 +2,9 @@
     margin-top: 16px;
 }
 .my-submissions h3 {
-    font-size: 18px;
-    margin: 0 0 8px;
+    font: 600 1rem/1.38 var(--ui-font-heading);
+    color: var(--ui-text-primary);
+    margin: 0 0 10px;
 }
 .my-submissions ul {
     list-style: none;
@@ -13,17 +14,18 @@
     gap: 8px;
 }
 .my-submissions li {
-    padding: 10px 12px;
-    border: 1px solid #e4dbea;
+    padding: 12px;
+    border: 1px solid var(--ui-border-subtle);
     border-radius: 14px;
-    background: #fef7ff;
+    background: var(--ui-card-surface);
 }
 .submission-title {
-    margin: 0 0 4px;
+    margin: 0 0 6px;
+    color: var(--ui-text-primary);
     overflow-wrap: anywhere;
 }
 .submission-kind {
-    color: #65558f;
+    color: var(--ui-brand-deep);
     font-weight: 600;
 }
 .submission-meta {
@@ -32,28 +34,29 @@
     gap: 8px;
     align-items: center;
     margin: 0;
-    color: #625b65;
-    font-size: 14px;
+    color: var(--ui-text-muted);
+    font-size: 0.8125rem;
 }
 .submission-status {
-    padding: 1px 8px;
-    border-radius: 10px;
-    border: 1px solid #cbbbd8;
+    padding: 2px 8px;
+    border-radius: var(--ui-pill-radius);
+    border: 1px solid var(--ui-border-subtle);
     font-weight: 600;
 }
 .submission-approved {
-    background: #e8f5e0;
-    color: #23521f;
+    background: var(--ui-success-bg);
+    color: var(--ui-success);
 }
 .submission-pending {
-    background: #fff4d8;
-    color: #6b4a00;
+    background: var(--ui-warning-bg);
+    color: var(--ui-warning);
 }
 .submission-rejected {
-    background: #fde7ec;
-    color: #8a3b4a;
+    background: var(--ui-danger-bg);
+    color: var(--ui-danger);
 }
 .submission-note {
-    margin: 4px 0 0;
-    color: #8a3b4a;
+    margin: 6px 0 0;
+    color: var(--ui-danger);
+    font-size: 0.8125rem;
 }

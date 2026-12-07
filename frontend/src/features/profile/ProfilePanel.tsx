@@ -138,7 +138,7 @@ function ProfileForm() {
                     <AccountAvatar />
                 </span>
                 <div className="profile-identity">
-                    <h3>{user.nickname?.trim() || ui.text('Account')}</h3>
+                    <h3>{user.nickname?.trim() || user.username || ui.text('Account')}</h3>
                     <p>{user.email}</p>
                 </div>
             </div>

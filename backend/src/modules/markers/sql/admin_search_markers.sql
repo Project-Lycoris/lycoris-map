@@ -15,6 +15,7 @@ WHERE ($1::text IS NULL OR (
   AND ($4::text IS NULL OR $4 = ANY(categories))
   AND ($5::boolean IS NULL OR deactivated = $5)
 ORDER BY
+    CASE WHEN $2::bigint IS NOT NULL AND id = $2 THEN 0 ELSE 1 END ASC,
     CASE WHEN $6 = 'updated_desc' THEN updated_at END DESC NULLS LAST,
     CASE WHEN $6 = 'created_desc' THEN created_at END DESC NULLS LAST,
     CASE WHEN $6 = 'created_asc' THEN created_at END ASC NULLS LAST,

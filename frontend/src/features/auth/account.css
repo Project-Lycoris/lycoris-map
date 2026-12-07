@@ -1,33 +1,29 @@
 .account-overlay {
     position: fixed;
     inset: 0;
-    z-index: 30;
-    /* Dim the map and its notices so the dialog reads as the one active surface. */
-    background: rgb(29 27 32 / 0.32);
+    z-index: var(--z-modal);
+    background: rgba(20, 14, 28, 0.44);
 }
 .account-dialog {
     position: fixed;
-    z-index: 31;
+    z-index: calc(var(--z-modal) + 1);
     outline: none;
-    color: #1d1b20;
+    color: var(--ui-text-primary);
 }
 .account-desktop {
     left: 50%;
-    /* Centre inside the shared visual window (offsetTop + height) so the dialog
-       stays visible when the keyboard pans the viewport. */
     top: calc(var(--map-viewport-offset-top, 0px) + var(--map-viewport-height, 100dvh) / 2);
     transform: translate(-50%, -50%);
-    width: 375px;
-    height: min(758px, calc(var(--map-viewport-height, 100dvh) - 32px));
-    border-radius: 25px;
-    background: #e8def8;
-    /* Elevation instead of a frame; forced-colors mode draws the system border below. */
-    box-shadow:
-        0 16px 48px rgb(70 31 58 / 0.22),
-        0 2px 6px rgb(70 31 58 / 0.12);
+    width: min(400px, calc(100vw - 32px));
+    height: min(740px, calc(var(--map-viewport-height, 100dvh) - 32px));
+    border-radius: 24px;
+    border: 1px solid var(--ui-border-subtle);
+    background: var(--ui-panel-opaque);
+    box-shadow: var(--ui-shadow-lg);
 }
 @media (forced-colors: active) {
-    .account-desktop {
+    .account-desktop,
+    .account-mobile {
         border: 1px solid CanvasText;
     }
 }
@@ -36,16 +32,15 @@
     overflow: auto;
     overscroll-behavior: contain;
     border-radius: inherit;
-    scrollbar-width: none;
+    scrollbar-width: thin;
 }
 .account-dialog-inner {
     display: flex;
     flex-direction: column;
     align-items: center;
-    min-height: 758px;
-    padding: 33px 11px 22px;
+    min-height: 0;
+    padding: 28px 24px 28px;
 }
-/* Sign-in, registration and recovery size to their content. */
 .account-desktop:is(.account-login, .account-register, .account-reset) {
     display: flex;
     flex-direction: column;
@@ -57,38 +52,47 @@
     height: auto;
     min-height: 0;
 }
-.account-desktop:is(.account-login, .account-register, .account-reset) .account-dialog-inner {
-    min-height: 0;
-    padding: 32px 28px 28px;
+.account-dialog h2:focus {
+    outline: none;
+    box-shadow: none;
 }
 .account-dialog h2 {
     margin: 0;
+    padding: 0 44px;
+    text-align: center;
     outline: none;
-    /* Fredoka has no CJK glyphs; the heading stack renders both languages alike. */
-    font: 600 26px/32px var(--ui-font-heading);
-    letter-spacing: 0.1px;
+    font: 600 1.5rem/1.3 var(--ui-font-heading);
     color: var(--ui-brand-deep);
 }
-.account-close {
+.account-close,
+.account-back {
     position: absolute;
-    right: 12px;
     top: 12px;
-    display: flex;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
     width: 44px;
     height: 44px;
     border-radius: 50%;
+    color: var(--ui-text-secondary);
     z-index: 2;
 }
+.account-close {
+    right: 12px;
+}
+.account-back {
+    left: 12px;
+}
 @media (hover: hover) {
-    .account-close:hover {
-        background: rgb(90 56 80 / 0.08);
+    .account-close:hover,
+    .account-back:hover {
+        background: var(--ui-card-hover);
+        color: var(--ui-text-primary);
     }
 }
 .auth-form {
     width: 100%;
-    margin-top: 28px;
+    margin-top: 24px;
 }
 .account-fields {
     display: flex;
@@ -100,39 +104,66 @@
     flex-direction: column;
     gap: 6px;
     min-width: 0;
-    color: var(--ui-brand);
-    font: 500 15px/20px var(--ui-font-nav);
-    letter-spacing: 0.1px;
+    color: var(--ui-text-secondary);
+    font: 600 0.875rem/1.43 var(--ui-font-nav);
+}
+.account-input-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
 }
 .account-field input,
 .account-field textarea {
     width: 100%;
-    height: 48px;
-    /* 3:1 against both the field and the dialog, without reading as a black frame. */
-    border: 1px solid #8e7a93;
-    border-radius: 14px;
+    min-height: 48px;
+    border: 1.5px solid var(--ui-border-strong);
+    border-radius: var(--ui-control-radius);
     padding: 12px 14px;
-    background: white;
+    background: var(--ui-input-surface);
     outline: none;
-    font: 400 17px/22px var(--ui-font-body);
-    color: #1d1b20;
+    font: 400 1rem/1.38 var(--ui-font-body);
+    color: var(--ui-text-primary);
+}
+.account-input-wrap.has-toggle input {
+    padding-right: 48px;
+}
+.password-visibility-toggle {
+    position: absolute;
+    right: 2px;
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ui-text-secondary);
+}
+@media (hover: hover) {
+    .password-visibility-toggle:not(:disabled):hover {
+        background: var(--ui-card-hover);
+        color: var(--ui-text-primary);
+    }
 }
 .account-field input:focus,
 .account-field textarea:focus {
-    border-color: var(--ui-brand);
-    outline: 2px solid var(--ui-brand);
-    outline-offset: -1px;
+    border-color: var(--ui-focus-ring);
+    outline: 2px solid transparent;
+    outline-offset: 0;
+    box-shadow:
+        inset 0 0 0 1px var(--ui-focus-ring),
+        0 0 0 3px color-mix(in srgb, var(--ui-focus-ring) 26%, transparent);
 }
 .account-field input::placeholder {
-    color: #6f6a73;
-    font-size: 15px;
+    color: var(--ui-placeholder);
+    font-size: 0.9375rem;
+    opacity: 1;
 }
 .account-field input:disabled {
-    opacity: 1;
-    background: #f6f2f9;
+    opacity: 0.7;
+    background: var(--ui-surface-secondary);
 }
 .verification-field {
-    margin-top: 11px;
+    margin-top: 12px;
 }
 .auth-switch {
     display: flex;
@@ -140,9 +171,8 @@
     flex-wrap: wrap;
     column-gap: 4px;
     margin: 12px 0 0;
-    font: 500 14px/20px var(--ui-font-nav);
-    letter-spacing: 0.1px;
-    color: #49454f;
+    font: 500 0.875rem/1.43 var(--ui-font-nav);
+    color: var(--ui-text-secondary);
 }
 .auth-switch button {
     display: inline-flex;
@@ -150,107 +180,111 @@
     min-height: 44px;
     padding: 0 4px;
     font: inherit;
-    color: var(--ui-brand);
+    color: var(--ui-brand-deep);
     text-decoration: underline;
     text-underline-offset: 3px;
 }
-/* The primary action carries the brand colour; it is the only filled control. */
 :is(.account-dialog, .admin-gate) .account-submit {
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 8px;
     width: 100%;
-    height: 48px;
+    min-height: 48px;
     margin: 16px 0 0;
     border: 0;
-    border-radius: 24px;
+    border-radius: var(--ui-pill-radius);
     background: var(--ui-brand);
-    font: 600 17px/22px var(--ui-font-nav);
-    letter-spacing: 0.1px;
+    font: 600 1rem/1.38 var(--ui-font-nav);
     color: var(--ui-on-brand);
 }
 @media (hover: hover) {
     :is(.account-dialog, .admin-gate) .account-submit:not(:disabled):hover {
-        background: var(--ui-brand-deep);
+        background: var(--ui-brand-hover);
     }
-}
-:is(.account-dialog, .admin-gate) .account-submit:focus-visible {
-    outline: 3px solid var(--ui-brand);
-    outline-offset: 3px;
 }
 .account-submit img {
     width: 22px;
     height: 22px;
     flex: none;
-    /* The exported icon is plum; render it white on the filled button. */
     filter: brightness(0) invert(1);
+}
+:root[data-theme='dark'] .account-submit img {
+    filter: brightness(0);
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme='light']) .account-submit img {
+        filter: brightness(0);
+    }
 }
 @media (forced-colors: active) {
     .account-submit img {
-        filter: none;
+        filter: none !important;
     }
 }
 .account-status {
-    margin: 11px 0;
-    font: 400 14px/20px var(--ui-font-body);
+    margin: 12px 0;
+    font: 500 0.875rem/1.45 var(--ui-font-body);
     color: var(--ui-brand-deep);
     overflow-wrap: anywhere;
 }
+.account-status[role='alert'] {
+    color: var(--ui-danger);
+}
 .account-mobile {
-    /* Anchored to the same visual-viewport snapshot as the map shell, so the
-       sheet stays inside the visible window when the iOS URL bar or keyboard
-       resizes the viewport. Falls back to 100dvh outside the map. */
     top: calc(var(--map-viewport-offset-top, 0px) + 46px);
     height: calc(var(--map-viewport-height, 100dvh) - 46px);
     bottom: auto;
     left: 0;
     right: 0;
-    border-radius: 16px 16px 0 0;
-    /* Opaque: a translucent sheet let map controls and notices show through the form. */
-    background: #faf2fe;
-    box-shadow: 0 -4px 24px rgb(70 31 58 / 0.16);
+    border-radius: 20px 20px 0 0;
+    border-top: 1px solid var(--ui-border-subtle);
+    background: var(--ui-nav-opaque);
+    box-shadow: 0 -6px 24px rgba(24, 14, 32, 0.2);
 }
 body:has(.account-mobile) .mobile-sheet {
     visibility: hidden;
 }
 .account-mobile .account-dialog-scroll {
-    margin-top: 24px;
-    height: calc(100% - 24px);
+    margin-top: 28px;
+    height: calc(100% - 28px);
 }
 .account-mobile .account-dialog-inner {
     align-items: stretch;
     min-height: 0;
-    padding: 5px 20px calc(27px + env(safe-area-inset-bottom, 0px));
+    padding: 8px 20px calc(28px + env(safe-area-inset-bottom, 0px));
 }
 .account-mobile .account-close {
     top: 14px;
-    right: 8px;
+    right: 10px;
+}
+.account-mobile .account-back {
+    top: 14px;
+    left: 10px;
 }
 .account-mobile h2 {
-    padding-right: 44px;
-    font-size: 24px;
-    line-height: 30px;
+    font-size: 1.375rem;
+    line-height: 1.3;
 }
 .account-sheet-handle {
     position: absolute;
     top: 0;
-    left: calc(50% - 30.5px);
+    left: calc(50% - 28px);
     width: 56px;
-    height: 24px;
+    height: 28px;
     z-index: 2;
 }
 .account-sheet-handle span {
-    width: 36px;
+    width: 40px;
     height: 5px;
     position: absolute;
-    top: 7px;
-    left: 10px;
-    border-radius: 4px;
-    background: #bebfc0;
+    top: 10px;
+    left: 8px;
+    border-radius: 9999px;
+    background: var(--ui-border-strong);
 }
 .account-mobile .auth-form {
-    margin-top: 24px;
+    margin-top: 20px;
 }
 @media (max-height: 480px) {
     .account-mobile {
@@ -263,62 +297,53 @@ body:has(.account-mobile) .mobile-sheet {
     border-radius: 50%;
     object-fit: cover;
 }
+/* Inherit currentColor so guest icon stays crisp white on dark plum (>10:1 contrast). */
 .account-guest-icon {
     width: 60%;
     height: 60%;
     flex: none;
-    color: #626269;
+    color: currentColor;
 }
 .desktop-guest-account {
-    position: absolute;
-    left: 13px;
-    bottom: 0;
-    width: 215px;
-    height: 120px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 4px;
 }
 .desktop-login-hint {
-    position: absolute;
-    top: 0;
-    left: 7px;
-    display: flex;
-    align-items: center;
-    width: 208px;
-    height: 66px;
     margin: 0;
-    font: 590 17px/22px var(--ui-font-body);
-    letter-spacing: -0.8px;
-    color: var(--ui-brand-deep);
-    white-space: normal;
+    font: 400 0.8125rem/1.45 var(--ui-font-body);
+    color: var(--ui-text-secondary);
     overflow-wrap: break-word;
     text-align: left;
 }
 .desktop-guest-account .desktop-login-button {
-    position: absolute;
-    left: 0;
-    bottom: 12px;
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
-    width: 208px;
-    height: 44px;
-    border: 1px solid var(--ui-brand);
-    border-radius: 71px;
-    background: var(--ui-brand-blush);
-    color: var(--ui-brand);
-    font: 500 20px/20px var(--ui-font-logo);
-    letter-spacing: 0.1px;
+    gap: 8px;
+    width: 100%;
+    min-height: 44px;
+    padding: 8px 16px;
+    border: 0;
+    border-radius: var(--ui-control-radius);
+    background: var(--ui-brand);
+    color: var(--ui-on-brand);
+    font: 600 0.9375rem/1.33 var(--ui-font-nav);
 }
-.desktop-nav:has(.desktop-guest-account) nav {
-    bottom: 120px;
+@media (hover: hover) {
+    .desktop-guest-account .desktop-login-button:hover {
+        background: var(--ui-brand-hover);
+    }
 }
 .live-account .account-avatar {
     display: flex;
     align-items: center;
     justify-content: center;
     overflow: hidden;
-    font: 400 12px/16px var(--ui-font-body);
-    color: white;
+    font: 600 0.8125rem/1.23 var(--ui-font-body);
+    color: var(--ui-on-brand);
+    background: var(--ui-brand);
 }
 .live-account .account-entry-text {
     display: flex;
@@ -339,24 +364,26 @@ body:has(.account-mobile) .mobile-sheet {
 }
 .profile-content {
     width: 100%;
-    margin-top: 33px;
+    margin-top: 24px;
 }
 .profile-header {
     display: flex;
     align-items: center;
-    gap: 11px;
+    gap: 12px;
 }
 .profile-avatar-control {
     display: inline-flex;
     align-items: center;
     min-height: 44px;
-    margin: 0 0 22px;
-    font: 500 17px/22px var(--ui-font-nav);
-    color: var(--ui-brand);
+    margin: 4px 0 16px;
+    font: 600 0.9375rem/1.33 var(--ui-font-nav);
+    color: var(--ui-brand-deep);
+    text-decoration: underline;
+    text-underline-offset: 3px;
     cursor: pointer;
 }
 .profile-avatar-control:focus-within {
-    outline: 2px solid var(--ui-brand);
+    outline: 3px solid var(--ui-focus-ring);
     outline-offset: 2px;
     border-radius: 8px;
 }
@@ -364,8 +391,8 @@ body:has(.account-mobile) .mobile-sheet {
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 44px;
-    height: 44px;
+    width: 48px;
+    height: 48px;
     flex: none;
     border-radius: 50%;
     background: var(--ui-brand);
@@ -375,85 +402,66 @@ body:has(.account-mobile) .mobile-sheet {
 .profile-identity {
     min-width: 0;
     display: grid;
-    gap: 3px;
+    gap: 2px;
     overflow-wrap: anywhere;
 }
 .profile-identity h3 {
     margin: 0;
-    font: 500 17px/22px var(--ui-font-nav);
-    color: var(--ui-brand);
+    font: 600 1.0625rem/1.3 var(--ui-font-heading);
+    color: var(--ui-text-primary);
 }
 .profile-identity p {
     margin: 0;
-    font: 400 15px/20px var(--ui-font-body);
-    color: #55555e;
+    font: 400 0.875rem/1.4 var(--ui-font-body);
+    color: var(--ui-text-muted);
 }
 .profile-options {
     display: grid;
-    margin-top: 22px;
-    border: 1px solid white;
-    border-radius: 24px;
-    background: white;
+    margin-top: 20px;
+    border: 1px solid var(--ui-border-subtle);
+    border-radius: var(--ui-card-radius);
+    background: var(--ui-card-surface);
+    overflow: hidden;
 }
 .profile-options .setting-card,
 .profile-logout.setting-card {
     position: relative;
     align-items: center;
-    min-height: 44px;
+    min-height: 48px;
     height: auto;
-    padding: 0 11px;
+    padding: 0 14px;
     text-align: left;
+    box-shadow: none;
 }
 .profile-options .setting-card {
+    border: 0;
     border-radius: 0;
     background: transparent;
 }
-.profile-options .setting-card:first-child {
-    border-radius: 23px 23px 0 0;
-}
-.profile-options .setting-card:last-child {
-    border-radius: 0 0 23px 23px;
-}
-.profile-options .setting-card + .setting-card::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 11px;
-    right: 11px;
-    border-top: 0.5px solid #3c3c4329;
+.profile-options .setting-card + .setting-card {
+    border-top: 1px solid var(--ui-border-subtle);
 }
 .profile-options .setting-card > span:first-child {
     min-width: 0;
     flex-shrink: 1;
     white-space: normal;
-    padding-block: 11px;
+    padding-block: 12px;
 }
 .profile-options .chevron-slot {
     margin-left: auto;
 }
-.account-mobile .profile-options .chevron-slot img {
-    width: 9px;
-    height: 32px;
-}
-.profile-options .setting-card:active {
-    background: #e9e9ed;
-}
-@media (hover: hover) {
-    .profile-options .setting-card:hover {
-        background: #f2f2f7;
-    }
-}
 .profile-logout.setting-card {
-    margin-top: 11px;
-    border: 1px solid white;
+    margin-top: 12px;
+    color: var(--ui-danger);
+    border: 1px solid var(--ui-border-subtle);
 }
 .profile-logout .figma-icon {
     margin-left: auto;
-    width: 24px;
-    height: 24px;
+    width: 22px;
+    height: 22px;
 }
 .created-places [role='listitem'] {
-    margin-bottom: 16px;
+    margin-bottom: 12px;
 }
 .created-places .place-summary {
     min-width: 0;
@@ -462,40 +470,39 @@ body:has(.account-mobile) .mobile-sheet {
     width: 100%;
 }
 .created-state {
-    margin: 4px 11px 0;
-    font: 400 13px/18px var(--ui-font-body);
-    color: var(--ui-brand-deep);
+    margin: 4px 12px 0;
+    font: 400 0.8125rem/1.38 var(--ui-font-body);
+    color: var(--ui-text-muted);
 }
 .account-mobile .created-places .mobile-place-row {
     height: auto;
-    min-height: 66px;
-    padding: 11px;
-    border-radius: 24px;
-    background: white;
+    min-height: 60px;
+    padding: 12px;
+    border: 1px solid var(--ui-border-subtle);
+    border-radius: var(--ui-card-radius);
+    background: var(--ui-card-surface);
 }
 .account-desktop.account-profile,
 .account-desktop.account-password,
 .account-desktop.account-created {
-    height: min(758px, calc(var(--map-viewport-height, 100dvh) - 32px));
+    height: min(740px, calc(var(--map-viewport-height, 100dvh) - 32px));
 }
-
 .verification-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: end;
-    gap: 11px;
+    gap: 10px;
 }
-/* Secondary action: outlined, so the filled submit stays the single primary. */
 .design-button.verification-send {
     min-height: 48px;
     max-width: 155px;
     white-space: normal;
     padding: 8px 14px;
-    border: 1px solid var(--ui-brand);
-    border-radius: 14px;
-    background: white;
-    color: var(--ui-brand);
-    font: 600 14px/20px var(--ui-font-body);
+    border: 1.5px solid var(--ui-border-strong);
+    border-radius: var(--ui-control-radius);
+    background: var(--ui-card-surface);
+    color: var(--ui-brand-deep);
+    font: 600 0.875rem/1.43 var(--ui-font-body);
     text-align: center;
 }
 .verification-send:disabled {

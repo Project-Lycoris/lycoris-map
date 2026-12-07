@@ -32,18 +32,39 @@
 .map-shell[data-mobile='true'] .map-location-marker .location-mobile {
     display: block;
 }
-@media (prefers-reduced-motion: reduce) {
-    .map-location-marker img {
-        transition: none;
-    }
+.map-place-pin {
+    filter: drop-shadow(0 2px 4px rgba(24, 14, 32, 0.34));
+    border-radius: 6px;
+}
+.map-place-pin.is-selected {
+    filter: drop-shadow(0 4px 10px rgba(24, 14, 32, 0.5));
+}
+.leaflet-marker-icon:focus-visible {
+    outline: 3px solid var(--ui-focus-ring) !important;
+    outline-offset: 3px;
+    box-shadow: 0 0 0 6px var(--ui-focus-halo);
 }
 .map-cluster-marker {
     display: grid;
     place-items: center;
-    background: #6393f2;
-    border: 2px solid white;
+    background: #1d63dc;
+    border: 2.5px solid #ffffff;
     border-radius: 50%;
-    color: white;
-    font: 500 14px/20px var(--ui-font-nav);
-    box-shadow: 0 2px 4px #0002;
+    color: #ffffff;
+    font: 700 0.875rem/1.43 var(--ui-font-nav);
+    box-shadow: 0 3px 10px rgba(24, 14, 32, 0.34);
+}
+.map-shared-label {
+    background: var(--ui-popover-surface);
+    color: var(--ui-text-primary);
+    border: 1px solid var(--ui-border-strong);
+    border-radius: 10px;
+    font: 600 0.8125rem/1.38 var(--ui-font-body);
+    padding: 4px 10px;
+    box-shadow: var(--ui-shadow-sm);
+}
+@media (prefers-reduced-motion: reduce) {
+    .map-location-marker img {
+        transition: none;
+    }
 }

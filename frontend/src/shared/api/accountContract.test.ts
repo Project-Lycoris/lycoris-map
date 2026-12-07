@@ -57,3 +57,14 @@ it('allows empty favorite responses and sends avatar multipart without a forced 
     expect((init?.body as FormData).get('file')).toBe(file)
     expect(new Headers(init?.headers).has('Content-Type')).toBe(false)
 })
+it('accepts signed imported marker IDs 0 and -7 for favorite actions', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => new Response(''))
+    vi.stubGlobal('fetch', fetch)
+    const signal = new AbortController().signal
+    await setFavorite(0, true, signal)
+    await setFavorite(-7, false, signal)
+    expect(fetch.mock.calls.map(([url, init]) => [String(url), init?.method])).toEqual([
+        ['/api/markers/0/favorite', 'POST'],
+        ['/api/markers/-7/favorite', 'DELETE'],
+    ])
+})

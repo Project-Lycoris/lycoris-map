@@ -4,13 +4,15 @@ import { request } from '@/shared/api/transport'
 import {
     markerListSchema,
     markerSchema,
-    markerCategorySchema,
+    markerCategoryReadSchema,
     venueTypeReadSchema,
     reviewStatusSchema,
 } from '@/shared/api/markers'
 import { markerTextSchema, type MarkerText } from '@/shared/api/markerWrites'
 import type { Language } from '@/shared/i18n'
-const id = z.number().int().positive().safe()
+// Match `markerSchema.id` (Rust `i64` safe integers), allowing explicitly imported ID `0`
+// while still rejecting unsafe integers (> Number.MAX_SAFE_INTEGER).
+const id = z.number().int().safe()
 const user = z.object({
     id,
     publicId: z.string(),
@@ -48,8 +50,8 @@ export const editSchema = z.object({
     markerTitle: z.string(),
     lat: z.number(),
     lng: z.number(),
-    category: markerCategorySchema,
-    categories: z.array(markerCategorySchema).optional(),
+    category: markerCategoryReadSchema,
+    categories: z.array(markerCategoryReadSchema).optional(),
     openingHoursNote: z.string().nullable().optional(),
     venueType: venueTypeReadSchema,
     title: z.string(),
@@ -64,6 +66,8 @@ export const editSchema = z.object({
     proposerIsOwner: z.boolean(),
     status: reviewStatusSchema,
     baseMarkerVersion: z.number().int().safe().nullable().optional(),
+    currentMarkerVersion: z.number().int().safe().nullable().optional(),
+    baseContentCurrent: z.boolean().nullable().optional(),
     createdAt: z.string(),
     proposerSubmissionStats: submissionStatsSchema.optional(),
 })
@@ -115,17 +119,27 @@ export async function readImages(signal: AbortSignal) {
         .array(imageSchema)
         .parse(await request(`${prefix}/pending-images`, { signal, cache: 'no-store' }))
 }
-export type ModerationPayload = { changes?: MarkerText | undefined; reason?: string | undefined }
+export type ModerationPayload = {
+    changes?: MarkerText | undefined
+    reason?: string | undefined
+    expectedVersion?: number | undefined
+}
 export function moderationPath(
     kind: 'markers' | 'edits' | 'images',
     value: number,
     decision: 'approve' | 'reject',
+    options?: { versionChecked?: boolean | undefined; forceV2?: boolean | undefined },
 ) {
     const path =
         kind === 'markers'
             ? `${id.parse(value)}`
             : `${kind === 'edits' ? 'edit' : 'image'}-proposals/${id.parse(value)}`
-    return `${prefix}/${path}/${decision}`
+    const needsV2 =
+        !!options?.forceV2 ||
+        (kind === 'markers' && !!options?.versionChecked) ||
+        (kind === 'edits' && decision === 'approve')
+    const base = needsV2 ? '/api/admin/v2/markers' : prefix
+    return `${base}/${path}/${decision}`
 }
 export async function moderate(
     kind: 'markers' | 'edits' | 'images',
@@ -140,7 +154,9 @@ export async function moderate(
     if (kind !== 'images' && payload.changes !== undefined) body.changes = payload.changes
     if (payload.reason !== undefined && payload.reason.trim() !== '')
         body.reason = payload.reason.trim()
-    await request(moderationPath(kind, value, decision), {
+    const versionChecked = kind === 'markers' && payload.expectedVersion !== undefined
+    if (versionChecked) body.expectedVersion = payload.expectedVersion
+    await request(moderationPath(kind, value, decision, { versionChecked }), {
         method: 'POST',
         query: { lang: language },
         signal,
@@ -167,10 +183,24 @@ export type BatchRequestItem = {
     id: number
     decision: z.infer<typeof batchDecisionSchema>
     reason?: string
+    expectedVersion?: number
+}
+export function batchModerationPath(
+    items: BatchRequestItem[],
+    options?: { forceV2?: boolean | undefined },
+): string {
+    const needsV2 =
+        !!options?.forceV2 ||
+        items.some(
+            (item) =>
+                (item.kind === 'marker' && item.expectedVersion !== undefined) ||
+                (item.kind === 'edit' && item.decision === 'approve'),
+        )
+    return needsV2 ? '/api/admin/v2/moderation/batch' : '/api/admin/moderation/batch'
 }
 export async function batchModerate(items: BatchRequestItem[], signal: AbortSignal) {
     return batchResultSchema.parse(
-        await request('/api/admin/moderation/batch', {
+        await request(batchModerationPath(items), {
             method: 'POST',
             json: { items },
             signal,
@@ -179,12 +209,18 @@ export async function batchModerate(items: BatchRequestItem[], signal: AbortSign
     )
 }
 
-export async function editMarker(value: number, text: MarkerText, signal: AbortSignal) {
+export async function editMarker(
+    value: number,
+    text: MarkerText,
+    signal: AbortSignal,
+    options: { expectedVersion: number },
+) {
     const payload = markerTextSchema.parse(text)
+    const expectedVersion = z.number().int().safe().parse(options.expectedVersion)
     return markerSchema.parse(
-        await request(`${prefix}/${id.parse(value)}`, {
+        await request(`${prefix}/${id.parse(value)}/content`, {
             method: 'PATCH',
-            json: payload,
+            json: { ...payload, expectedVersion },
             query: { lang: payload.language },
             signal,
             cache: 'no-store',

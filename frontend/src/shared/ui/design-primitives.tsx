@@ -2,6 +2,7 @@ import { useUi } from '@/shared/i18n/ui'
 import { useCallback, useEffect, useRef, type ComponentProps } from 'react'
 import { Button } from '@/shared/ui/button'
 import { FigmaIcon, type FigmaIconName } from '@/shared/ui/figma-icon'
+import { ClearIcon } from '@/shared/ui/icons'
 import { useVoiceSearch } from '@/shared/ui/useVoiceSearch'
 
 /** Voice phase exposed to the mobile sheet so it can expand before listening. */
@@ -44,6 +45,7 @@ export function SearchField({
     mobile = false,
     onVoiceStart,
     onVoiceChange,
+    inputId,
 }: {
     value: string
     onChange: (value: string) => void
@@ -53,6 +55,7 @@ export function SearchField({
     onVoiceStart?: (() => void) | undefined
     /** Reports the voice phase so the container can size/show the body. */
     onVoiceChange?: ((voice: VoiceSearchState) => void) | undefined
+    inputId?: string | undefined
 }) {
     const ui = useUi()
     const input = useRef<HTMLInputElement>(null)
@@ -78,11 +81,7 @@ export function SearchField({
         () => () => onVoiceChange?.({ active: false, starting: false, finishing: false }),
         [onVoiceChange],
     )
-    const placeholder = mobile
-        ? 'Search Positions'
-        : bookmarks
-          ? 'Search Bookmarks'
-          : 'Lycoris Maps'
+    const placeholder = bookmarks ? 'Search Bookmarks' : 'Search places, stations, malls…'
     const engaged = voice.active || voice.finishing
     return (
         <>
@@ -93,16 +92,31 @@ export function SearchField({
                     input.current?.focus()
                 }}
             >
-                <FigmaIcon name="search" size={20} />
+                <FigmaIcon name="search" size={20} className="search-leading-icon" />
                 <input
+                    id={inputId}
                     ref={input}
+                    type="text"
                     aria-label={ui.message(placeholder) ?? undefined}
                     placeholder={ui.message(placeholder) ?? undefined}
                     value={value}
                     onChange={(event) => onChange(event.target.value)}
                     autoComplete="off"
                 />
+                {value.length > 0 && (
+                    <DesignButton
+                        className="search-clear"
+                        aria-label={ui.text('Clear search')}
+                        onClick={() => {
+                            onChange('')
+                            input.current?.focus()
+                        }}
+                    >
+                        <ClearIcon size={18} />
+                    </DesignButton>
+                )}
                 <IconButton
+                    className="search-mic"
                     icon={mobile ? 'mobileMicrophone' : 'microphone'}
                     size={20}
                     label={engaged ? 'Stop listening' : 'Start voice search'}
@@ -159,7 +173,7 @@ export function SearchField({
 }
 export function CategoryBadge({ category }: { category: 'toilet' | 'nursing' | 'medical' }) {
     return (
-        <span className={`category-badge badge-${category}`}>
+        <span className={`category-badge badge-${category}`} aria-hidden="true">
             <FigmaIcon name={category} />
         </span>
     )
@@ -172,12 +186,10 @@ export function NearbyCards({
     onSelect?: ((category: 'toilet' | 'nursing' | 'medical') => void) | undefined
 }) {
     const ui = useUi()
-    // Every phone title is exactly two lines so the two-line labels align on the
-    // same left edge; Nursing is no longer padded with a leading space.
     const entries = [
-        { category: 'toilet', title: mobile ? 'Accessible\nToilets' : 'Accessible Toilets' },
-        { category: 'nursing', title: mobile ? 'Nursing\nRooms' : 'Nursing Rooms' },
-        { category: 'medical', title: mobile ? 'Medical\nInstitutions' : 'Medical Institutions' },
+        { category: 'toilet', title: 'Accessible Toilets' },
+        { category: 'nursing', title: 'Nursing Rooms' },
+        { category: 'medical', title: 'Medical Institutions' },
     ] as const
     return (
         <div className="nearby-cards">
@@ -185,15 +197,13 @@ export function NearbyCards({
                 <DesignButton
                     id={`${mobile ? 'mobile' : 'desktop'}-nearby-${category}`}
                     className="category-card"
-                    aria-label={ui.message(title.replace(/\s+/g, ' ')) ?? undefined}
+                    aria-label={ui.message(title) ?? undefined}
                     available={!!onSelect}
                     key={category}
                     onClick={() => onSelect?.(category)}
                 >
                     <CategoryBadge category={category} />
-                    <span className="card-title">
-                        {ui.language === 'en' ? title : ui.message(title.replace(/\s+/g, ' '))}
-                    </span>
+                    <span className="card-title">{ui.message(title)}</span>
                 </DesignButton>
             ))}
         </div>

@@ -751,17 +751,42 @@ async fn search_merges_source_translation_and_coordinates_without_duplicates() {
     let body = call(&app, "/api/markers/search?q=dup-token").await.2;
     assert_eq!(count_id(&parse(&body), dedup), 1, "原文与译文命中应去重");
 
-    // `%` / `_` 保留既有通配行为。
-    expect_marker(
-        &parse(&call(&app, "/api/markers/search?q=zz%25xx").await.2),
-        wildcard,
+    let literal_percent = insert(
+        &pool,
+        Seed {
+            title: "zz%xx".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let literal_underscore = insert(
+        &pool,
+        Seed {
+            title: "zz_xx".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // `%` / `_` 按字面量转义，不再充当 LIKE 通配符。
+    let pct_hits = parse(&call(&app, "/api/markers/search?q=zz%25xx").await.2);
+    expect_marker(&pct_hits, literal_percent);
+    assert_eq!(count_id(&pct_hits, wildcard), 0, "`%` 不得通配 zzqqxx");
+
+    let underscore_hits = parse(&call(&app, "/api/markers/search?q=zz_xx").await.2);
+    expect_marker(&underscore_hits, literal_underscore);
+    assert_eq!(
+        count_id(&underscore_hits, wildcard),
+        0,
+        "`_` 不得通配其他字符"
     );
     assert_eq!(
         count_id(
-            &parse(&call(&app, "/api/markers/search?q=zz_xx").await.2),
+            &parse(&call(&app, "/api/markers/search?q=%25").await.2),
             wildcard
         ),
-        0
+        0,
+        "单独 `%` 不得拖出无关点位"
     );
 
     pool.close().await;

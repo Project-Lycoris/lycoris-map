@@ -41,10 +41,13 @@ it('limits images to the public marker-upload route', () => {
     ])
         expect(publicImageUrl(path)).toBeNull()
 })
-it('shares an ID and language, and navigates to the destination without including a user origin', () => {
+it('shares a positive ID and language, and navigates to the destination without including a user origin', () => {
     expect(placeShareUrl('https://example.test/search?q=secret#local', 7, 'zh')).toBe(
         'https://example.test/maps?markerId=7&lang=zh',
     )
+    for (const bad of [0, -7, Number.NaN]) {
+        expect(() => placeShareUrl('https://example.test', bad, 'en')).toThrow()
+    }
     const target = new URL(navigationUrl({ lat: 31.2, lng: 121.4 }))
     expect([...target.searchParams]).toEqual([
         ['api', '1'],

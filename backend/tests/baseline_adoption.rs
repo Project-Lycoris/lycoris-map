@@ -39,12 +39,14 @@ async fn snapshot(pool: &PgPool) -> Snapshot {
     let users = sqlx::query_as(
         "SELECT id, username, email, public_id::text, role, deleted FROM users ORDER BY id",
     )
+    .persistent(false)
     .fetch_all(pool)
     .await
     .expect("读取 users 失败");
     let markers = sqlx::query_as(
         "SELECT id, title, lat, lng, version, username FROM map_markers ORDER BY id",
     )
+    .persistent(false)
     .fetch_all(pool)
     .await
     .expect("读取 map_markers 失败");
@@ -52,11 +54,13 @@ async fn snapshot(pool: &PgPool) -> Snapshot {
         "SELECT id, marker_id, language, title, origin \
          FROM map_marker_translations ORDER BY id",
     )
+    .persistent(false)
     .fetch_all(pool)
     .await
     .expect("读取 map_marker_translations 失败");
     let favorites =
         sqlx::query_as("SELECT id, marker_id, user_public_id FROM marker_favorites ORDER BY id")
+            .persistent(false)
             .fetch_all(pool)
             .await
             .expect("读取 marker_favorites 失败");
@@ -72,6 +76,7 @@ async fn snapshot(pool: &PgPool) -> Snapshot {
         "SELECT sequencename, last_value FROM pg_sequences \
          WHERE schemaname = 'public' AND sequencename = ANY($1) ORDER BY sequencename",
     )
+    .persistent(false)
     .bind(&sequence_names)
     .fetch_all(pool)
     .await
@@ -1169,6 +1174,10 @@ async fn attribution_migration_preserves_existing_long_accounts_and_business_row
         .unwrap();
     let before = snapshot(&pool).await;
     migrate::run(&pool).await.unwrap();
+    // 0012 widens varchar(64) columns to varchar(255); open a fresh pool after DDL so
+    // prepared statements cached before migration do not fail with 0A000.
+    pool.close().await;
+    let pool = temp.connect_pool().await;
     assert_eq!(
         snapshot(&pool).await,
         before,

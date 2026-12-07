@@ -9,6 +9,7 @@ import TencentBaseMap from './tencent/TencentBaseMap'
 import { watchTileLayer } from './watchTileLayer'
 import { scheduleIdlePreload } from './idlePreload'
 import { loadTencentResources } from './tencent/resources'
+import { useUi } from '@/shared/i18n/ui'
 import { mapAttributionPrefix } from '@/shared/siteFilings'
 import '@/shared/site-filings.css'
 const CENTER: [number, number] = [31.2304, 121.4737]
@@ -96,7 +97,6 @@ function BaseMapLayers() {
             url={osmTileUrl}
             maxNativeZoom={19}
             maxZoom={19}
-            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
         />
     )
 }
@@ -126,12 +126,17 @@ function MapPick({
     onPick: ((point: { lat: number; lng: number }) => void) | undefined
 }) {
     const map = useMap()
+    const ui = useUi()
     useEffect(() => {
         const container = map.getContainer()
         const oldLabel = container.getAttribute('aria-label')
         container.setAttribute(
             'aria-label',
-            onPick ? 'Map. Click a location, or press Enter to choose the map center.' : 'Map',
+            onPick
+                ? ui.text(
+                      'Interactive map. Click a location, or press Enter to choose the map center.',
+                  )
+                : ui.text('Interactive map'),
         )
         const restoreLabel = () => {
             if (oldLabel === null) container.removeAttribute('aria-label')
@@ -156,7 +161,7 @@ function MapPick({
             map.getContainer().removeEventListener('keydown', keyboard)
             restoreLabel()
         }
-    }, [map, onPick])
+    }, [map, onPick, ui])
     return null
 }
 function MapLifecycle() {

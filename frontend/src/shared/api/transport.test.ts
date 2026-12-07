@@ -134,6 +134,21 @@ describe('request', () => {
         expect(error.body).not.toContain('synthetic-password')
     })
 
+    it('parses Retry-After header seconds into ApiError.retryAfterSeconds on 429', async () => {
+        stubFetch(
+            new Response('Too many requests', {
+                status: 429,
+                headers: { 'content-type': 'text/plain', 'retry-after': '42' },
+            }),
+        )
+        const error = (await request('/api/markers', { method: 'POST', json: {} }).catch(
+            (value: unknown) => value,
+        )) as ApiError
+        expect(error).toBeInstanceOf(ApiError)
+        expect(error.status).toBe(429)
+        expect(error.retryAfterSeconds).toBe(42)
+    })
+
     it('reads the fixed 401 security body', async () => {
         stubFetch(
             jsonResponse(

@@ -97,6 +97,11 @@ pub struct MarkerCreateRequest {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarkerUpdateRequest {
+    /// 可选坐标修正：必须与 `lng` 成对提供；仅管理员直编与审核附带修改允许。
+    #[serde(default)]
+    pub lat: Option<f64>,
+    #[serde(default)]
+    pub lng: Option<f64>,
     pub category: Option<String>,
     pub categories: Option<Vec<String>>,
     pub opening_hours_note: Option<String>,
@@ -142,7 +147,38 @@ pub struct EditProposalRow {
     pub created_at: DateTime<Utc>,
 }
 
-/// `GET /api/admin/markers/pending-edits` 的单条响应，字段与 Java 控制器输出一致。
+/// `GET /api/admin/markers/pending-edits` 的查询行（附带点位当前版本及服务端快照口径的基线有效性）。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PendingEditProposalRow {
+    pub id: i64,
+    pub marker_id: i64,
+    pub marker_title: String,
+    pub marker_lat: f64,
+    pub marker_lng: f64,
+    pub category: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub language: String,
+    pub is_public: bool,
+    pub is_active: bool,
+    pub open_time_start: Option<String>,
+    pub open_time_end: Option<String>,
+    pub venue_type: Option<String>,
+    pub categories: Vec<String>,
+    pub opening_hours_note: Option<String>,
+    pub proposer_username: String,
+    pub proposer_public_id: Option<String>,
+    pub proposer_is_owner: bool,
+    pub status: String,
+    pub base_marker_version: Option<i64>,
+    pub base_content: Option<serde_json::Value>,
+    pub created_at: DateTime<Utc>,
+    pub current_marker_version: i64,
+    pub base_content_current: bool,
+}
+
+/// `GET /api/admin/markers/pending-edits` 的单条响应，字段与 Java 控制器输出一致，并附带
+/// `currentMarkerVersion` 与 `baseContentCurrent` 供管理端与服务端快照防过期判定保持一致。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditProposalDto {
@@ -167,19 +203,45 @@ pub struct EditProposalDto {
     pub proposer_is_owner: bool,
     pub status: String,
     pub base_marker_version: Option<i64>,
+    pub current_marker_version: Option<i64>,
+    pub base_content_current: Option<bool>,
     pub created_at: DateTime<Utc>,
     pub proposer_submission_stats: ProposerSubmissionStats,
 }
 
-impl From<EditProposalRow> for EditProposalDto {
-    fn from(row: EditProposalRow) -> Self {
+/// 将历史编辑提案的主类别与次类别数组规范化到 4 值集合并保持首位即主类别、最多 4 项、去重；
+/// 供管理端列表展示（`EditProposalDto`）与审批写回路径共用，保证所见即所得。
+pub(crate) fn normalize_proposal_categories(
+    primary: &str,
+    categories: &[String],
+) -> (String, Vec<String>) {
+    let primary = super::localization::normalize_category_read(primary);
+    let mut normalized = Vec::with_capacity(categories.len().clamp(1, 4));
+    normalized.push(primary.clone());
+    for value in categories {
+        let item = super::localization::normalize_category_read(value);
+        if !normalized.contains(&item) && normalized.len() < 4 {
+            normalized.push(item);
+        }
+    }
+    (primary, normalized)
+}
+
+impl From<PendingEditProposalRow> for EditProposalDto {
+    fn from(row: PendingEditProposalRow) -> Self {
+        let (category, categories) = normalize_proposal_categories(&row.category, &row.categories);
+        let venue_type = if categories.iter().any(|value| value == "accessible_toilet") {
+            row.venue_type
+        } else {
+            None
+        };
         Self {
             id: row.id,
             marker_id: row.marker_id,
             marker_title: row.marker_title,
             lat: row.marker_lat,
             lng: row.marker_lng,
-            category: row.category,
+            category,
             title: row.title,
             description: row.description,
             language: row.language,
@@ -187,14 +249,54 @@ impl From<EditProposalRow> for EditProposalDto {
             is_active: row.is_active,
             open_time_start: row.open_time_start,
             open_time_end: row.open_time_end,
-            venue_type: row.venue_type,
-            categories: row.categories,
+            venue_type,
+            categories,
             opening_hours_note: row.opening_hours_note,
             proposer_username: row.proposer_username,
             proposer_public_id: row.proposer_public_id,
             proposer_is_owner: row.proposer_is_owner,
             status: row.status,
             base_marker_version: row.base_marker_version,
+            current_marker_version: Some(row.current_marker_version),
+            base_content_current: Some(row.base_content_current),
+            created_at: row.created_at,
+            proposer_submission_stats: ProposerSubmissionStats::default(),
+        }
+    }
+}
+
+impl From<EditProposalRow> for EditProposalDto {
+    fn from(row: EditProposalRow) -> Self {
+        let (category, categories) = normalize_proposal_categories(&row.category, &row.categories);
+        let venue_type = if categories.iter().any(|value| value == "accessible_toilet") {
+            row.venue_type
+        } else {
+            None
+        };
+        Self {
+            id: row.id,
+            marker_id: row.marker_id,
+            marker_title: row.marker_title,
+            lat: row.marker_lat,
+            lng: row.marker_lng,
+            category,
+            title: row.title,
+            description: row.description,
+            language: row.language,
+            is_public: row.is_public,
+            is_active: row.is_active,
+            open_time_start: row.open_time_start,
+            open_time_end: row.open_time_end,
+            venue_type,
+            categories,
+            opening_hours_note: row.opening_hours_note,
+            proposer_username: row.proposer_username,
+            proposer_public_id: row.proposer_public_id,
+            proposer_is_owner: row.proposer_is_owner,
+            status: row.status,
+            base_marker_version: row.base_marker_version,
+            current_marker_version: None,
+            base_content_current: None,
             created_at: row.created_at,
             proposer_submission_stats: ProposerSubmissionStats::default(),
         }

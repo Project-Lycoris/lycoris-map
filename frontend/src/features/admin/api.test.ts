@@ -130,11 +130,12 @@ it('reads pending submissions with submitter statistics', async () => {
     )
 })
 
-it('sends reason and changes bodies only when supplied', async () => {
+it('sends reason, changes, and expectedVersion bodies only when supplied', async () => {
     const fetcher = vi.fn().mockImplementation(async () => json({ results: [] }))
     vi.stubGlobal('fetch', fetcher)
     const signal = new AbortController().signal
     await api.moderate('markers', 1, 'approve', 'zh', signal, {
+        expectedVersion: 4,
         changes: {
             title: 'Corrected',
             category: 'accessible_toilet',
@@ -146,22 +147,126 @@ it('sends reason and changes bodies only when supplied', async () => {
             openTimeEnd: '22:00',
         },
     })
-    await api.moderate('edits', 2, 'reject', 'zh', signal, { reason: 'duplicate' })
+    await api.moderate('edits', 2, 'reject', 'zh', signal, {
+        reason: 'duplicate',
+        expectedVersion: 9,
+    })
     await api.moderate('images', 3, 'approve', 'zh', signal)
     await api.batchModerate(
         [
-            { kind: 'marker', id: 1, decision: 'approve' },
+            { kind: 'marker', id: 1, decision: 'approve', expectedVersion: 4 },
             { kind: 'edit', id: 2, decision: 'reject', reason: 'duplicate' },
         ],
         signal,
     )
     expect(fetcher.mock.calls.map(([url, init]) => [url, (init as RequestInit).body])).toEqual([
-        ['/api/admin/markers/1/approve?lang=zh', expect.stringContaining('"changes"')],
+        [
+            '/api/admin/v2/markers/1/approve?lang=zh',
+            expect.stringMatching(/"changes".*"expectedVersion":4/),
+        ],
         ['/api/admin/markers/edit-proposals/2/reject?lang=zh', '{"reason":"duplicate"}'],
         ['/api/admin/markers/image-proposals/3/approve?lang=zh', undefined],
         [
-            '/api/admin/moderation/batch',
-            '{"items":[{"kind":"marker","id":1,"decision":"approve"},{"kind":"edit","id":2,"decision":"reject","reason":"duplicate"}]}',
+            '/api/admin/v2/moderation/batch',
+            '{"items":[{"kind":"marker","id":1,"decision":"approve","expectedVersion":4},{"kind":"edit","id":2,"decision":"reject","reason":"duplicate"}]}',
         ],
     ])
+})
+
+it('parses repaired legacy edit proposals with imported markerId 0 and unknown secondary categories without breaking the queue', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+        json([
+            {
+                id: 0,
+                markerId: 0,
+                markerTitle: 'Imported zero-id legacy place',
+                lat: 31.23185,
+                lng: 121.47185,
+                category: 'baby_room',
+                categories: ['baby_room', 'x'.repeat(65)],
+                openingHoursNote: null,
+                venueType: null,
+                title: '0013零下界65字符提案',
+                description: null,
+                language: 'zh',
+                isPublic: true,
+                isActive: true,
+                openTimeStart: null,
+                openTimeEnd: null,
+                proposerUsername: 'legacy-u',
+                proposerPublicId: 'u-legacy',
+                proposerIsOwner: true,
+                status: 'PENDING',
+                baseMarkerVersion: 1,
+                currentMarkerVersion: 1,
+                baseContentCurrent: true,
+                createdAt: '2026-10-18T06:50:15Z',
+                proposerSubmissionStats: { approved: 0, rejected: 0, pending: 1 },
+            },
+        ]),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    const edits = await api.readEdits(new AbortController().signal)
+    expect(edits).toHaveLength(1)
+    expect(edits[0]!.id).toBe(0)
+    expect(edits[0]!.markerId).toBe(0)
+    expect(edits[0]!.category).toBe('baby_room')
+    expect(edits[0]!.categories).toEqual(['baby_room', 'self_definition'])
+})
+
+it('sends status-preserving admin edits to the dedicated /content endpoint so 0013 fails closed', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+        json({
+            id: 7,
+            version: 2,
+            lat: 31.2,
+            lng: 121.4,
+            category: 'accessible_toilet',
+            categories: ['accessible_toilet'],
+            title: 'Fixed rejected place',
+            description: null,
+            sourceLanguage: 'zh',
+            contentLanguage: 'zh',
+            isPublic: true,
+            username: 'alice',
+            userPublicId: null,
+            clientRequestId: null,
+            isActive: true,
+            openTimeStart: '08:00',
+            openTimeEnd: '22:00',
+            reviewStatus: 'REJECTED',
+            lastEditedBy: 'admin',
+            lastEditedByPublicId: 'A',
+            lastEditedByOwner: false,
+            markImage: null,
+            createdAt: '2026-10-18T06:50:15Z',
+            updatedAt: '2026-10-18T06:55:15Z',
+        }),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    const updated = await api.editMarker(
+        7,
+        {
+            title: 'Fixed rejected place',
+            category: 'accessible_toilet',
+            categories: ['accessible_toilet'],
+            openingHoursNote: '',
+            venueType: null,
+            description: '',
+            isPublic: true,
+            openTimeStart: '08:00',
+            openTimeEnd: '22:00',
+            language: 'zh',
+        },
+        new AbortController().signal,
+        { expectedVersion: 1 },
+    )
+    expect(updated.reviewStatus).toBe('REJECTED')
+    expect(fetcher).toHaveBeenCalledWith(
+        '/api/admin/markers/7/content?lang=zh',
+        expect.objectContaining({
+            method: 'PATCH',
+            body: expect.stringContaining('"expectedVersion":1'),
+        }),
+    )
 })

@@ -5,7 +5,9 @@
 
 use sqlx::PgPool;
 
-use crate::modules::markers::model::{MarkerPhoto, MarkerRow, TranslationRow};
+use crate::modules::markers::model::{
+    MarkerPhoto, MarkerRow, SearchTranslationRow, TranslationRow,
+};
 
 /// `map_markers` 读取仓储。
 #[derive(Debug, Clone)]
@@ -60,18 +62,33 @@ impl MarkerRepository {
         .await
     }
 
-    /// 译文模糊匹配（哈希有效性由服务层校验）。
+    /// 译文模糊匹配（keyset 分页，首页与后续页拆分使通用计划可走无条件主键下界；哈希有效性由服务层校验）。
     pub async fn search_translations(
         &self,
-        query: &str,
-    ) -> Result<Vec<TranslationRow>, sqlx::Error> {
-        sqlx::query_file_as!(
-            TranslationRow,
-            "src/modules/markers/sql/search_translations.sql",
-            query
-        )
-        .fetch_all(&self.pool)
-        .await
+        pattern: &str,
+        after_id: Option<i64>,
+    ) -> Result<Vec<SearchTranslationRow>, sqlx::Error> {
+        match after_id {
+            None => {
+                sqlx::query_file_as!(
+                    SearchTranslationRow,
+                    "src/modules/markers/sql/search_translations.sql",
+                    pattern,
+                )
+                .fetch_all(&self.pool)
+                .await
+            }
+            Some(after_id) => {
+                sqlx::query_file_as!(
+                    SearchTranslationRow,
+                    "src/modules/markers/sql/search_translations_after.sql",
+                    pattern,
+                    after_id,
+                )
+                .fetch_all(&self.pool)
+                .await
+            }
+        }
     }
 
     /// 可解析坐标的容差匹配。
@@ -149,6 +166,28 @@ impl MarkerRepository {
             min_lng,
             max_lng,
             categories
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// 空间近距重复点位检查（公开已审核 + 可选本人待审）。
+    pub async fn find_nearby_duplicates(
+        &self,
+        lat: f64,
+        lng: f64,
+        radius_meters: f64,
+        categories: Option<&[String]>,
+        caller_public_id: Option<&str>,
+    ) -> Result<Vec<MarkerRow>, sqlx::Error> {
+        sqlx::query_file_as!(
+            MarkerRow,
+            "src/modules/markers/sql/find_nearby_duplicates.sql",
+            lat,
+            lng,
+            radius_meters,
+            categories,
+            caller_public_id
         )
         .fetch_all(&self.pool)
         .await

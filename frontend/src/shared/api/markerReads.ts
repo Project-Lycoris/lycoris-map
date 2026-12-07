@@ -3,7 +3,7 @@ import { markerListSchema, markerSchema } from './markers'
 import type { Language, NearbyFilters, ViewportFilters } from '@/shared/query/keys'
 
 export function parseMarkerId(value: string | null): string | null {
-    if (!value || !/^[1-9]\d*$/.test(value)) return null
+    if (!value || !/^(?:0|-?[1-9]\d*)$/.test(value)) return null
     return Number.isSafeInteger(Number(value)) ? value : null
 }
 

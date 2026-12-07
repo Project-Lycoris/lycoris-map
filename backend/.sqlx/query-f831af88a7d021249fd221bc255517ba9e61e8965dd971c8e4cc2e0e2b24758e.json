@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n    id, version, lat, lng, category, title, description, source_language,\n    is_public, username, user_public_id, client_request_id, is_active,\n    open_time_start, open_time_end, review_status, last_edited_by,\n    last_edited_by_public_id, last_edited_by_owner, mark_image, venue_type, categories, opening_hours_note, deactivated, created_at, updated_at\nFROM map_markers\nWHERE review_status = 'PENDING'\n  AND deactivated = false\nORDER BY updated_at DESC\n",
+  "query": "SELECT\n    id, version, lat, lng, category, title, description, source_language,\n    is_public, username, user_public_id, client_request_id, is_active,\n    open_time_start, open_time_end, review_status, last_edited_by,\n    last_edited_by_public_id, last_edited_by_owner, mark_image, venue_type, categories, opening_hours_note, deactivated, created_at, updated_at\nFROM map_markers m\nWHERE m.is_public = true\n  AND m.review_status = 'APPROVED'\n  AND m.deactivated = false\n  AND public.marker_search_text(m.title, m.description, m.category, m.categories, m.opening_hours_note)\n      LIKE lower($1) ESCAPE '\\'\n  AND (\n    lower(m.title) LIKE lower($1) ESCAPE '\\'\n    OR (m.description IS NOT NULL AND lower(m.description) LIKE lower($1) ESCAPE '\\')\n    OR lower(m.category) LIKE lower($1) ESCAPE '\\'\n    OR EXISTS (\n        SELECT 1\n        FROM unnest(m.categories) AS cat\n        WHERE lower(cat) LIKE lower($1) ESCAPE '\\'\n    )\n    OR (m.opening_hours_note IS NOT NULL AND lower(m.opening_hours_note) LIKE lower($1) ESCAPE '\\')\n  )\nORDER BY m.id ASC\nLIMIT 200\n",
   "describe": {
     "columns": [
       {
@@ -291,7 +291,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Text"
+      ]
     },
     "nullable": [
       false,
@@ -322,5 +324,5 @@
       false
     ]
   },
-  "hash": "0fff4d7da3e0f841a0c953b27b3324ee5ddc9cf7af8866a4858732524e187752"
+  "hash": "f831af88a7d021249fd221bc255517ba9e61e8965dd971c8e4cc2e0e2b24758e"
 }

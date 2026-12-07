@@ -108,3 +108,26 @@ it('reports a broken response stream as a recoverable network error with request
         requestId: 'synthetic-request',
     })
 })
+it('accepts signed imported marker IDs 0 and -7 for text edit proposals and photo uploads', async () => {
+    const signal = new AbortController().signal
+    const fetch = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes('/image-uploads')) {
+            const markerId = url.includes('/-7/') ? -7 : 0
+            return response({
+                uploadId: uuid,
+                markerId,
+                totalBytes: 3,
+                receivedBytes: 0,
+                chunkSize: 262144,
+                status: 'UPLOADING',
+            })
+        }
+        return response(syntheticPlace({ id: url.includes('/-7') ? -7 : 0 }))
+    })
+    vi.stubGlobal('fetch', fetch)
+    expect((await proposeMarkerEdit(0, text, signal)).id).toBe(0)
+    expect((await proposeMarkerEdit(-7, text, signal)).id).toBe(-7)
+    expect((await beginPhotoUpload(0, uuid, 3, 'a'.repeat(64), signal)).markerId).toBe(0)
+    expect((await beginPhotoUpload(-7, uuid, 3, 'a'.repeat(64), signal)).markerId).toBe(-7)
+})
