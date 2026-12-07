@@ -1,41 +1,102 @@
+<div align="center">
+
+<a href="https://lycoris-map.com">
+  <img src=".github/assets/lycoris-icon.png" width="96" height="96" alt="Lycoris logo" />
+</a>
+
 # Lycoris
 
-**Across mountains and seas, together.**
+**Across mountains and seas, together — A community-built accessibility map.**
 
-[简体中文](README.md) | [English](README.en.md)
+[简体中文](README.md) · [English](README.en.md) &nbsp;|&nbsp; [**Open the map → lycoris-map.com**](https://lycoris-map.com) · [Mainland China mirror lycoris-map.cn](https://lycoris-map.cn)
 
-Lycoris is a simple map for finding accessible toilets, nursing rooms, and medical institutions. We want useful information about accessible facilities to reach anyone who needs it, making it a little easier to go out.
+<p>
+  <a href="https://lycoris-map.com">
+    <img src="https://img.shields.io/badge/Web-lycoris--map.com-5A3850?style=for-the-badge" alt="Open live web app at lycoris-map.com" />
+  </a>
+  <img src="https://img.shields.io/badge/Accessibility-WCAG%202.2%20AA-2E6F40?style=for-the-badge" alt="WCAG 2.2 AA accessibility target" />
+  <img src="https://img.shields.io/badge/Platforms-Web%20%C2%B7%20iOS%2018%2B%20%C2%B7%20Android%208%2B-6B4E71?style=for-the-badge" alt="Supports Web, iOS 18+, and Android 8+" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/Project-Lycoris/lycoris-map?style=for-the-badge&color=8A6B82" alt="MIT License" />
+  </a>
+</p>
 
-**[Open the map → lycoris-map.com](https://lycoris-map.com)**
+<p>
+  <a href="https://github.com/Project-Lycoris/lycoris-map/actions/workflows/frontend.yml">
+    <img src="https://github.com/Project-Lycoris/lycoris-map/actions/workflows/frontend.yml/badge.svg" alt="Frontend CI status" />
+  </a>
+  <a href="https://github.com/Project-Lycoris/lycoris-map/actions/workflows/backend.yml">
+    <img src="https://github.com/Project-Lycoris/lycoris-map/actions/workflows/backend.yml/badge.svg" alt="Backend CI status" />
+  </a>
+  <a href="https://github.com/Project-Lycoris/lycoris-map/actions/workflows/android.yml">
+    <img src="https://github.com/Project-Lycoris/lycoris-map/actions/workflows/android.yml/badge.svg" alt="Android CI status" />
+  </a>
+</p>
 
-The Web app is available now. Native iOS and Android apps are in testing.
+<br />
 
-## What you can do
+<a href="https://lycoris-map.com">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/preview-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/preview-light.webp" />
+    <img src=".github/assets/preview-light.webp" width="920" alt="Lycoris Maps preview showing accessible restroom photos, category tags, last-updated date, category filter chips, and accessible map pins" />
+  </picture>
+</a>
 
-- **Find facilities nearby.** Browse the map or look for places by name, type, or distance.
-- **Know more before you go.** Check photos, facility labels, opening hours, and closing-soon reminders.
-- **Keep useful places handy.** Save bookmarks after signing in. Share a place or open a navigation app when you need directions.
-- **Help improve the map.** Add places, suggest corrections, or upload photos. Contributions become public after review.
-- **Make it yours.** Use English or Chinese. On the Web, choose OSM, Tencent Maps, or Tianditu.
+<sub>Live Web preview · adapts automatically to GitHub Light and Dark themes</sub>
 
-## Technology
+</div>
 
-| Part             | Built with                                   |
-| ---------------- | -------------------------------------------- |
-| Backend          | Rust · Axum · SQLx                           |
-| Web              | React · TypeScript · Tailwind CSS            |
-| iOS              | Swift · SwiftUI · MapKit                     |
-| Android          | Kotlin · Jetpack Compose                     |
-| Data and storage | PostgreSQL / PostGIS · Redis · Cloudflare R2 |
+---
 
-## Development
+## Why Lycoris
+
+For wheelchair users, people with reduced mobility, caregivers traveling with infants, and anyone seeking inclusive healthcare, the hardest part of heading out is often not *where* to go, but knowing whether an accessible facility will actually be open and usable when you arrive.
+
+**Lycoris** brings community-contributed, moderated **accessible toilets, nursing rooms, and friendly medical institutions** together on one calm, open map—with real photos, venue labels, opening hours, closing-soon reminders, and turn-by-turn handoff to your preferred navigation app.
+
+---
+
+## Highlights
+
+| Area | What it offers |
+| :--- | :--- |
+| **🗺️ Find reliable places fast** | Live map filters for **Accessible Toilets, Nursing Rooms, Medical Institutions, and Open Now**; colorblind-friendly symbol pins, map clustering, fullscreen photo lightbox, last-updated dates, and closing-soon badges. |
+| **♿ Built for WCAG 2.2 AA** | Light, Dark, and High-Contrast themes, fluid dynamic type scaling, full keyboard navigation and skip links, VoiceOver / TalkBack semantics, and accessible map-center location picking. |
+| **📶 Works underground & offline** | Native iOS and Android read-only disk caches for recent places and bookmarks, CDN image variants with local caching, and durable offline drafts with resumable chunked photo uploads. |
+| **🌍 Three clients, one API** | Web, native iOS (18+), and native Android (8.0+) backed by one Rust/PostGIS service; bilingual English/Chinese UI, OSM / Tencent Maps / Tianditu / Google Maps, multi-app navigation, and Universal Links / App Links. |
+| **🔒 Privacy-respecting & community-moderated** | On-device voice search (never uploaded), external navigation links that never expose your live GPS coordinates, and moderated submissions with transparent review statuses. |
+
+---
+
+## Platforms & Architecture
+
+| Component | Status | Stack | Guide |
+| :--- | :--- | :--- | :--- |
+| **Web** | Live | React · TypeScript · Vite · TanStack Query · Cloudflare Pages Worker | [frontend/README.md](frontend/README.md) |
+| **iOS** | Testing | Swift 6 · SwiftUI · MapKit · Universal Links (iOS 18+) | [apps/ios/README.md](apps/ios/README.md) |
+| **Android** | Testing | Kotlin · Jetpack Compose · Room · WorkManager (Android 8.0+) | [apps/android/README.md](apps/android/README.md) |
+| **Backend** | Live | Rust · Axum · SQLx · PostgreSQL / PostGIS · Redis · Cloudflare R2 | [backend/README.md](backend/README.md) |
+
+```mermaid
+flowchart LR
+    Clients["Web · iOS · Android"] --> Edge["Cloudflare Pages Worker & R2"]
+    Edge --> API["Rust API (Axum · SQLx)"]
+    API --> PG[("PostgreSQL / PostGIS")]
+    API --> Redis[("Redis Sessions & Cache")]
+```
+
+---
+
+## Quick Start
 
 ```sh
 git clone https://github.com/Project-Lycoris/lycoris-map.git
 cd lycoris-map
 ```
 
-Start the local API using the [backend guide](backend/README.md), then open another terminal for the Web app:
+1. Start local PostgreSQL / PostGIS, Redis, and the Rust API following the [backend guide](backend/README.md).
+2. Run the Web app in another terminal (`http://127.0.0.1:5173`):
 
 ```sh
 cd frontend
@@ -43,12 +104,25 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-The development site runs at `http://127.0.0.1:5173`. Node, pnpm, and Rust versions are pinned in the repository.
+> Node, pnpm, and Rust versions are pinned in the repository. See [Architecture](ARCHITECTURE.md), [iOS development](apps/ios/README.md), [Android development](apps/android/README.md), [Shanghai deployment](backend/deploy/shanghai/README.md), and the [Cloudflare Pages Worker](frontend/deploy/cloudflare/README.md) for details.
 
-- [Web development](frontend/README.md)
-- [iOS development](apps/ios/README.md) · [Android development](apps/android/README.md)
-- [Architecture](ARCHITECTURE.md)
+---
+
+## Get Involved
+
+You don't need to write code to help make outings easier for everyone:
+
+- **📍 Map your neighborhood**: Add or update accessible toilets, nursing rooms, and friendly clinics directly on [lycoris-map.com](https://lycoris-map.com) with clear photos and opening hours.
+- **♿ Report accessibility barriers**: If something gets in the way of screen readers, keyboard control, high contrast, or large text, please [open an issue](https://github.com/Project-Lycoris/lycoris-map/issues)—accessibility regressions are top priority.
+- **🛠️ Code, design & localization**: Pull requests across Web, iOS, Android, Rust backend, UI/UX, and translations are warmly welcome.
+
+---
 
 ## License
 
-The project uses the [MIT License](LICENSE). Map data, map services, and third-party assets retain their own licenses and attribution requirements.
+Released under the [MIT License](LICENSE). Map data, basemap services, and third-party assets retain their own licenses and attribution requirements.
+
+<div align="center">
+  <br />
+  <sub>Across mountains and seas, together · 一起跨越山与海</sub>
+</div>
