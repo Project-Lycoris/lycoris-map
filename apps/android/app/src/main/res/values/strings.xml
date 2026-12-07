@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Lycoris</string>
+    <string name="app_name" translatable="false">Lycoris</string>
     <string name="map_attribution">© OpenStreetMap contributors</string>
     <string name="map_attribution_tianditu">© Tianditu</string>
     <string name="map_loading">Loading map…</string>
