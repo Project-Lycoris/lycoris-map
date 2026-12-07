@@ -1943,7 +1943,15 @@ it('stays under Fetch keepalive byte budget on pagehide for oversized 50-item Ch
         ),
     )
     const longChineseReason = '不'.repeat(414)
-    const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    const fetcher = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+        const items = JSON.parse(String(init.body)).items as api.BatchRequestItem[]
+        return new Response(
+            JSON.stringify({
+                results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+    })
     vi.stubGlobal('fetch', fetcher)
     let queueApi!: ReturnType<typeof useUndoQueue>
     function Host() {
@@ -1975,14 +1983,20 @@ it('stays under Fetch keepalive byte budget on pagehide for oversized 50-item Ch
     // pagehide flushes only what fits within KEEPALIVE_BYTE_BUDGET and holds the reservation
     // through response body completion (not just response headers).
     let finishBody!: () => void
-    fetcher.mockImplementationOnce(async () => ({
-        ok: true,
-        status: 200,
-        text: () =>
-            new Promise<string>((resolve) => {
-                finishBody = () => resolve('')
-            }),
-    }))
+    fetcher.mockImplementationOnce(async (_url: string, init: RequestInit) => {
+        const items = JSON.parse(String(init.body)).items as api.BatchRequestItem[]
+        const payload = JSON.stringify({
+            results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+        })
+        return {
+            ok: true,
+            status: 200,
+            text: () =>
+                new Promise<string>((resolve) => {
+                    finishBody = () => resolve(payload)
+                }),
+        }
+    })
     await act(async () => {
         window.dispatchEvent(new Event('pagehide'))
         await Promise.resolve()
@@ -2136,7 +2150,15 @@ it('keeps beforeunload and pagehide handlers active after unmount until a lock-w
         ),
     )
     const longChineseReason = '不'.repeat(414)
-    const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    const fetcher = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+        const items = JSON.parse(String(init.body)).items as api.BatchRequestItem[]
+        return new Response(
+            JSON.stringify({
+                results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+    })
     vi.stubGlobal('fetch', fetcher)
     let releaseLock!: () => void
     const lock = new Promise<void>((resolve) => {
@@ -2365,4 +2387,347 @@ it('translates stored shortcut reasons in the moderation timeline', async () => 
     mount('/admin?item=edit-40', 'zh')
     const timeline = await screen.findByRole('region', { name: '审核记录' })
     expect(await within(timeline).findByText('信息不准确 · typo')).toBeInTheDocument()
+})
+
+it('treats unreadable or empty HTTP 200 keepalive batch responses as unconfirmed failures instead of success', async () => {
+    const twoItems: ReviewItem[] = [
+        markerItem(pendingMarker({ id: 1, title: 'Unreadable 1', version: 3 })),
+        markerItem(pendingMarker({ id: 2, title: 'Unreadable 2', version: 4 })),
+    ]
+    const fetcher = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: () => Promise.reject(new Error('stream interrupted')),
+    })
+    vi.stubGlobal('fetch', fetcher)
+    const committed: ReviewItem[] = []
+    const restored: ReviewItem[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: (items) => restored.push(...items),
+            onCommit: (items) => {
+                committed.push(...items)
+            },
+        })
+        return null
+    }
+    try {
+        render(<Host />)
+        await act(async () => {
+            queueApi.schedule({ items: twoItems, batch: true, decision: 'approve' })
+        })
+        await act(async () => {
+            window.dispatchEvent(new Event('pagehide'))
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        await waitFor(() => expect(queueApi.entries[0]?.status).toBe('done'))
+        expect(queueApi.entries[0]?.summary?.ok).toBe(0)
+        expect(queueApi.entries[0]?.summary?.failed).toBe(2)
+        expect(committed).toEqual([])
+        expect(restored.map((item) => item.id)).toEqual([1, 2])
+    } finally {
+        vi.unstubAllGlobals()
+    }
+})
+
+it('reconciles prior keepalive outcomes when cancelConflicted prunes the last retained item of a partial batch', async () => {
+    const fortySix: ReviewItem[] = Array.from({ length: 46 }, (_, index) =>
+        markerItem(
+            pendingMarker({
+                id: index + 1,
+                title: `Partial batch ${index + 1}`,
+                version: 7,
+            }),
+        ),
+    )
+    const longChineseReason = '不'.repeat(414)
+    const fetcher = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+        const items = JSON.parse(String(init.body)).items as api.BatchRequestItem[]
+        return new Response(
+            JSON.stringify({
+                results: items.map(({ id, kind }) =>
+                    id === 10
+                        ? { id, kind, ok: false, status: 409, message: 'stale version' }
+                        : { id, kind, ok: true },
+                ),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+    })
+    vi.stubGlobal('fetch', fetcher)
+    const committed: number[] = []
+    const conflicted: number[] = []
+    const restored: number[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: (items) => restored.push(...items.map((item) => item.id)),
+            onCommit: (items) => {
+                committed.push(...items.map((item) => item.id))
+            },
+            onConflict: (items) => {
+                conflicted.push(...items.map((item) => item.id))
+            },
+        })
+        return null
+    }
+    try {
+        render(<Host />)
+        await act(async () => {
+            queueApi.schedule({
+                items: fortySix,
+                batch: true,
+                decision: 'reject',
+                reason: longChineseReason,
+            })
+        })
+        await act(async () => {
+            window.dispatchEvent(new Event('pagehide'))
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        const retainedIds = queueApi.entries[0]?.items.map((item) => item.id) ?? []
+        expect(retainedIds.length).toBeGreaterThan(0)
+        expect(retainedIds.length).toBeLessThan(46)
+        const keptAliveCount = 46 - retainedIds.length
+
+        // Pruning every remaining unsent item must still reconcile the keepalive batch outcomes.
+        await act(async () => {
+            queueApi.cancelConflicted((item) => retainedIds.includes(item.id))
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        await waitFor(() => expect(queueApi.entries[0]?.status).toBe('done'))
+        expect(queueApi.entries[0]?.summary?.ok).toBe(keptAliveCount - 1)
+        expect(queueApi.entries[0]?.summary?.failed).toBe(1)
+        expect(queueApi.entries[0]?.summary?.skippedUnverified).toBe(retainedIds.length)
+        expect(committed).toHaveLength(keptAliveCount - 1)
+        expect(conflicted).toEqual([10])
+        expect(restored).toEqual(expect.arrayContaining([...retainedIds, 10]))
+    } finally {
+        vi.unstubAllGlobals()
+    }
+})
+
+it('aggregates unsent bytes across overlapping unmounted and mounted queues in beforeunload', async () => {
+    const fortyFive: ReviewItem[] = Array.from({ length: 45 }, (_, index) =>
+        markerItem(
+            pendingMarker({
+                id: index + 1,
+                title: `Overlap A ${index + 1}`,
+                version: 7,
+            }),
+        ),
+    )
+    const oneMore: ReviewItem[] = [
+        markerItem(pendingMarker({ id: 99, title: 'Overlap B 1', version: 7 })),
+    ]
+    const longChineseReason = '不'.repeat(414)
+    let releaseLock!: () => void
+    const lock = new Promise<void>((resolve) => {
+        releaseLock = resolve
+    })
+    vi.mocked(api.batchModerate).mockImplementation(async (items) => ({
+        results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+    }))
+    let queueA!: ReturnType<typeof useUndoQueue>
+    let queueB!: ReturnType<typeof useUndoQueue>
+    function HostA() {
+        queueA = useUndoQueue({
+            run: async (fn) => {
+                await lock
+                return fn(new AbortController().signal)
+            },
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: () => undefined,
+            onCommit: () => undefined,
+        })
+        return null
+    }
+    function HostB() {
+        queueB = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: () => undefined,
+            onCommit: () => undefined,
+        })
+        return null
+    }
+
+    const viewA = render(<HostA />)
+    await act(async () => {
+        queueA.schedule({
+            items: fortyFive,
+            batch: true,
+            decision: 'reject',
+            reason: longChineseReason,
+        })
+    })
+    // Queue A alone fits under 60,000 bytes (~58.8 KB).
+    const beforeSingle = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(beforeSingle)
+    expect(beforeSingle.defaultPrevented).toBe(false)
+
+    // Unmount Queue A while it waits behind the session lock, then mount Queue B with another ~1.5 KB.
+    viewA.unmount()
+    const viewB = render(<HostB />)
+    await act(async () => {
+        queueB.schedule({
+            items: oneMore,
+            batch: true,
+            decision: 'reject',
+            reason: longChineseReason,
+        })
+    })
+    const combinedUnload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(combinedUnload)
+    expect(combinedUnload.defaultPrevented).toBe(true)
+
+    // Cleanup lock so unmounted Queue A drains and unregisters cleanly.
+    viewB.unmount()
+    await act(async () => {
+        releaseLock()
+        await Promise.resolve()
+        await Promise.resolve()
+    })
+})
+
+it('immediately reconciles a failed keepalive for a lock-waiting single decision without waiting for the session lock', async () => {
+    const singleItem = markerItem(pendingMarker({ id: 77, title: 'Locked single', version: 5 }))
+    const fetcher = vi.fn().mockResolvedValueOnce(
+        new Response('service unavailable', { status: 503 }),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    let releaseLock!: () => void
+    const lock = new Promise<void>((resolve) => {
+        releaseLock = resolve
+    })
+    const restored: number[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: async (fn) => {
+                await lock
+                return fn(new AbortController().signal)
+            },
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: (items) => restored.push(...items.map((item) => item.id)),
+            onCommit: () => undefined,
+        })
+        return null
+    }
+    try {
+        render(<Host />)
+        await act(async () => {
+            queueApi.schedule({ items: [singleItem], decision: 'approve' })
+            queueApi.flush(false)
+            await Promise.resolve()
+        })
+        expect(queueApi.entries[0]?.status).toBe('sending')
+
+        // Keepalive receives HTTP 503 while the session lock is STILL held.
+        await act(async () => {
+            window.dispatchEvent(new Event('pagehide'))
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        await waitFor(() => expect(queueApi.entries[0]?.status).toBe('failed'))
+        expect(restored).toEqual([77])
+
+        // Releasing the unrelated session lock later must NOT send a duplicate request or drop the failed entry.
+        await act(async () => {
+            releaseLock()
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        expect(api.moderate).not.toHaveBeenCalled()
+        expect(queueApi.entries[0]?.status).toBe('failed')
+        expect(restored).toEqual([77])
+    } finally {
+        vi.unstubAllGlobals()
+    }
+})
+
+it('detaches unmounted pagehide and beforeunload listeners as soon as the final normal chunk dispatches', async () => {
+    const items: ReviewItem[] = [
+        markerItem(pendingMarker({ id: 1, title: 'Early detach 1', version: 2 })),
+        markerItem(pendingMarker({ id: 2, title: 'Early detach 2', version: 2 })),
+    ]
+    let releaseLock!: () => void
+    const lock = new Promise<void>((resolve) => {
+        releaseLock = resolve
+    })
+    let resolveHttp!: (value: { results: api.BatchResult[] }) => void
+    vi.mocked(api.batchModerate).mockImplementationOnce(
+        () =>
+            new Promise((resolve) => {
+                resolveHttp = resolve
+            }),
+    )
+    const removeSpy = vi.spyOn(window, 'removeEventListener')
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: async (fn) => {
+                await lock
+                return fn(new AbortController().signal)
+            },
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: () => undefined,
+            onCommit: () => undefined,
+        })
+        return null
+    }
+    try {
+        const view = render(<Host />)
+        await act(async () => {
+            queueApi.schedule({ items, batch: true, decision: 'approve' })
+        })
+        view.unmount()
+
+        // While still waiting for the session lock, neither listener has detached.
+        expect(removeSpy.mock.calls.filter(([type]) => type === 'pagehide')).toHaveLength(0)
+        expect(removeSpy.mock.calls.filter(([type]) => type === 'beforeunload')).toHaveLength(0)
+
+        // Release the lock so the final normal chunk dispatches, while its HTTP response stays pending.
+        await act(async () => {
+            releaseLock()
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        expect(api.batchModerate).toHaveBeenCalledTimes(1)
+        expect(removeSpy.mock.calls.filter(([type]) => type === 'pagehide')).toHaveLength(1)
+        expect(removeSpy.mock.calls.filter(([type]) => type === 'beforeunload')).toHaveLength(1)
+
+        // Resolving the HTTP response later must not detach a second time.
+        await act(async () => {
+            resolveHttp({
+                results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+            })
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        expect(removeSpy.mock.calls.filter(([type]) => type === 'pagehide')).toHaveLength(1)
+        expect(removeSpy.mock.calls.filter(([type]) => type === 'beforeunload')).toHaveLength(1)
+    } finally {
+        removeSpy.mockRestore()
+    }
 })

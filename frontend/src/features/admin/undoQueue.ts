@@ -89,6 +89,37 @@ export const KEEPALIVE_BYTE_BUDGET = 60_000
 
 const textEncoder = new TextEncoder()
 let inFlightKeepaliveBytes = 0
+const activeUnsentReporters = new Set<() => number>()
+
+function handleDocumentBeforeUnload(event: BeforeUnloadEvent) {
+    let totalUnsentBytes = 0
+    for (const report of activeUnsentReporters) {
+        totalUnsentBytes += report()
+    }
+    if (
+        totalUnsentBytes > 0 &&
+        inFlightKeepaliveBytes + totalUnsentBytes > KEEPALIVE_BYTE_BUDGET
+    ) {
+        event.preventDefault()
+        event.returnValue = ''
+    }
+}
+
+function registerUnsentReporter(report: () => number): () => void {
+    if (activeUnsentReporters.size === 0) {
+        window.addEventListener('beforeunload', handleDocumentBeforeUnload)
+    }
+    activeUnsentReporters.add(report)
+    let active = true
+    return () => {
+        if (!active) return
+        active = false
+        activeUnsentReporters.delete(report)
+        if (activeUnsentReporters.size === 0) {
+            window.removeEventListener('beforeunload', handleDocumentBeforeUnload)
+        }
+    }
+}
 
 function utf8Bytes(value: string): number {
     return textEncoder.encode(value).byteLength
@@ -163,6 +194,17 @@ function interpretSingleKeepalive(
     }
 }
 
+function unconfirmedBatchOutcome(chunk: ReviewItem[]): KeepaliveChunkOutcome {
+    return {
+        okItems: [],
+        failedItems: chunk,
+        conflictItems: [],
+        failures: [
+            'The outcome could not be confirmed. Refresh and inspect the item before trying again.',
+        ],
+    }
+}
+
 function interpretBatchKeepalive(
     chunk: ReviewItem[],
     result: KeepaliveFetchResult,
@@ -181,23 +223,23 @@ function interpretBatchKeepalive(
             failures: [moderationError(apiError)],
         }
     }
+    // Batch moderation always returns HTTP 200 with per-item outcomes in JSON `{ results: [...] }`.
+    // If the body stream failed, was empty, or did not match the schema, never fabricate success.
     const text = result.bodyText?.trim()
-    if (!text) {
-        return { okItems: chunk, failedItems: [], conflictItems: [], failures: [] }
-    }
+    if (!text) return unconfirmedBatchOutcome(chunk)
     try {
         const parsed = api.batchResultSchema.safeParse(JSON.parse(text))
-        if (!parsed.success) {
-            return { okItems: chunk, failedItems: [], conflictItems: [], failures: [] }
-        }
-        const okItems: ReviewItem[] = []
+        if (!parsed.success) return unconfirmedBatchOutcome(chunk)
+        const okKeys = new Set<string>()
+        const seenKeys = new Set<string>()
         const failedKeys = new Set<string>()
         const conflictKeys = new Set<string>()
         const failures: string[] = []
         for (const itemResult of parsed.data.results) {
             const key = `${itemResult.kind}-${itemResult.id}`
+            seenKeys.add(key)
             if (itemResult.ok) {
-                okItems.push(...chunk.filter((item) => item.key === key))
+                okKeys.add(key)
             } else {
                 if (itemResult.status === 409) conflictKeys.add(key)
                 failedKeys.add(key)
@@ -209,14 +251,21 @@ function interpretBatchKeepalive(
                 )
             }
         }
+        const okItems = chunk.filter((item) => okKeys.has(item.key) && !failedKeys.has(item.key))
+        const missingItems = chunk.filter((item) => !seenKeys.has(item.key))
+        if (missingItems.length) {
+            failures.push(
+                'The outcome could not be confirmed. Refresh and inspect the item before trying again.',
+            )
+        }
         return {
             okItems,
-            failedItems: chunk.filter((item) => failedKeys.has(item.key)),
+            failedItems: [...chunk.filter((item) => failedKeys.has(item.key)), ...missingItems],
             conflictItems: chunk.filter((item) => conflictKeys.has(item.key)),
             failures,
         }
     } catch {
-        return { okItems: chunk, failedItems: [], conflictItems: [], failures: [] }
+        return unconfirmedBatchOutcome(chunk)
     }
 }
 
@@ -326,6 +375,7 @@ function dispatchKeepalive(
             if (cursor < entry.items.length) {
                 unflushed.push({
                     ...entry,
+                    batch: entry.batch || cursor > 0,
                     status: 'pending',
                     items: entry.items.slice(cursor),
                 })
@@ -378,6 +428,7 @@ export function useUndoQueue({
     const timers = useRef(new Map<string, number>())
     const dispatchedCounts = useRef(new Map<string, number>())
     const keepaliveOutcomes = useRef(new Map<string, Promise<KeepaliveChunkOutcome>[]>())
+    const reconciledByKeepalive = useRef(new Set<string>())
     const detachListenersRef = useRef<(() => void) | null>(null)
     const counter = useRef(0)
     const runRef = useRef(run)
@@ -464,7 +515,12 @@ export function useUndoQueue({
                     merged.failures.push(...part.failures)
                 }
                 if (mountedRef.current) {
-                    if (meta.batch || merged.okItems.length + merged.failedItems.length > 1) {
+                    if (
+                        meta.batch ||
+                        merged.okItems.length + merged.failedItems.length > 1 ||
+                        meta.skipped > 0 ||
+                        meta.skippedUnverified > 0
+                    ) {
                         entries.current = [
                             ...entries.current.filter((item) => item.id !== meta.id),
                             {
@@ -493,6 +549,9 @@ export function useUndoQueue({
                                 summary: undefined,
                             },
                         ]
+                        bump()
+                    } else {
+                        entries.current = entries.current.filter((item) => item.id !== meta.id)
                         bump()
                     }
                 }
@@ -529,14 +588,15 @@ export function useUndoQueue({
                 entry.status = 'failed'
                 entry.error = moderationError(error)
                 bump()
-                if (error instanceof ApiError && error.status === 409 && onConflict) {
+                maybeDetachListeners()
+                if (error instanceof ApiError && error.status === 409 && onConflictRef.current) {
                     try {
-                        await onConflict(entry.items, true)
+                        await onConflictRef.current(entry.items, true)
                     } catch {
                         /* always restore even if the conflict refresh fails */
                     }
                 }
-                onRestore(entry.items)
+                onRestoreRef.current(entry.items)
             }
             if (entry.items.length === 1 && !entry.batch) {
                 dispatchedCounts.current.set(entry.id, 0)
@@ -548,6 +608,7 @@ export function useUndoQueue({
                             if (!currentItem) return Promise.resolve()
                             dispatchedItem = currentItem
                             dispatchedCounts.current.set(entry.id, 1)
+                            maybeDetachListeners()
                             return api.moderate(
                                 plural[currentItem.kind],
                                 currentItem.id,
@@ -564,22 +625,28 @@ export function useUndoQueue({
                         },
                         undefined,
                     )
-                    drop(entry.id)
-                    const priorKeepalive = keepaliveOutcomes.current.get(entry.id)
-                    if (priorKeepalive?.length) {
-                        keepaliveOutcomes.current.delete(entry.id)
-                        reconcileKeepaliveOnly(entry, priorKeepalive)
-                    } else if (dispatchedItem) {
-                        void onCommitRef.current([dispatchedItem])
+                    const alreadyReconciled = reconciledByKeepalive.current.delete(entry.id)
+                    if (!alreadyReconciled) {
+                        drop(entry.id)
+                        const priorKeepalive = keepaliveOutcomes.current.get(entry.id)
+                        if (priorKeepalive?.length) {
+                            keepaliveOutcomes.current.delete(entry.id)
+                            reconcileKeepaliveOnly(entry, priorKeepalive)
+                        } else if (dispatchedItem) {
+                            void onCommitRef.current([dispatchedItem])
+                        }
                     }
                 } catch (error) {
-                    const priorKeepalive = keepaliveOutcomes.current.get(entry.id)
-                    if (priorKeepalive?.length) {
-                        keepaliveOutcomes.current.delete(entry.id)
-                        reconcileKeepaliveOnly(entry, priorKeepalive)
+                    const alreadyReconciled = reconciledByKeepalive.current.delete(entry.id)
+                    if (!alreadyReconciled) {
+                        const priorKeepalive = keepaliveOutcomes.current.get(entry.id)
+                        if (priorKeepalive?.length) {
+                            keepaliveOutcomes.current.delete(entry.id)
+                            reconcileKeepaliveOnly(entry, priorKeepalive)
+                        }
+                        if (entry.items.length) await fail(error)
+                        else drop(entry.id)
                     }
-                    if (entry.items.length) await fail(error)
-                    else drop(entry.id)
                 } finally {
                     dispatchedCounts.current.delete(entry.id)
                     maybeDetachListeners()
@@ -606,6 +673,7 @@ export function useUndoQueue({
                                     chunk = entry.items.slice(offset, offset + 50)
                                     offset += chunk.length
                                     dispatchedCounts.current.set(entry.id, offset)
+                                    maybeDetachListeners()
                                     if (!chunk.length) return Promise.resolve({ results: [] })
                                     return api.batchModerate(
                                         chunk.map((item) => ({
@@ -630,6 +698,7 @@ export function useUndoQueue({
                                 chunk = entry.items.slice(offset)
                                 offset = entry.items.length
                                 dispatchedCounts.current.set(entry.id, offset)
+                                maybeDetachListeners()
                             }
                             if (!chunk.length) break
                             if (error instanceof ApiError && error.status === 409)
@@ -639,19 +708,17 @@ export function useUndoQueue({
                             continue
                         }
                         if (!chunk.length) break
+                        const okKeys = new Set<string>()
+                        const seenKeys = new Set<string>()
                         const failedKeys = new Set<string>()
                         const conflictKeys = new Set<string>()
                         for (const result of results) {
-                            if (result.ok)
-                                okItems.push(
-                                    ...chunk.filter(
-                                        (item) => item.key === `${result.kind}-${result.id}`,
-                                    ),
-                                )
+                            const key = `${result.kind}-${result.id}`
+                            seenKeys.add(key)
+                            if (result.ok) okKeys.add(key)
                             else {
-                                if (result.status === 409)
-                                    conflictKeys.add(`${result.kind}-${result.id}`)
-                                failedKeys.add(`${result.kind}-${result.id}`)
+                                if (result.status === 409) conflictKeys.add(key)
+                                failedKeys.add(key)
                                 failures.push(
                                     result.message ||
                                         moderationError(
@@ -660,13 +727,28 @@ export function useUndoQueue({
                                 )
                             }
                         }
+                        okItems.push(
+                            ...chunk.filter(
+                                (item) => okKeys.has(item.key) && !failedKeys.has(item.key),
+                            ),
+                        )
+                        const missingItems = chunk.filter((item) => !seenKeys.has(item.key))
+                        if (missingItems.length) {
+                            failures.push(
+                                'The outcome could not be confirmed. Refresh and inspect the item before trying again.',
+                            )
+                        }
                         conflictItems.push(...chunk.filter((item) => conflictKeys.has(item.key)))
-                        failedItems.push(...chunk.filter((item) => failedKeys.has(item.key)))
+                        failedItems.push(
+                            ...chunk.filter((item) => failedKeys.has(item.key)),
+                            ...missingItems,
+                        )
                     }
                 } finally {
                     dispatchedCounts.current.delete(entry.id)
                     maybeDetachListeners()
                 }
+                if (reconciledByKeepalive.current.delete(entry.id)) return
                 const priorKeepalive = keepaliveOutcomes.current.get(entry.id)
                 if (priorKeepalive?.length) {
                     keepaliveOutcomes.current.delete(entry.id)
@@ -791,6 +873,7 @@ export function useUndoQueue({
                     entry.items = entry.items.slice(0, dispatched)
                 }
                 bump()
+                maybeDetachListeners()
                 return
             }
             if (!leavingPage) {
@@ -815,6 +898,16 @@ export function useUndoQueue({
                 entry.items = remaining
                     ? [...entry.items.slice(0, dispatched), ...remaining.items]
                     : entry.items.slice(0, dispatched)
+                // If keepalive drained every item of a lock-waiting sending entry (0 dispatched
+                // normally and 0 remaining), reconcile immediately instead of blocking on the lock.
+                if (dispatched === 0 && !remaining) {
+                    const outcomes = keepaliveOutcomes.current.get(entry.id)
+                    if (outcomes?.length) {
+                        keepaliveOutcomes.current.delete(entry.id)
+                        reconciledByKeepalive.current.add(entry.id)
+                        reconcileKeepaliveOnly(entry, outcomes)
+                    }
+                }
             }
             const retainedPending = unflushed.filter((entry) => !sendingById.has(entry.id))
             const retainedPendingIds = new Set(retainedPending.map((entry) => entry.id))
@@ -849,8 +942,8 @@ export function useUndoQueue({
     useEffect(() => {
         mountedRef.current = true
         const hide = () => flush(true)
-        const beforeUnload = (event: BeforeUnloadEvent) => {
-            if (!isCurrentRef.current()) return
+        const reportUnsentBytes = () => {
+            if (!isCurrentRef.current()) return 0
             const unsent: QueueEntry[] = []
             for (const entry of entries.current) {
                 if (entry.status === 'pending') {
@@ -862,19 +955,13 @@ export function useUndoQueue({
                     }
                 }
             }
-            if (
-                unsent.length &&
-                inFlightKeepaliveBytes + pendingKeepaliveBytes(unsent) > KEEPALIVE_BYTE_BUDGET
-            ) {
-                event.preventDefault()
-                event.returnValue = ''
-            }
+            return unsent.length ? pendingKeepaliveBytes(unsent) : 0
         }
         window.addEventListener('pagehide', hide)
-        window.addEventListener('beforeunload', beforeUnload)
+        const unregisterBeforeUnload = registerUnsentReporter(reportUnsentBytes)
         detachListenersRef.current = () => {
             window.removeEventListener('pagehide', hide)
-            window.removeEventListener('beforeunload', beforeUnload)
+            unregisterBeforeUnload()
         }
         return () => {
             mountedRef.current = false
@@ -932,6 +1019,14 @@ export function useUndoQueue({
                             entry.items = [...alreadySent, ...keptUnsent]
                             entry.skippedUnverified += prunedCount
                             changed = true
+                            if (dispatched === 0 && keptUnsent.length === 0) {
+                                const priorKeepalive = keepaliveOutcomes.current.get(entry.id)
+                                if (priorKeepalive?.length) {
+                                    keepaliveOutcomes.current.delete(entry.id)
+                                    reconciledByKeepalive.current.add(entry.id)
+                                    reconcileKeepaliveOnly(entry, priorKeepalive)
+                                }
+                            }
                         }
                     }
                     nextEntries.push(entry)
@@ -954,11 +1049,18 @@ export function useUndoQueue({
                     const timer = timers.current.get(entry.id)
                     if (timer !== undefined) window.clearTimeout(timer)
                     timers.current.delete(entry.id)
+                    entry.skippedUnverified += entry.items.length
                     entry.items = []
                     changed = true
+                    const priorKeepalive = keepaliveOutcomes.current.get(entry.id)
+                    if (priorKeepalive?.length) {
+                        keepaliveOutcomes.current.delete(entry.id)
+                        reconcileKeepaliveOnly(entry, priorKeepalive)
+                    }
                 } else {
                     if (kept.length !== entry.items.length) {
                         entry.skippedUnverified += entry.items.length - kept.length
+                        entry.batch = true
                         entry.items = kept
                     }
                     nextEntries.push(entry)
@@ -971,7 +1073,7 @@ export function useUndoQueue({
             }
             if (restored.length) onRestoreRef.current(restored)
         },
-        [bump, maybeDetachListeners],
+        [bump, maybeDetachListeners, reconcileKeepaliveOnly],
     )
 
     return {
