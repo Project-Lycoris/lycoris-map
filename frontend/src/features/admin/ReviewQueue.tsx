@@ -307,15 +307,22 @@ export function ReviewQueue() {
                 return next
             })
             setSelected((previous) => {
-                // Only take over selection on explicit user undo or when nothing is selected;
-                // background failure/conflict restores must not remount an active detail form.
-                if (!options?.select && previous !== null) return previous
-                const first = items[0]
-                if (!first) return previous
-                const visibleInFilter =
-                    itemMatches(first, searchRef.current) &&
-                    (filterRef.current === 'all' || first.kind === filterRef.current)
-                return visibleInFilter ? first.key : previous
+                // Only take over selection on explicit user undo, or on desktop when nothing is
+                // selected (on narrow screens `null` means the reviewer is viewing the list pane).
+                if (!options?.select) {
+                    if (previous !== null) return previous
+                    const wide =
+                        typeof window.matchMedia === 'function'
+                            ? window.matchMedia('(min-width: 1024px)').matches
+                            : window.innerWidth >= 1024
+                    if (!wide) return previous
+                }
+                const firstVisible = items.find(
+                    (item) =>
+                        itemMatches(item, searchRef.current) &&
+                        (filterRef.current === 'all' || item.kind === filterRef.current),
+                )
+                return firstVisible ? firstVisible.key : previous
             })
         },
         [],

@@ -64,11 +64,13 @@ Korea stack or copy its historical database over new Shanghai writes.
 
 ### Pre-flight constraint audit before `--migrate` (migrations 0014–0022)
 
-Migration `0021` normalizes case for recognized values and repairs category arrays,
-and migration `0022` runs `VALIDATE CONSTRAINT` across six tables after `0021` has
-already committed. Before running `--migrate` against production, run the read-only
-pre-flight check below and confirm every query returns **zero rows** (if any unexpected
-value appears, inspect and clean it up before migrating):
+Migration `0021` normalizes case for recognized values and repairs category arrays
+(automatically repairing every row for `ck_map_markers_categories_bounds` and
+`ck_marker_edit_proposals_categories_bounds`, so those two constraints need no
+pre-flight check), and migration `0022` runs `VALIDATE CONSTRAINT` across six tables
+after `0021` has already committed. Before running `--migrate` against production,
+run the read-only pre-flight check below and confirm every query returns **zero rows**
+(if any unexpected value appears, inspect and clean it up before migrating):
 
 ```sql
 -- 1. users.role (allowed case-insensitively: USER, ADMIN)

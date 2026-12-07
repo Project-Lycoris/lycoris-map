@@ -1214,7 +1214,14 @@ it('disables Approve while saving and seeds the updated version from PATCH so im
         within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Confirm' }),
     )
     await waitFor(() => expect(api.editMarker).toHaveBeenCalledTimes(1))
-    // Approve must be disabled while the save is in flight.
+    // Approve must stay disabled while the save is in flight — even if the editor is closed via Cancel.
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+    fireEvent.click(
+        within(screen.getByRole('region', { name: 'Edit place content' })).getAllByRole('button', {
+            name: 'Cancel',
+        })[0]!,
+    )
+    expect(screen.queryByRole('region', { name: 'Edit place content' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
 
     // Save returns v8 while the background searchMarkers refetch is still pending.

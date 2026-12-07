@@ -62,6 +62,16 @@ export function AllPlaces() {
     } | null>(null)
     editSessionRef.current = editSession
     const [toggling, setToggling] = useState(false)
+    const [savingMarkers, setSavingMarkers] = useState<Map<number, number>>(() => new Map())
+    const changeSavingCount = useCallback((markerId: number, delta: 1 | -1) => {
+        setSavingMarkers((previous) => {
+            const next = new Map(previous)
+            const count = (next.get(markerId) ?? 0) + delta
+            if (count > 0) next.set(markerId, count)
+            else next.delete(markerId)
+            return next
+        })
+    }, [])
 
     const q = (params.get('q') ?? '').trim()
     const page = Math.max(0, Number(params.get('page') ?? '0') || 0)
@@ -431,6 +441,7 @@ export function AllPlaces() {
                             marker={selected}
                             rejecting={rejecting}
                             editSession={editSession}
+                            savingEdit={(savingMarkers.get(selected.id) ?? 0) > 0}
                             busy={work.busy || toggling}
                             versionConflicted={selectedVersionConflicted}
                             conflictedMarkerVersion={conflictedVersions.get(selected.id)}
@@ -441,6 +452,8 @@ export function AllPlaces() {
                             onVersionConflictSync={(version) =>
                                 recordConflictedVersionSync(selected.id, version)
                             }
+                            onSaveStart={(markerId) => changeSavingCount(markerId, 1)}
+                            onSaveEnd={(markerId) => changeSavingCount(markerId, -1)}
                             onReject={() => {
                                 if (!selectedVersionConflicted) {
                                     setEditSession(null)
@@ -550,11 +563,14 @@ function AllPlaceDetail({
     marker,
     rejecting,
     editSession,
+    savingEdit,
     busy,
     versionConflicted,
     conflictedMarkerVersion,
     isVersionConflicted,
     onVersionConflictSync,
+    onSaveStart,
+    onSaveEnd,
     onReject,
     onCancelReject,
     onRejectConfirm,
@@ -568,11 +584,14 @@ function AllPlaceDetail({
     marker: api.AdminMarker
     rejecting: boolean
     editSession: { id: number; markerId: number; baseVersion: number } | null
+    savingEdit: boolean
     busy: boolean
     versionConflicted: boolean
     conflictedMarkerVersion: number | undefined
     isVersionConflicted: (version: number) => boolean
     onVersionConflictSync: (version: number) => void
+    onSaveStart: (markerId: number) => void
+    onSaveEnd: (markerId: number) => void
     onReject: () => void
     onCancelReject: () => void
     onRejectConfirm: (reason: string, expectedVersion?: number) => void
@@ -586,7 +605,6 @@ function AllPlaceDetail({
     const ui = useAdminUi()
     const [confirmAction, setConfirmAction] = useState<'disable' | 'restore' | null>(null)
     const [error, setError] = useState('')
-    const [savingEdit, setSavingEdit] = useState(false)
     const editSessionIdRef = useRef<number | null>(editSession?.id ?? null)
     editSessionIdRef.current = editSession?.id ?? null
     useEffect(() => {
@@ -719,7 +737,8 @@ function AllPlaceDetail({
                     conflictedMarkerVersion={conflictedMarkerVersion}
                     isVersionConflicted={isVersionConflicted}
                     onConflictSync={onVersionConflictSync}
-                    onSavingChange={setSavingEdit}
+                    onSaveStart={() => onSaveStart(marker.id)}
+                    onSaveEnd={() => onSaveEnd(marker.id)}
                     close={() => onCloseEdit(marker.id, editSession.id)}
                     saved={(updated) => onSaved(marker.id, updated)}
                     onConflict={(message, baseVersion) => {
@@ -777,7 +796,8 @@ export function AllPlaceEditor({
     conflictedMarkerVersion,
     isVersionConflicted,
     onConflictSync,
-    onSavingChange,
+    onSaveStart,
+    onSaveEnd,
     close,
     saved,
     onConflict,
@@ -786,7 +806,8 @@ export function AllPlaceEditor({
     conflictedMarkerVersion?: number | undefined
     isVersionConflicted?: ((version: number) => boolean) | undefined
     onConflictSync?: ((baseVersion: number) => void) | undefined
-    onSavingChange?: ((saving: boolean) => void) | undefined
+    onSaveStart?: (() => void) | undefined
+    onSaveEnd?: (() => void) | undefined
     close: () => void
     saved?: (updated?: Marker) => void
     onConflict?: (message: string, baseVersion: number) => void
@@ -802,12 +823,10 @@ export function AllPlaceEditor({
     isVersionConflictedRef.current = isVersionConflicted
     const onConflictSyncRef = useRef(onConflictSync)
     onConflictSyncRef.current = onConflictSync
-    const onSavingChangeRef = useRef(onSavingChange)
-    onSavingChangeRef.current = onSavingChange
-    useEffect(() => {
-        onSavingChangeRef.current?.(saving)
-    }, [saving])
-    useEffect(() => () => onSavingChangeRef.current?.(false), [])
+    const onSaveStartRef = useRef(onSaveStart)
+    onSaveStartRef.current = onSaveStart
+    const onSaveEndRef = useRef(onSaveEnd)
+    onSaveEndRef.current = onSaveEnd
     const baseConflicted =
         conflictedMarkerVersion !== undefined && baseVersion <= conflictedMarkerVersion
     useEffect(() => {
@@ -863,6 +882,7 @@ export function AllPlaceEditor({
                                 if (baseConflicted || isVersionConflictedRef.current?.(baseVersion))
                                     return
                                 setSaving(true)
+                                onSaveStartRef.current?.()
                                 let abortedByConflict = false
                                 work.run((signal) => {
                                     // Recheck the synchronous conflict ref after acquiring the
@@ -907,7 +927,10 @@ export function AllPlaceEditor({
                                         }
                                         setError(moderationError(reason))
                                     })
-                                    .finally(() => setSaving(false))
+                                    .finally(() => {
+                                        setSaving(false)
+                                        onSaveEndRef.current?.()
+                                    })
                             }}
                         >
                             {ui.message('Confirm')}
