@@ -962,3 +962,47 @@ it('does not close marker B Reject draft when an in-flight Edit save for marker 
     expect(screen.getByRole('region', { name: 'Reject reason' })).toBeInTheDocument()
     expect(screen.getByLabelText('Reason (optional)')).toHaveValue('Wrong pin for B')
 })
+
+it('does not close a reopened marker A editor or discard its draft when an earlier save for marker A resolves', async () => {
+    const markerA = adminMarker({
+        id: 13,
+        title: 'Reopened Marker A',
+        version: 1,
+        reviewStatus: 'PENDING',
+    })
+    vi.mocked(api.searchMarkers).mockResolvedValue(page([markerA]))
+    let resolveFirstSave!: (value: api.AdminMarker) => void
+    vi.mocked(api.editMarker).mockImplementationOnce(
+        () =>
+            new Promise((resolve) => {
+                resolveFirstSave = resolve
+            }),
+    )
+    mount('/admin/all?markerId=13')
+    await screen.findByRole('heading', { name: 'Reopened Marker A' })
+
+    // Open Edit session #1 and submit Save -> Confirm.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Confirm' }),
+    )
+    await waitFor(() => expect(api.editMarker).toHaveBeenCalledTimes(1))
+
+    // Switch to Reject, then reopen Edit (session #2) and type a brand-new draft before save #1 finishes.
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    const editor = screen.getByRole('region', { name: 'Edit place content' })
+    const titleInput = within(editor).getByLabelText(/Title/i)
+    fireEvent.change(titleInput, { target: { value: 'Fresh draft title' } })
+
+    // When save #1 completes, editor session #2 and its typed draft must remain open and intact.
+    await act(async () => {
+        resolveFirstSave({ ...markerA, version: 2 })
+        await Promise.resolve()
+    })
+    expect(screen.getByRole('region', { name: 'Edit place content' })).toBeInTheDocument()
+    expect(within(screen.getByRole('region', { name: 'Edit place content' })).getByLabelText(/Title/i)).toHaveValue(
+        'Fresh draft title',
+    )
+})

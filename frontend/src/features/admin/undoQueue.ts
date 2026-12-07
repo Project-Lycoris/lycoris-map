@@ -87,6 +87,14 @@ function batchBody(entry: QueueEntry, items: ReviewItem[]) {
  */
 export const KEEPALIVE_BYTE_BUDGET = 60_000
 
+/**
+ * Maximum time a surviving page waits for a keepalive response and body stream
+ * before aborting, releasing the shared byte budget, and reporting an unconfirmed
+ * outcome. When a tab actually unloads, JS timers stop firing and the browser
+ * completes the keepalive request natively.
+ */
+export const KEEPALIVE_RESPONSE_TIMEOUT_MS = 15_000
+
 const textEncoder = new TextEncoder()
 let inFlightKeepaliveBytes = 0
 const activeUnsentReporters = new Set<() => number>()
@@ -138,22 +146,51 @@ type KeepaliveDispatch = {
     outcome: Promise<KeepaliveChunkOutcome>
 }
 
-async function readBodyToCompletion(response: Response): Promise<string | undefined> {
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+        signal.addEventListener('abort', onAbort, { once: true })
+        promise.then(
+            (value) => {
+                signal.removeEventListener('abort', onAbort)
+                resolve(value)
+            },
+            (error) => {
+                signal.removeEventListener('abort', onAbort)
+                reject(error)
+            },
+        )
+    })
+}
+
+async function readBodyToCompletion(
+    response: Response,
+    signal: AbortSignal,
+): Promise<{ ok: true; text: string } | { ok: false }> {
     try {
-        return await response.text()
+        const text = await raceAbort(Promise.resolve(response.text()), signal)
+        return { ok: true, text }
     } catch {
-        return undefined
+        try {
+            void response.body?.cancel?.().catch(() => undefined)
+        } catch {
+            /* ignore stream cancel failure */
+        }
+        return { ok: false }
     }
 }
 
 /**
  * Dispatches a keepalive fetch and holds `inFlightKeepaliveBytes` through response
  * body completion (matching Fetch Standard `#fetch-finale`), never releasing on
- * headers alone.
+ * headers alone. Bounds surviving-page waits with `KEEPALIVE_RESPONSE_TIMEOUT_MS`
+ * so a stalled response cannot lock the shared byte budget indefinitely.
  */
 type KeepaliveFetchResult = {
     response?: Response | undefined
     bodyText?: string | undefined
+    bodyComplete: boolean
     error?: unknown
 }
 
@@ -163,14 +200,23 @@ function dispatchKeepaliveFetch(
     size: number,
 ): Promise<KeepaliveFetchResult> {
     inFlightKeepaliveBytes += size
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), KEEPALIVE_RESPONSE_TIMEOUT_MS)
     return (async (): Promise<KeepaliveFetchResult> => {
         try {
-            const response = await fetch(url, init)
-            const bodyText = response ? await readBodyToCompletion(response) : undefined
-            return { response, bodyText }
+            const response = await raceAbort(
+                Promise.resolve(fetch(url, { ...init, signal: controller.signal })),
+                controller.signal,
+            )
+            if (!response) return { bodyComplete: false }
+            const body = await readBodyToCompletion(response, controller.signal)
+            return body.ok
+                ? { response, bodyText: body.text, bodyComplete: true }
+                : { response, bodyComplete: false }
         } catch (error) {
-            return { error }
+            return { bodyComplete: false, error }
         } finally {
+            window.clearTimeout(timer)
             inFlightKeepaliveBytes = Math.max(0, inFlightKeepaliveBytes - size)
         }
     })()
@@ -181,7 +227,17 @@ function interpretSingleKeepalive(
     result: KeepaliveFetchResult,
 ): KeepaliveChunkOutcome {
     if (result.response?.ok) {
-        return { okItems: items, failedItems: [], conflictItems: [], failures: [] }
+        if (result.bodyComplete) {
+            return { okItems: items, failedItems: [], conflictItems: [], failures: [] }
+        }
+        return {
+            okItems: [],
+            failedItems: items,
+            conflictItems: [],
+            failures: [
+                'The outcome could not be confirmed. Refresh and inspect the item before trying again.',
+            ],
+        }
     }
     const apiError = result.response
         ? new ApiError(result.response.status, result.bodyText || `HTTP ${result.response.status}`)
@@ -224,12 +280,14 @@ function interpretBatchKeepalive(
         }
     }
     // Batch moderation always returns HTTP 200 with per-item outcomes in JSON `{ results: [...] }`.
-    // If the body stream failed, was empty, or did not match the schema, never fabricate success.
+    // If the body stream failed, timed out, was empty, or did not match the schema, never fabricate success.
+    if (!result.bodyComplete) return unconfirmedBatchOutcome(chunk)
     const text = result.bodyText?.trim()
     if (!text) return unconfirmedBatchOutcome(chunk)
     try {
         const parsed = api.batchResultSchema.safeParse(JSON.parse(text))
         if (!parsed.success) return unconfirmedBatchOutcome(chunk)
+        const chunkKeys = new Set(chunk.map((item) => item.key))
         const okKeys = new Set<string>()
         const seenKeys = new Set<string>()
         const failedKeys = new Set<string>()
@@ -237,18 +295,21 @@ function interpretBatchKeepalive(
         const failures: string[] = []
         for (const itemResult of parsed.data.results) {
             const key = `${itemResult.kind}-${itemResult.id}`
+            if (!chunkKeys.has(key)) continue
             seenKeys.add(key)
             if (itemResult.ok) {
                 okKeys.add(key)
             } else {
                 if (itemResult.status === 409) conflictKeys.add(key)
-                failedKeys.add(key)
-                failures.push(
-                    itemResult.message ||
-                        moderationError(
-                            new ApiError(itemResult.status ?? 0, itemResult.message ?? ''),
-                        ),
-                )
+                if (!failedKeys.has(key)) {
+                    failedKeys.add(key)
+                    failures.push(
+                        itemResult.message ||
+                            moderationError(
+                                new ApiError(itemResult.status ?? 0, itemResult.message ?? ''),
+                            ),
+                    )
+                }
             }
         }
         const okItems = chunk.filter((item) => okKeys.has(item.key) && !failedKeys.has(item.key))
@@ -470,6 +531,14 @@ export function useUndoQueue({
 
     const applyOutcomeCallbacks = useCallback(
         async (outcome: KeepaliveChunkOutcome) => {
+            const conflictKeys = new Set(outcome.conflictItems.map((item) => item.key))
+            const nonConflictFailed = outcome.failedItems.filter(
+                (item) => !conflictKeys.has(item.key),
+            )
+            const conflictFailed = outcome.failedItems.filter((item) => conflictKeys.has(item.key))
+            // Restore ordinary (non-conflict) failures immediately so they never stay hidden
+            // behind an unrelated refresh or session lock; keep waiting for refresh only on conflicts.
+            if (nonConflictFailed.length) onRestoreRef.current(nonConflictFailed)
             if (outcome.okItems.length) {
                 if (outcome.conflictItems.length && onConflictRef.current) {
                     try {
@@ -481,18 +550,18 @@ export function useUndoQueue({
                 try {
                     await onCommitRef.current(outcome.okItems)
                 } catch {
-                    /* always restore failed items even if refresh fails */
+                    /* always restore conflicted items even if refresh fails */
                 }
-                if (outcome.failedItems.length) onRestoreRef.current(outcome.failedItems)
+                if (conflictFailed.length) onRestoreRef.current(conflictFailed)
             } else if (outcome.conflictItems.length && onConflictRef.current) {
                 try {
                     await onConflictRef.current(outcome.conflictItems, true)
                 } catch {
-                    /* always restore failed items even if conflict refresh fails */
+                    /* always restore conflicted items even if conflict refresh fails */
                 }
-                if (outcome.failedItems.length) onRestoreRef.current(outcome.failedItems)
-            } else if (outcome.failedItems.length) {
-                onRestoreRef.current(outcome.failedItems)
+                if (conflictFailed.length) onRestoreRef.current(conflictFailed)
+            } else if (conflictFailed.length) {
+                onRestoreRef.current(conflictFailed)
             }
         },
         [],
@@ -514,7 +583,7 @@ export function useUndoQueue({
                     merged.conflictItems.push(...part.conflictItems)
                     merged.failures.push(...part.failures)
                 }
-                if (mountedRef.current) {
+                if (mountedRef.current && isCurrentRef.current()) {
                     if (
                         meta.batch ||
                         merged.okItems.length + merged.failedItems.length > 1 ||
@@ -545,7 +614,8 @@ export function useUndoQueue({
                                 ...meta,
                                 items: merged.failedItems,
                                 status: 'failed',
-                                error: merged.failures[0] ?? 'The request failed. Refresh and try again.',
+                                error:
+                                    merged.failures[0] ?? 'The request failed. Refresh and try again.',
                                 summary: undefined,
                             },
                         ]
@@ -708,23 +778,30 @@ export function useUndoQueue({
                             continue
                         }
                         if (!chunk.length) break
+                        const chunkKeys = new Set(chunk.map((item) => item.key))
                         const okKeys = new Set<string>()
                         const seenKeys = new Set<string>()
                         const failedKeys = new Set<string>()
                         const conflictKeys = new Set<string>()
                         for (const result of results) {
                             const key = `${result.kind}-${result.id}`
+                            if (!chunkKeys.has(key)) continue
                             seenKeys.add(key)
                             if (result.ok) okKeys.add(key)
                             else {
                                 if (result.status === 409) conflictKeys.add(key)
-                                failedKeys.add(key)
-                                failures.push(
-                                    result.message ||
-                                        moderationError(
-                                            new ApiError(result.status ?? 0, result.message ?? ''),
-                                        ),
-                                )
+                                if (!failedKeys.has(key)) {
+                                    failedKeys.add(key)
+                                    failures.push(
+                                        result.message ||
+                                            moderationError(
+                                                new ApiError(
+                                                    result.status ?? 0,
+                                                    result.message ?? '',
+                                                ),
+                                            ),
+                                    )
+                                }
                             }
                         }
                         okItems.push(
@@ -869,8 +946,23 @@ export function useUndoQueue({
             if (!isCurrentRef.current()) {
                 const pendingSet = new Set(pending)
                 entries.current = entries.current.filter((entry) => !pendingSet.has(entry))
+                for (const entry of pending) {
+                    const outcomes = keepaliveOutcomes.current.get(entry.id)
+                    if (outcomes?.length) {
+                        keepaliveOutcomes.current.delete(entry.id)
+                        reconcileKeepaliveOnly(entry, outcomes)
+                    }
+                }
                 for (const { entry, dispatched } of sendingSlices) {
                     entry.items = entry.items.slice(0, dispatched)
+                    if (dispatched === 0) {
+                        const outcomes = keepaliveOutcomes.current.get(entry.id)
+                        if (outcomes?.length) {
+                            keepaliveOutcomes.current.delete(entry.id)
+                            reconciledByKeepalive.current.add(entry.id)
+                            reconcileKeepaliveOnly(entry, outcomes)
+                        }
+                    }
                 }
                 bump()
                 maybeDetachListeners()
@@ -1016,6 +1108,8 @@ export function useUndoQueue({
                             }
                         }
                         if (prunedCount > 0) {
+                            const prevSkippedUnverified = entry.skippedUnverified
+                            const originalLength = entry.items.length
                             entry.items = [...alreadySent, ...keptUnsent]
                             entry.skippedUnverified += prunedCount
                             changed = true
@@ -1025,7 +1119,30 @@ export function useUndoQueue({
                                     keepaliveOutcomes.current.delete(entry.id)
                                     reconciledByKeepalive.current.add(entry.id)
                                     reconcileKeepaliveOnly(entry, priorKeepalive)
+                                    nextEntries.push(entry)
+                                    continue
                                 }
+                                reconciledByKeepalive.current.add(entry.id)
+                                if (
+                                    entry.batch ||
+                                    entry.skipped > 0 ||
+                                    prevSkippedUnverified > 0 ||
+                                    originalLength > 1
+                                ) {
+                                    nextEntries.push({
+                                        ...entry,
+                                        status: 'done',
+                                        error: undefined,
+                                        summary: {
+                                            ok: 0,
+                                            failed: 0,
+                                            failures: [],
+                                            skipped: entry.skipped,
+                                            skippedUnverified: entry.skippedUnverified,
+                                        },
+                                    })
+                                }
+                                continue
                             }
                         }
                     }
@@ -1049,13 +1166,33 @@ export function useUndoQueue({
                     const timer = timers.current.get(entry.id)
                     if (timer !== undefined) window.clearTimeout(timer)
                     timers.current.delete(entry.id)
-                    entry.skippedUnverified += entry.items.length
+                    const prevSkippedUnverified = entry.skippedUnverified
+                    const originalLength = entry.items.length
+                    entry.skippedUnverified += originalLength
                     entry.items = []
                     changed = true
                     const priorKeepalive = keepaliveOutcomes.current.get(entry.id)
                     if (priorKeepalive?.length) {
                         keepaliveOutcomes.current.delete(entry.id)
                         reconcileKeepaliveOnly(entry, priorKeepalive)
+                    } else if (
+                        entry.batch ||
+                        entry.skipped > 0 ||
+                        prevSkippedUnverified > 0 ||
+                        originalLength > 1
+                    ) {
+                        nextEntries.push({
+                            ...entry,
+                            status: 'done',
+                            error: undefined,
+                            summary: {
+                                ok: 0,
+                                failed: 0,
+                                failures: [],
+                                skipped: entry.skipped,
+                                skippedUnverified: entry.skippedUnverified,
+                            },
+                        })
                     }
                 } else {
                     if (kept.length !== entry.items.length) {

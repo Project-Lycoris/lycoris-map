@@ -48,7 +48,10 @@ export function AllPlaces() {
     const [search, setSearch] = useState(() => params.get('q') ?? params.get('markerId') ?? '')
     const [removed, setRemoved] = useState<Set<number>>(() => new Set())
     const [rejecting, setRejecting] = useState(false)
-    const [editing, setEditing] = useState(false)
+    const [editSession, setEditSession] = useState<number | null>(null)
+    const editSessionSeq = useRef(0)
+    const editSessionRef = useRef<number | null>(null)
+    editSessionRef.current = editSession
     const [toggling, setToggling] = useState(false)
 
     const q = (params.get('q') ?? '').trim()
@@ -131,6 +134,8 @@ export function AllPlaces() {
     )
     const selectedIdRef = useRef<number | null>(selectedId)
     selectedIdRef.current = selectedId
+    const selectedVersionRef = useRef<number | null>(selected?.version ?? null)
+    selectedVersionRef.current = selected?.version ?? null
     const cancelConflictedRef = useRef<
         ((predicate: (item: ReviewItem, decision: 'approve' | 'reject') => boolean) => void) | null
     >(null)
@@ -179,8 +184,14 @@ export function AllPlaces() {
                     const maxVersion = batchMaxVersions.get(queued.marker.id)
                     return maxVersion !== undefined && queued.marker.version <= maxVersion
                 })
-                if (selectedIdRef.current !== null && batchMaxVersions.has(selectedIdRef.current)) {
-                    setEditing(false)
+                if (
+                    selectedIdRef.current !== null &&
+                    batchMaxVersions.has(selectedIdRef.current) &&
+                    (selectedVersionRef.current === null ||
+                        selectedVersionRef.current <=
+                            (batchMaxVersions.get(selectedIdRef.current) ?? -Infinity))
+                ) {
+                    setEditSession(null)
                     setRejecting(false)
                 }
             }
@@ -230,11 +241,11 @@ export function AllPlaces() {
         setRemoved((previous) => new Set([...previous, marker.id]))
         undo.schedule({ items: [markerItem(versioned)], decision, reason })
         setRejecting(false)
-        setEditing(false)
+        setEditSession(null)
     }
 
     useEffect(() => {
-        setEditing(false)
+        setEditSession(null)
         setRejecting(false)
     }, [selectedId])
 
@@ -391,13 +402,13 @@ export function AllPlaces() {
                             key={selected.id}
                             marker={selected}
                             rejecting={rejecting}
-                            editing={editing}
+                            editSession={editSession}
                             busy={work.busy || toggling}
                             versionConflicted={selectedVersionConflicted}
                             conflictedMarkerVersion={conflictedVersions.get(selected.id)}
                             onReject={() => {
                                 if (!selectedVersionConflicted) {
-                                    setEditing(false)
+                                    setEditSession(null)
                                     setRejecting(true)
                                 }
                             }}
@@ -408,12 +419,18 @@ export function AllPlaces() {
                             onApprove={() => decide(selected, 'approve')}
                             onEdit={() => {
                                 if (!selectedVersionConflicted && !selected.deactivated) {
+                                    const nextSession = ++editSessionSeq.current
                                     setRejecting(false)
-                                    setEditing(true)
+                                    setEditSession(nextSession)
                                 }
                             }}
-                            onCloseEdit={(markerId) => {
-                                if (selectedIdRef.current === markerId) setEditing(false)
+                            onCloseEdit={(markerId, sessionId) => {
+                                if (
+                                    selectedIdRef.current === markerId &&
+                                    editSessionRef.current === sessionId
+                                ) {
+                                    setEditSession(null)
+                                }
                             }}
                             onSaved={(markerId) => {
                                 if (selectedIdRef.current === markerId) setRejecting(false)
@@ -466,7 +483,7 @@ function MarkerStatus({ marker }: { marker: api.AdminMarker }) {
 function AllPlaceDetail({
     marker,
     rejecting,
-    editing,
+    editSession,
     busy,
     versionConflicted,
     conflictedMarkerVersion,
@@ -482,7 +499,7 @@ function AllPlaceDetail({
 }: {
     marker: api.AdminMarker
     rejecting: boolean
-    editing: boolean
+    editSession: number | null
     busy: boolean
     versionConflicted: boolean
     conflictedMarkerVersion: number | undefined
@@ -491,7 +508,7 @@ function AllPlaceDetail({
     onRejectConfirm: (reason: string, expectedVersion?: number) => void
     onApprove: () => void
     onEdit: () => void
-    onCloseEdit: (markerId: number) => void
+    onCloseEdit: (markerId: number, sessionId: number) => void
     onSaved: (markerId: number) => void
     onEditConflict: (marker: api.AdminMarker) => void
     onToggleActive: (marker: api.AdminMarker, action: 'disable' | 'restore') => Promise<unknown>
@@ -622,10 +639,11 @@ function AllPlaceDetail({
                     submit={onRejectConfirm}
                 />
             )}
-            {editing && !versionConflicted && !marker.deactivated && (
+            {editSession !== null && !versionConflicted && !marker.deactivated && (
                 <AllPlaceEditor
+                    key={editSession}
                     marker={marker}
-                    close={() => onCloseEdit(marker.id)}
+                    close={() => onCloseEdit(marker.id, editSession)}
                     saved={() => onSaved(marker.id)}
                     onConflict={(message, baseVersion) => {
                         setConfirmAction(null)

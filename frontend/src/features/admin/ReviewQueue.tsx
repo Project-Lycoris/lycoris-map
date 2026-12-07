@@ -85,9 +85,11 @@ export function ReviewQueue() {
                     item.kind === 'edit' &&
                     !isEditProposalPermanentlyStale(item.edit) &&
                     (item.edit.baseMarkerVersion != null ||
-                        item.edit.baseContentCurrent != null),
+                        item.edit.baseContentCurrent != null ||
+                        item.key === selected ||
+                        checked.has(item.key)),
             ),
-        [all],
+        [all, selected, checked],
     )
     const baselineQueries = useQueries({
         queries: editBaselines.map((item) => ({

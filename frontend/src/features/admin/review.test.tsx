@@ -21,7 +21,11 @@ import type { Marker } from '@/shared/api/markers'
 import { syntheticPlace } from '@/features/dev/placeFixtures'
 import * as api from './api'
 import { markerItem, type ReviewItem } from './reviewModel'
-import { KEEPALIVE_BYTE_BUDGET, useUndoQueue } from './undoQueue'
+import {
+    KEEPALIVE_BYTE_BUDGET,
+    KEEPALIVE_RESPONSE_TIMEOUT_MS,
+    useUndoQueue,
+} from './undoQueue'
 import * as privatePlaces from '@/shared/api/privatePlaces'
 import AdminPage from './AdminPage'
 
@@ -2729,5 +2733,381 @@ it('detaches unmounted pagehide and beforeunload listeners as soon as the final 
         expect(removeSpy.mock.calls.filter(([type]) => type === 'beforeunload')).toHaveLength(1)
     } finally {
         removeSpy.mockRestore()
+    }
+})
+
+it('immediately restores non-conflict failed items in a mixed keepalive batch while onCommit refresh waits behind the session lock', async () => {
+    const items: ReviewItem[] = [
+        markerItem(pendingMarker({ id: 1, title: 'Mixed ok', version: 3 })),
+        markerItem(pendingMarker({ id: 2, title: 'Mixed 503', version: 3 })),
+    ]
+    const fetcher = vi.fn().mockResolvedValueOnce(
+        new Response(
+            JSON.stringify({
+                results: [
+                    { id: 1, kind: 'marker', ok: true },
+                    { id: 2, kind: 'marker', ok: false, status: 503, message: 'unavailable' },
+                ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    let releaseCommitRefresh!: () => void
+    const restored: number[] = []
+    const committed: number[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: (list) => restored.push(...list.map((item) => item.id)),
+            onCommit: (list) => {
+                committed.push(...list.map((item) => item.id))
+                return new Promise<void>((resolve) => {
+                    releaseCommitRefresh = resolve
+                })
+            },
+        })
+        return null
+    }
+    try {
+        render(<Host />)
+        await act(async () => {
+            queueApi.schedule({ items, batch: true, decision: 'approve' })
+        })
+        await act(async () => {
+            window.dispatchEvent(new Event('pagehide'))
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        await waitFor(() => expect(queueApi.entries[0]?.status).toBe('done'))
+        expect(queueApi.entries[0]?.summary?.ok).toBe(1)
+        expect(queueApi.entries[0]?.summary?.failed).toBe(1)
+        // Item 2 (ordinary 503) is restored immediately even though onCommit refresh is still blocked.
+        expect(restored).toEqual([2])
+        expect(committed).toEqual([1])
+
+        await act(async () => {
+            releaseCommitRefresh()
+            await Promise.resolve()
+        })
+    } finally {
+        vi.unstubAllGlobals()
+    }
+})
+
+it('aborts a stalled keepalive body stream after timeout, releases the shared byte budget, and reports an unconfirmed outcome', async () => {
+    vi.useFakeTimers()
+    const fortyFive: ReviewItem[] = Array.from({ length: 45 }, (_, index) =>
+        markerItem(
+            pendingMarker({
+                id: index + 1,
+                title: `Stalled body ${index + 1}`,
+                version: 7,
+            }),
+        ),
+    )
+    const followUp: ReviewItem[] = [
+        markerItem(pendingMarker({ id: 99, title: 'After release', version: 7 })),
+    ]
+    const longChineseReason = '不'.repeat(414)
+    const cancelSpy = vi.fn().mockResolvedValue(undefined)
+    const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce({
+            ok: true,
+            status: 200,
+            body: { cancel: cancelSpy },
+            text: () => new Promise<string>(() => {}),
+        })
+        .mockImplementation(async (_url: string, init: RequestInit) => {
+            const sent = JSON.parse(String(init.body)).items as api.BatchRequestItem[]
+            return new Response(
+                JSON.stringify({
+                    results: sent.map(({ id, kind }) => ({ id, kind, ok: true })),
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )
+        })
+    vi.stubGlobal('fetch', fetcher)
+    const committed: number[] = []
+    const restored: number[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: (list) => restored.push(...list.map((item) => item.id)),
+            onCommit: (list) => {
+                committed.push(...list.map((item) => item.id))
+            },
+        })
+        return null
+    }
+    try {
+        render(<Host />)
+        await act(async () => {
+            queueApi.schedule({
+                items: fortyFive,
+                batch: true,
+                decision: 'reject',
+                reason: longChineseReason,
+            })
+        })
+        await act(async () => {
+            window.dispatchEvent(new Event('pagehide'))
+            await Promise.resolve()
+        })
+        expect(fetcher).toHaveBeenCalledTimes(1)
+
+        // Advance to 1s before timeout, then schedule followUp (~1.5 KB) so its 5s undo window
+        // stays open across the keepalive timeout. Combined (~60.3 KB) exceeds the 60 KB budget.
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(KEEPALIVE_RESPONSE_TIMEOUT_MS - 1000)
+        })
+        await act(async () => {
+            queueApi.schedule({
+                items: followUp,
+                batch: true,
+                decision: 'reject',
+                reason: longChineseReason,
+            })
+        })
+        const beforeTimeoutUnload = new Event('beforeunload', { cancelable: true })
+        window.dispatchEvent(beforeTimeoutUnload)
+        expect(beforeTimeoutUnload.defaultPrevented).toBe(true)
+
+        // Advancing the final 1s past KEEPALIVE_RESPONSE_TIMEOUT_MS aborts the stalled read,
+        // releases bytes, and reports an unconfirmed failure for the 45 items.
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(1000)
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        expect(cancelSpy).toHaveBeenCalledTimes(1)
+        expect(committed).toEqual([])
+        expect(restored).toHaveLength(45)
+        const stalledSummary = queueApi.entries.find((e) => e.status === 'done')?.summary
+        expect(stalledSummary?.ok).toBe(0)
+        expect(stalledSummary?.failed).toBe(45)
+
+        // Shared byte budget is released: a fresh pagehide can now flush followUp cleanly.
+        await act(async () => {
+            window.dispatchEvent(new Event('pagehide'))
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        expect(fetcher).toHaveBeenCalledTimes(2)
+        expect(committed).toEqual([99])
+    } finally {
+        vi.useRealTimers()
+        vi.unstubAllGlobals()
+    }
+})
+
+it('blocks the A keyboard shortcut and bulk approval for a legacy edit whose underlying marker is REJECTED', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits).mockResolvedValue([
+        // Legacy edit with omitted baseMarkerVersion and baseContentCurrent.
+        editProposal({ id: 66, markerId: 606, markerTitle: 'Rejected legacy place' }),
+    ])
+    vi.mocked(privatePlaces.readAccountPlace).mockResolvedValue(
+        syntheticPlace({
+            id: 606,
+            title: 'Rejected legacy place',
+            version: 3,
+            reviewStatus: 'REJECTED',
+        }),
+    )
+    mount('/admin?item=edit-66')
+    await screen.findByRole('heading', { name: 'Rejected legacy place' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled())
+
+    // Pressing A must NOT schedule approval for the disabled legacy edit.
+    fireEvent.keyDown(window, { key: 'a' })
+    expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
+    expect(api.moderate).not.toHaveBeenCalled()
+})
+
+it('still reconciles already-confirmed partial keepalive outcomes when an account change discards the unsent remainder', async () => {
+    const fortySix: ReviewItem[] = Array.from({ length: 46 }, (_, index) =>
+        markerItem(
+            pendingMarker({
+                id: index + 1,
+                title: `Switch account ${index + 1}`,
+                version: 7,
+            }),
+        ),
+    )
+    const longChineseReason = '不'.repeat(414)
+    const fetcher = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+        const items = JSON.parse(String(init.body)).items as api.BatchRequestItem[]
+        return new Response(
+            JSON.stringify({
+                results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+    })
+    vi.stubGlobal('fetch', fetcher)
+    let isCurrent = true
+    const committed: number[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => isCurrent,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: () => undefined,
+            onCommit: (items) => {
+                committed.push(...items.map((item) => item.id))
+            },
+        })
+        return null
+    }
+    try {
+        const view = render(<Host />)
+        await act(async () => {
+            queueApi.schedule({
+                items: fortySix,
+                batch: true,
+                decision: 'reject',
+                reason: longChineseReason,
+            })
+        })
+        await act(async () => {
+            window.dispatchEvent(new Event('pagehide'))
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        const retainedCount = queueApi.entries[0]?.items.length ?? 0
+        expect(retainedCount).toBeGreaterThan(0)
+        const keepaliveSentCount = 46 - retainedCount
+
+        // Account changes before unmount: unsent remainder must be discarded, while confirmed
+        // keepalive writes still invoke onCommit so public caches invalidate.
+        isCurrent = false
+        view.unmount()
+        await waitFor(() => expect(committed).toHaveLength(keepaliveSentCount))
+        expect(api.batchModerate).not.toHaveBeenCalled()
+    } finally {
+        vi.unstubAllGlobals()
+    }
+})
+
+it('preserves skipped and skippedUnverified summary counts when cancelConflicted prunes the last eligible item of a pending batch', async () => {
+    const item = markerItem(pendingMarker({ id: 50, title: 'Last eligible', version: 2 }))
+    const restored: number[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: (list) => restored.push(...list.map((entry) => entry.id)),
+            onCommit: () => undefined,
+        })
+        return null
+    }
+    render(<Host />)
+    await act(async () => {
+        queueApi.schedule({ items: [item], batch: true, decision: 'approve', skipped: 1 })
+    })
+    await act(async () => {
+        queueApi.cancelConflicted((queued) => queued.id === 50)
+    })
+    expect(restored).toEqual([50])
+    expect(queueApi.entries).toHaveLength(1)
+    expect(queueApi.entries[0]?.status).toBe('done')
+    expect(queueApi.entries[0]?.summary).toEqual({
+        ok: 0,
+        failed: 0,
+        failures: [],
+        skipped: 1,
+        skippedUnverified: 1,
+    })
+})
+
+it('ignores unrelated response item IDs in both keepalive and normal batch moderation responses', async () => {
+    const items: ReviewItem[] = [
+        markerItem(pendingMarker({ id: 1, title: 'Requested 1', version: 3 })),
+        markerItem(pendingMarker({ id: 2, title: 'Requested 2', version: 3 })),
+    ]
+    const payload = {
+        results: [
+            { id: 1, kind: 'marker' as const, ok: true },
+            { id: 2, kind: 'marker' as const, ok: true },
+            {
+                id: 999,
+                kind: 'marker' as const,
+                ok: false,
+                status: 500,
+                message: 'unrelated server item',
+            },
+        ],
+    }
+    vi.mocked(api.batchModerate).mockResolvedValueOnce(payload)
+    const fetcher = vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        }),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: () => undefined,
+            onCommit: () => undefined,
+        })
+        return null
+    }
+    try {
+        render(<Host />)
+        // Normal batch path
+        await act(async () => {
+            queueApi.schedule({ items, batch: true, decision: 'approve' })
+            queueApi.flush(false)
+        })
+        await waitFor(() => expect(queueApi.entries[0]?.status).toBe('done'))
+        expect(queueApi.entries[0]?.summary).toEqual({
+            ok: 2,
+            failed: 0,
+            failures: [],
+            skipped: 0,
+            skippedUnverified: 0,
+        })
+
+        // Keepalive batch path
+        await act(async () => {
+            queueApi.schedule({ items, batch: true, decision: 'approve' })
+        })
+        await act(async () => {
+            window.dispatchEvent(new Event('pagehide'))
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        await waitFor(() => expect(queueApi.entries).toHaveLength(2))
+        await waitFor(() => expect(queueApi.entries[1]?.status).toBe('done'))
+        expect(queueApi.entries[1]?.summary).toEqual({
+            ok: 2,
+            failed: 0,
+            failures: [],
+            skipped: 0,
+            skippedUnverified: 0,
+        })
+    } finally {
+        vi.unstubAllGlobals()
     }
 })
