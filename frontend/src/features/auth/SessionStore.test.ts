@@ -271,3 +271,35 @@ it('keeps an acknowledged recovery successful when later session reads are unava
     expect(store.getSnapshot().busy).toBe(false)
     expect(client.getQueryData(privateKeys.favorites(scope))).toBeUndefined()
 })
+
+it('marks session expired when /me returns 401 for an authenticated user, but not on explicit logout', async () => {
+    const store = new SessionStore(new QueryClient())
+    await store.refresh()
+    const scope = store.getSnapshot().scope!
+    expect(store.getSnapshot().expired).toBe(false)
+
+    // Real mid-session expiry path: /me returns 401 inside runPrivate preflight.
+    vi.mocked(api.fetchMe).mockRejectedValueOnce(new ApiError(401, 'Expired'))
+    await expect(store.runPrivate(scope, async () => 'ok')).rejects.toMatchObject({
+        name: 'AbortError',
+    })
+    expect(store.getSnapshot().status).toBe('anonymous')
+    expect(store.getSnapshot().expired).toBe(true)
+
+    // Re-authenticate, then verify refresh() also flags expiry on 401.
+    server = account('A')
+    vi.mocked(api.fetchMe).mockResolvedValueOnce(server)
+    await store.refresh()
+    expect(store.getSnapshot().expired).toBe(false)
+    vi.mocked(api.fetchMe).mockRejectedValueOnce(new ApiError(401, 'Expired'))
+    await store.refresh()
+    expect(store.getSnapshot().status).toBe('anonymous')
+    expect(store.getSnapshot().expired).toBe(true)
+
+    // Explicit logout must not set expired = true.
+    vi.mocked(api.fetchMe).mockResolvedValueOnce(server)
+    await store.refresh()
+    await store.logout()
+    expect(store.getSnapshot().status).toBe('anonymous')
+    expect(store.getSnapshot().expired).toBe(false)
+})

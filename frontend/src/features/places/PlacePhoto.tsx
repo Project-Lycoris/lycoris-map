@@ -6,6 +6,7 @@ type Props = {
     className: string
     loading?: 'eager' | 'lazy'
     variant?: 'thumb' | 'detail'
+    alt?: string | undefined
 }
 
 export function PlacePhoto(props: Props) {
@@ -13,7 +14,7 @@ export function PlacePhoto(props: Props) {
     return <Photo key={`${props.src}:${props.variant ?? 'detail'}`} {...props} />
 }
 
-function Photo({ src, className, loading = 'eager', variant = 'detail' }: Props) {
+function Photo({ src, className, loading = 'eager', variant = 'detail', alt }: Props) {
     const image = useRef<HTMLImageElement>(null)
     const [state, setState] = useState<'loading' | 'loaded' | 'failed'>('loading')
     const [original, setOriginal] = useState(false)
@@ -35,15 +36,20 @@ function Photo({ src, className, loading = 'eager', variant = 'detail' }: Props)
     }, [url])
 
     if (state === 'failed') return null
+    const decorative = !alt
 
     return (
-        <div className={`${className} place-photo-frame`} data-state={state} aria-hidden="true">
+        <div
+            className={`${className} place-photo-frame`}
+            data-state={state}
+            aria-hidden={decorative ? 'true' : undefined}
+        >
             <div className="place-photo-content">
                 <img
                     ref={image}
                     key={url}
                     src={url}
-                    alt=""
+                    alt={alt ?? ''}
                     loading={loading}
                     decoding="async"
                     onLoad={() => setState('loaded')}

@@ -1,20 +1,17 @@
-/* Navigation app chooser: reuses the settings popover surface and tokens. */
+/* Navigation app chooser: shares popover surface and WCAG contrast tokens. */
 .navigation-chooser {
-    z-index: 30;
-    min-width: 200px;
-    max-width: calc(100vw - 22px);
-    border: 1px solid #00000014;
+    z-index: var(--z-popover);
+    min-width: 210px;
+    max-width: calc(100vw - 24px);
+    border: 1px solid var(--ui-border-subtle);
     border-radius: 16px;
     padding: 6px;
-    background: #f9f9fbf2;
-    -webkit-backdrop-filter: blur(24px) saturate(150%);
-    backdrop-filter: blur(24px) saturate(150%);
-    box-shadow:
-        0 12px 32px #00000024,
-        0 2px 6px #0000000d,
-        inset 0 1px 0 #ffffffb3;
-    color: #1c1c1e;
-    font: 400 15px/20px var(--ui-font-body);
+    background: var(--ui-popover-surface);
+    -webkit-backdrop-filter: var(--ui-backdrop-blur);
+    backdrop-filter: var(--ui-backdrop-blur);
+    box-shadow: var(--ui-shadow-md);
+    color: var(--ui-text-primary);
+    font: 400 0.9375rem/1.33 var(--ui-font-body);
     outline: none;
     transform-origin: var(--radix-popover-content-transform-origin);
     animation: settings-popover-in 120ms ease-out;
@@ -23,20 +20,20 @@
     display: flex;
     align-items: center;
     min-height: 44px;
-    padding: 11px;
+    padding: 10px 14px;
     border-radius: 10px;
-    color: var(--ui-brand-deep);
-    font: 400 16px/22px var(--ui-font-body);
+    color: var(--ui-text-primary);
+    font: 500 0.9375rem/1.47 var(--ui-font-body);
     text-decoration: none;
     overflow-wrap: anywhere;
 }
 .navigation-chooser .navigation-option:focus-visible {
-    outline: 2px solid #007aff;
+    outline: 3px solid var(--ui-focus-ring);
     outline-offset: -2px;
 }
 @media (hover: hover) {
     .navigation-chooser .navigation-option:hover {
-        background: #0000000d;
+        background: var(--ui-card-hover);
     }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -46,8 +43,13 @@
 }
 @media (prefers-reduced-transparency: reduce) {
     .navigation-chooser {
-        background: #f9f9fb;
+        background: var(--ui-card-surface);
         -webkit-backdrop-filter: none;
         backdrop-filter: none;
+    }
+}
+@media (forced-colors: active) {
+    .navigation-chooser {
+        border: 1px solid CanvasText;
     }
 }

@@ -18,6 +18,8 @@ import type { MapFocus, MapView } from '@/features/map/viewport'
 import { viewportWindow, type ViewportWindow } from '@/features/map/viewportWindow'
 import { usePreferences } from '@/features/preferences/PreferencesProvider'
 import { useLocationFix } from '@/features/map/useLocationFix'
+import { distanceMeters } from './model'
+import { openingStatus, useOpeningClock } from './openingStatus'
 
 function useDebounced<T>(value: T, delay: number): T {
     const [settled, setSettled] = useState(value)
@@ -85,8 +87,35 @@ export function usePlaceBrowse(
         located: boolean
     } | null>(null)
     const [clusterIds, setClusterIds] = useState<readonly number[] | null>(null)
+    const [categoryFilters, setCategoryFilters] = useState<readonly MarkerCategory[]>([])
+    const [openNowOnly, setOpenNowOnly] = useState(false)
+    const [filterEvent, setFilterEvent] = useState<{
+        id: number
+        kind: 'filter' | 'clear'
+    } | null>(null)
+    const clockNow = useOpeningClock(openNowOnly)
     const term = search.trim()
     const query = useDebounced(term, 300)
+    const toggleCategoryFilter = useCallback((category: MarkerCategory) => {
+        setClusterIds(null)
+        setCategoryFilters((current) =>
+            current.includes(category)
+                ? current.filter((item) => item !== category)
+                : [...current, category],
+        )
+        setFilterEvent((previous) => ({ id: (previous?.id ?? 0) + 1, kind: 'filter' }))
+    }, [])
+    const toggleOpenNow = useCallback(() => {
+        setClusterIds(null)
+        setOpenNowOnly((current) => !current)
+        setFilterEvent((previous) => ({ id: (previous?.id ?? 0) + 1, kind: 'filter' }))
+    }, [])
+    const clearFilters = useCallback(() => {
+        setCategoryFilters([])
+        setOpenNowOnly(false)
+        setFilterEvent((previous) => ({ id: (previous?.id ?? 0) + 1, kind: 'clear' }))
+    }, [])
+    const hasActiveFilters = categoryFilters.length > 0 || openNowOnly
     const [focus, setFocus] = useState<MapFocus | null>(null)
     const focusSequence = useRef(0)
     const focusPoint = useCallback(
@@ -128,6 +157,17 @@ export function usePlaceBrowse(
         setClusterIds(null)
         setNearby({ point, category, located: location.position !== null })
     }
+    const refreshNearbyHere = useCallback(() => {
+        if (!nearby || !view?.center) return
+        setClusterIds(null)
+        setNearby({ point: view.center, category: nearby.category, located: false })
+    }, [nearby, view?.center])
+    const canSearchNearbyHere = Boolean(
+        nearby &&
+        view?.center &&
+        distanceMeters(view.center, nearby.point) > Math.max(150, preferences.radius * 0.25),
+    )
+    const sortedCategoryFilters = useMemo(() => [...categoryFilters].sort(), [categoryFilters])
     const mapQuery = useQuery<Marker[]>({
         ...readOptions,
         queryKey: [
@@ -136,6 +176,7 @@ export function usePlaceBrowse(
             language,
             viewport?.scale ?? null,
             viewport?.bounds ?? null,
+            ...sortedCategoryFilters,
         ],
         enabled: viewport !== null,
         // Keep existing pins during a region update, but never show an old
@@ -145,7 +186,11 @@ export function usePlaceBrowse(
         queryFn: async ({ signal }) => {
             const batches = await Promise.all(
                 viewport!.bounds.map((bounds) =>
-                    reads.readViewport({ ...bounds, categories: [] }, language, signal),
+                    reads.readViewport(
+                        { ...bounds, categories: [...categoryFilters] },
+                        language,
+                        signal,
+                    ),
                 ),
             )
             return [...new Map(batches.flat().map((marker) => [marker.id, marker])).values()]
@@ -240,15 +285,40 @@ export function usePlaceBrowse(
         !term && !nearby && lastMapData.current?.language === language
             ? lastMapData.current.markers
             : undefined
-    const allResults: readonly Marker[] = useMemo(
-        () =>
-            debouncing
-                ? []
-                : (activeQuery.data ?? fallback ?? []).filter(
-                      (marker) => !(unavailable && String(marker.id) === id),
-                  ),
-        [debouncing, activeQuery.data, fallback, unavailable, id],
-    )
+    const allResults: readonly Marker[] = useMemo(() => {
+        if (debouncing) return []
+        const raw = (activeQuery.data ?? fallback ?? []).filter(
+            (marker) => !(unavailable && String(marker.id) === id),
+        )
+        if (!categoryFilters.length && !openNowOnly) return raw
+        const filtered = raw.filter((marker) => {
+            if (categoryFilters.length) {
+                const cats = marker.categories?.length ? marker.categories : [marker.category]
+                if (!cats.some((cat) => categoryFilters.includes(cat))) return false
+            }
+            if (openNowOnly) {
+                // Exclude only confirmed-closed places so facilities with free-text
+                // hours notes or missing timezone metadata never vanish falsely.
+                if (openingStatus(marker, clockNow) === 'closed') return false
+            }
+            return true
+        })
+        if (!openNowOnly) return filtered
+        const rank = (marker: Marker) => {
+            const status = openingStatus(marker, clockNow)
+            return status === 'open' || status === 'closing-soon' ? 0 : 1
+        }
+        return [...filtered].sort((a, b) => rank(a) - rank(b))
+    }, [
+        debouncing,
+        activeQuery.data,
+        fallback,
+        unavailable,
+        id,
+        categoryFilters,
+        openNowOnly,
+        clockNow,
+    ])
     const results = useMemo(() => {
         if (!clusterIds) return allResults
         const ids = new Set(clusterIds)
@@ -293,6 +363,16 @@ export function usePlaceBrowse(
         mode,
         nearby: nearby ? { ...nearby, radius: preferences.radius } : null,
         chooseCategory,
+        refreshNearbyHere,
+        canSearchNearbyHere,
+        categoryFilters,
+        openNowOnly,
+        hasActiveFilters,
+        filterEvent,
+        isPlaceholder: activeQuery.isPlaceholderData,
+        toggleCategoryFilter,
+        toggleOpenNow,
+        clearFilters,
         results,
         markers: results,
         state,

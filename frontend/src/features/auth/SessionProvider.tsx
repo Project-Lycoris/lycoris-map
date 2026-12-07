@@ -26,6 +26,7 @@ const anonymous = {
     status: 'anonymous' as const,
     busy: false,
     error: null,
+    expired: false,
 }
 const emptySubscribe = () => () => undefined
 const emptySnapshot = () => anonymous

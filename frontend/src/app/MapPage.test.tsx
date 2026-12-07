@@ -102,14 +102,14 @@ it.each([
 ])('preserves phone input and IME composition when expanding %s from %s', async (url, snap) => {
     app(url, true)
     expect(document.getElementById('map-shell')).toHaveAttribute('data-snap', snap)
-    const input = screen.getByRole('textbox', { name: 'Search Positions' })
+    const input = screen.getByRole('textbox', { name: 'Search places, stations, malls…' })
     act(() => input.focus())
     fireEvent.compositionStart(input)
     fireEvent.change(input, { target: { value: '医' } })
     await waitFor(() =>
         expect(document.getElementById('map-shell')).toHaveAttribute('data-snap', 'full'),
     )
-    expect(screen.getByRole('textbox', { name: 'Search Positions' })).toBe(input)
+    expect(screen.getByRole('textbox', { name: 'Search places, stations, malls…' })).toBe(input)
     expect(input).toHaveFocus()
     fireEvent.change(input, { target: { value: '医院' } })
     fireEvent.compositionEnd(input)
@@ -129,7 +129,9 @@ it('opens the Nearby list from the phone radar and dismisses a direct search wit
     localStorage.clear()
     app('/search?q=place&lang=en', true)
     await screen.findByRole('list', { name: 'Search Results' })
-    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Search Positions' }), { key: 'Escape' })
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Search places, stations, malls…' }), {
+        key: 'Escape',
+    })
     await waitFor(() =>
         expect(document.getElementById('map-shell')).toHaveAttribute('data-snap', 'collapsed'),
     )
@@ -443,7 +445,7 @@ it('uses a saved range and radar category while the category cards remain explic
 it.each([
     ['Choose Language English', 'Languages'],
     ['Searching Range 1km', 'Range'],
-    ['Searching Type Toilet', 'Category'],
+    ['Searching Type Accessible Toilets', 'Category'],
     ['Map Source OSM', 'Map Source'],
     ['About Lycoris Maps', 'About'],
 ])('closes the phone %s option and restores the main menu', async (option, title) => {
@@ -612,7 +614,9 @@ it.each([
         )
         expect(screen.getByTestId('route').textContent).toBe(expectedRoute)
         expect(document.getElementById('map-shell')).toHaveAttribute('data-snap', snap)
-        expect(screen.getByRole('textbox', { name: 'Search Positions' })).toBeInTheDocument()
+        expect(
+            screen.getByRole('textbox', { name: 'Search places, stations, malls…' }),
+        ).toBeInTheDocument()
         expect(screen.getByRole('button', { name: opener })).toHaveFocus()
         expect(container.querySelector('.leaflet-container')).toBe(map)
         expect(
@@ -632,7 +636,9 @@ it('closes a directly opened Nearby by dragging, without leaving the app', async
     )
     expect(document.getElementById('map-shell')).toHaveAttribute('data-panel', 'initial')
     expect(document.getElementById('map-shell')).toHaveAttribute('data-snap', 'collapsed')
-    expect(screen.getByRole('textbox', { name: 'Search Positions' })).toBeInTheDocument()
+    expect(
+        screen.getByRole('textbox', { name: 'Search places, stations, malls…' }),
+    ).toBeInTheDocument()
     expect(screen.getByTestId('route')).toHaveTextContent('#retained')
     expect(container.querySelector('.leaflet-container')).toBe(map)
 })
@@ -738,7 +744,7 @@ it.each(['Half', 'Full'])(
         }
         vi.stubGlobal('SpeechRecognition', MapSpeech)
         const { fetcher } = app(`/?lang=en&snap=${snap.toLowerCase()}`, true)
-        const input = screen.getByRole('textbox', { name: 'Search Positions' })
+        const input = screen.getByRole('textbox', { name: 'Search places, stations, malls…' })
         expect(document.getElementById('map-shell')).toHaveAttribute(
             'data-snap',
             snap.toLowerCase(),
@@ -755,7 +761,7 @@ it.each(['Half', 'Full'])(
         expect(screen.getByRole('button', { name: 'Stop voice search' })).toBeInTheDocument()
         expect(screen.getByText('Waiting for microphone access…')).toBeInTheDocument()
         // The field itself is the same node, so recording cannot be cancelled by a remount.
-        expect(screen.getByRole('textbox', { name: 'Search Positions' })).toBe(input)
+        expect(screen.getByRole('textbox', { name: 'Search places, stations, malls…' })).toBe(input)
         // No recognised text means no search request yet.
         expect(
             fetcher.mock.calls.filter(([call]) => String(call).includes('/api/markers/search'))
@@ -806,14 +812,16 @@ it('keeps recognised phone voice text out of the search until the user stops', (
     expect(interimSearches()).toBe(before)
     // Tapping Stop commits the complete text and runs the search once.
     fireEvent.click(screen.getByRole('button', { name: 'Stop voice search' }))
-    expect(screen.getByRole('textbox', { name: 'Search Positions' })).toHaveValue('synthetic')
+    expect(screen.getByRole('textbox', { name: 'Search places, stations, malls…' })).toHaveValue(
+        'synthetic',
+    )
     return waitFor(() => expect(interimSearches()).toBeGreaterThan(before))
 })
 
-it('renders the half-menu Nursing card on two lines with no leading space', () => {
+it('renders the half-menu Nursing card cleanly without leading space', () => {
     const { container } = app('/?lang=en&snap=half', true)
     const card = container.querySelector('#mobile-nearby-nursing')!
-    expect(card.querySelector('.card-title')!.textContent).toBe('Nursing\nRooms')
+    expect(card.querySelector('.card-title')!.textContent).toBe('Nursing Rooms')
 })
 
 it('replaces the desktop nearby cards with the voice body while listening', () => {
@@ -841,14 +849,14 @@ it('replaces the desktop nearby cards with the voice body while listening', () =
     vi.stubGlobal('SpeechRecognition', DesktopSpeech)
     const { container } = app('/?panel=search&lang=en')
     expect(screen.getByRole('button', { name: 'Nursing Rooms' })).toBeInTheDocument()
-    const input = screen.getByRole('textbox', { name: 'Lycoris Maps' })
+    const input = screen.getByRole('textbox', { name: 'Search places, stations, malls…' })
     fireEvent.click(screen.getByRole('button', { name: 'Start voice search' }))
     // The body replaces the cards instead of covering them.
     expect(screen.getByRole('group', { name: 'Voice search' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Nursing Rooms' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Stop voice search' })).toBeInTheDocument()
     // The desktop field is still the same node, so recording is not cancelled.
-    expect(screen.getByRole('textbox', { name: 'Lycoris Maps' })).toBe(input)
+    expect(screen.getByRole('textbox', { name: 'Search places, stations, malls…' })).toBe(input)
     expect(container.querySelector('.desktop-panel .voice-search-body')).not.toBeNull()
 })
 
