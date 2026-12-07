@@ -4,6 +4,9 @@ const MEDIA_PATH = /^\/uploads\/(avatars|markers)\/[A-Za-z0-9_.-]+\.(?:jpe?g|png
 const MEDIA_KEY = /^media\/v1\/([a-f0-9]{64})\.(jpg|png|webp|gif)$/
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024
 const OSM_TILE = /^\/tiles\/osm\/(0|[1-9]\d?)\/(0|[1-9]\d*)\/(0|[1-9]\d*)\.png$/
+const APPLE_APP_ID = /^[A-Z0-9]{10}\.[A-Za-z0-9.-]+$/
+const ANDROID_PACKAGE_NAME = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/
+const ANDROID_SHA256_FINGERPRINT = /^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/i
 const ALLOWED_TILE_HOSTS = new Set([
     'lycoris-map.com',
     'www.lycoris-map.com',
@@ -300,9 +303,88 @@ async function controlledImage(request, env, context) {
     return response
 }
 
+function parseCsvList(raw) {
+    if (typeof raw !== 'string') return []
+    return raw
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean)
+}
+
+function appAssociationResponse(request, pathname, env) {
+    if (!['GET', 'HEAD'].includes(request.method)) {
+        return new Response(null, {
+            status: 405,
+            headers: {
+                Allow: 'GET, HEAD',
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+            },
+        })
+    }
+    let payload = null
+    if (pathname === '/.well-known/apple-app-site-association') {
+        const appIDs = parseCsvList(env?.IOS_APP_IDS).filter((id) => APPLE_APP_ID.test(id))
+        if (appIDs.length > 0) {
+            payload = {
+                applinks: {
+                    details: [
+                        {
+                            appIDs,
+                            components: [
+                                { '/': '/maps', '?': { markerId: '?*' } },
+                                { '/': '/maps/', '?': { markerId: '?*' } },
+                            ],
+                        },
+                    ],
+                },
+            }
+        }
+    } else if (pathname === '/.well-known/assetlinks.json') {
+        const fingerprints = parseCsvList(env?.ANDROID_SHA256_CERT_FINGERPRINTS)
+            .filter((fp) => ANDROID_SHA256_FINGERPRINT.test(fp))
+            .map((fp) => fp.toUpperCase())
+        const pkg = (env?.ANDROID_PACKAGE_NAME || 'com.lycoris.maps').trim()
+        if (fingerprints.length > 0 && ANDROID_PACKAGE_NAME.test(pkg)) {
+            payload = [
+                {
+                    relation: ['delegate_permission/common.handle_all_urls'],
+                    target: {
+                        namespace: 'android_app',
+                        package_name: pkg,
+                        sha256_cert_fingerprints: fingerprints,
+                    },
+                },
+            ]
+        }
+    }
+    if (!payload) {
+        return new Response(null, {
+            status: 404,
+            headers: {
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+            },
+        })
+    }
+    const body = JSON.stringify(payload)
+    const headers = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'public, max-age=3600',
+        'X-Content-Type-Options': 'nosniff',
+    }
+    return new Response(request.method === 'HEAD' ? null : body, { status: 200, headers })
+}
+
 export default {
     async fetch(request, env, context) {
         const incoming = new URL(request.url)
+        if (
+            incoming.pathname === '/.well-known/apple-app-site-association' ||
+            incoming.pathname === '/.well-known/assetlinks.json'
+        ) {
+            return appAssociationResponse(request, incoming.pathname, env)
+        }
         if (incoming.pathname === '/tiles/osm' || incoming.pathname.startsWith('/tiles/osm/'))
             return osmTile(request)
         if (incoming.pathname.startsWith('/__lycoris_media_cache/'))

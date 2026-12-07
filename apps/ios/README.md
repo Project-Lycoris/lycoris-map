@@ -1,6 +1,6 @@
 # Lycoris for iOS
 
-Native SwiftUI and MapKit app for iPhone and iPad. The deployment target is iOS 26; Swift 6 mode and complete concurrency checking are enabled. There are no external package dependencies.
+Native SwiftUI and MapKit app for iPhone and iPad. The deployment target is iOS 18 (with Liquid Glass on iOS 26+ and system material fallbacks on iOS 18–25); Swift 6 mode and complete concurrency checking are enabled. There are no external package dependencies.
 
 ## Build and run
 

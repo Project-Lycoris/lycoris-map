@@ -58,6 +58,38 @@ data class Marker(
 data class MarkerPhoto(val id: Long, val url: String, val sortOrder: Long)
 
 @Serializable
+data class Submission(
+    val kind: String,
+    val id: Long,
+    val markerId: Long? = null,
+    val markerTitle: String,
+    val status: String,
+    val reviewNote: String? = null,
+    val createdAt: String,
+    val reviewedAt: String? = null,
+    val imageUrl: String? = null,
+) {
+    val stableKey: String get() = "$kind-$id"
+}
+
+object SubmissionReason {
+    private val zhShortcuts = mapOf(
+        "Information is inaccurate" to "信息不准确",
+        "Duplicate place" to "重复点位",
+        "Wrong location" to "位置错误",
+        "Inappropriate photo" to "照片不合适",
+        "Unrelated to accessibility or friendly facilities" to "与无障碍/友善设施无关",
+        "Proposal is out of date; ask the contributor to resubmit from the latest content" to "提案已过期，请按最新内容重新提交",
+    )
+
+    fun localized(note: String, chinese: Boolean): String = note
+        .split(" · ")
+        .map(String::trim)
+        .filter(String::isNotEmpty)
+        .joinToString(" · ") { part -> if (chinese) zhShortcuts[part] ?: part else part }
+}
+
+@Serializable
 data class User(
     val publicId: String,
     val username: String? = null,

@@ -3,6 +3,7 @@ import SwiftUI
 struct PlaceDetailView: View {
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+  @Environment(\.lycorisAppLanguage) private var appLanguage
   @Environment(\.lycorisMetadataNow) private var metadataNow
   let place: PlacePresentation
   let bottomInset: CGFloat
@@ -11,6 +12,9 @@ struct PlaceDetailView: View {
   var onShare: () -> Void = {}
   var onNavigate: () -> Void = {}
   var onEdit: () -> Void = {}
+  var canDelete = false
+  var deleteBusy = false
+  var onDelete: (() -> Void)? = nil
   var isBookmarked = false
   var bookmarkBusy = false
   var onBookmark: (() -> Void)? = nil
@@ -22,6 +26,9 @@ struct PlaceDetailView: View {
   var onContentHeight: (CGFloat) -> Void = { _ in }
   let onUnavailableAction: () -> Void
   @State private var photoIndex = 0
+  @State private var copiedCoordinates = false
+  @State private var copyToken: UUID?
+  @State private var confirmsDelete = false
   @AccessibilityFocusState private var titleFocused: Bool
   @ScaledMetric(relativeTo: .body) private var buttonHeight: CGFloat = 48
 
@@ -42,19 +49,21 @@ struct PlaceDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityIdentifier("place.title")
             .accessibilityAddTraits(.isHeader).accessibilityFocused($titleFocused)
-          Button(action: onEdit) {
-            // Template rendering follows the label's primary foreground so the
-            // black SVG stays visible in dark mode.
-            Image("PlaceEdit").renderingMode(.template).resizable().frame(width: 20, height: 20)
-              .foregroundStyle(.primary)
-              .frame(width: 44, height: 44, alignment: .trailing)
-              .contentShape(Rectangle())
+          if !hasHardFailure {
+            Button(action: onEdit) {
+              // Template rendering follows the label's primary foreground so the
+              // black SVG stays visible in dark mode.
+              Image("PlaceEdit").renderingMode(.template).resizable().frame(width: 20, height: 20)
+                .foregroundStyle(.primary)
+                .frame(width: 44, height: 44, alignment: .trailing)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).accessibilityLabel("Edit place")
+            .accessibilityIdentifier("place.edit")
           }
-          .buttonStyle(.plain).accessibilityLabel("Edit place")
-          .accessibilityIdentifier("place.edit")
         }
 
-        if !hasFailed, place.venue != nil || placeClosingSoon {
+        if !hasHardFailure, place.venue != nil || placeClosingSoon {
           let tagLayout =
             dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 11))
@@ -65,7 +74,7 @@ struct PlaceDetailView: View {
           }
         }
 
-        if !hasFailed, place.categories.count > 1 {
+        if !hasHardFailure, !place.categories.isEmpty {
           ViewThatFits(in: .horizontal) {
             HStack { facilityTags }
             VStack(alignment: .leading) { facilityTags }
@@ -74,7 +83,7 @@ struct PlaceDetailView: View {
         if state == .loading || hasFailed {
           PlaceLoadStatus(state: state, spacing: 11, horizontalInset: 0, retry: onRetry)
         }
-        if !hasFailed {
+        if !hasHardFailure {
           let metadataLayout =
             dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 11))
@@ -87,6 +96,49 @@ struct PlaceDetailView: View {
 
           if let reference = place.distanceReference {
             Text(reference).font(.caption).foregroundStyle(.secondary)
+          }
+          if let updated = place.formattedUpdatedDate(language: appLanguage) {
+            Text(
+              String(
+                format: String(appLocalized: "Updated %@", language: appLanguage),
+                updated)
+            )
+            .font(.caption).foregroundStyle(.secondary)
+            .accessibilityIdentifier("place.updated")
+          }
+          if place.point != nil {
+            Button {
+              let coords = String(format: "%.6f, %.6f", place.latitude, place.longitude)
+              UIPasteboard.general.string = coords
+              copiedCoordinates = true
+              copyToken = UUID()
+              AccessibilityNotification.Announcement(
+                String(appLocalized: "Coordinates copied", language: appLanguage)
+              ).post()
+            } label: {
+              HStack(spacing: 6) {
+                Image(systemName: copiedCoordinates ? "checkmark" : "doc.on.doc")
+                Text(
+                  copiedCoordinates
+                    ? String(appLocalized: "Coordinates copied", language: appLanguage)
+                    : String(format: "%.5f, %.5f", place.latitude, place.longitude)
+                )
+              }
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .frame(minHeight: 44, alignment: .leading)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+              String(appLocalized: "Copy coordinates", language: appLanguage)
+            )
+            .accessibilityValue(
+              copiedCoordinates
+                ? String(appLocalized: "Coordinates copied", language: appLanguage)
+                : String(format: "%.5f, %.5f", place.latitude, place.longitude)
+            )
+            .accessibilityIdentifier("place.copy-coordinates")
           }
           if let note = place.openingHoursNote, !note.isEmpty {
             Text(note).font(.subheadline).fixedSize(horizontal: false, vertical: true)
@@ -122,12 +174,12 @@ struct PlaceDetailView: View {
             actionLabel(
               "Share", image: "PlaceShare", size: 20, identifier: "place.share", action: onShare
             )
-            .buttonStyle(.glass)
+            .lycorisGlassButtonStyle()
             actionLabel(
               "Navigate", image: "PlaceNavigate", size: 24, identifier: "place.navigate",
               action: onNavigate
             )
-            .buttonStyle(.glassProminent)
+            .lycorisGlassButtonStyle(prominent: true)
             Button(action: onBookmark ?? onUnavailableAction) {
               Group {
                 if isBookmarked {
@@ -148,6 +200,25 @@ struct PlaceDetailView: View {
             )
             .accessibilityIdentifier("place.bookmark").disabled(bookmarkBusy)
           }
+          if canDelete, let onDelete {
+            Button(role: .destructive) {
+              confirmsDelete = true
+            } label: {
+              Label("Delete place", systemImage: "trash")
+                .font(.subheadline.weight(.medium))
+                .frame(maxWidth: .infinity, minHeight: 40)
+            }
+            .buttonStyle(.bordered)
+            .disabled(deleteBusy)
+            .accessibilityIdentifier("place.delete")
+            .confirmationDialog("Delete this place?", isPresented: $confirmsDelete, titleVisibility: .visible)
+            {
+              Button("Delete place", role: .destructive, action: onDelete)
+              Button("Cancel", role: .cancel) {}
+            } message: {
+              Text("This removes the place from public listings and your places list.")
+            }
+          }
         }
       }
       .padding(.horizontal, 11)
@@ -165,13 +236,30 @@ struct PlaceDetailView: View {
     .task(id: place.id) {
       titleFocused = true
       photoIndex = 0
+      copiedCoordinates = false
+      copyToken = nil
+      confirmsDelete = false
+    }
+    .task(id: copyToken) {
+      guard copyToken != nil else { return }
+      try? await Task.sleep(for: .seconds(2))
+      guard !Task.isCancelled else { return }
+      copiedCoordinates = false
+    }
+    .onChange(of: place.imageURLs.count) { _, count in
+      if count == 0 {
+        photoIndex = 0
+      } else if photoIndex >= count {
+        photoIndex = count - 1
+      }
     }
   }
 
   private var galleryPlace: PlacePresentation {
     var value = place
     if !place.imageURLs.isEmpty {
-      value.imageURL = place.imageURLs[min(photoIndex, place.imageURLs.count - 1)]
+      let clamped = min(max(photoIndex, 0), place.imageURLs.count - 1)
+      value.imageURL = place.imageURLs[clamped]
     }
     return value
   }
@@ -187,6 +275,17 @@ struct PlaceDetailView: View {
   private var hasFailed: Bool {
     if case .failed = state { return true }
     return false
+  }
+
+  /// Hard failures mean the place itself is missing or unauthorized and must not
+  /// render stale details or editing actions. Soft transport/server failures
+  /// keep cached/summary details visible beneath the retry banner.
+  private var hasHardFailure: Bool {
+    guard case .failed(let failure) = state else { return false }
+    switch failure {
+    case .unavailable, .unauthenticated, .forbidden: return true
+    default: return false
+    }
   }
 
   private var placeClosingSoon: Bool {

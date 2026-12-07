@@ -15,6 +15,12 @@
     <key>CFBundleURLTypes</key>
     <array><dict><key>CFBundleURLName</key><string>com.lycoris.maps.place</string>
     <key>CFBundleURLSchemes</key><array><string>lycoris</string></array></dict></array>
+    <key>LSApplicationQueriesSchemes</key>
+    <array>
+        <string>comgooglemaps</string>
+        <string>iosamap</string>
+        <string>baidumap</string>
+    </array>
     <key>NSMicrophoneUsageDescription</key><string>Use the microphone only when you start voice search.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>Recognize your search on this device without sending audio to a server.</string>
     <key>NSLocationWhenInUseUsageDescription</key>

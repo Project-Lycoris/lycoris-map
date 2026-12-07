@@ -22,8 +22,8 @@ sealed interface ExternalActionResult {
 data class InstalledNavigationApp(val packageName: String, val label: String, val provider: NavigationProvider)
 
 /**
- * Enumerates real, exported ACTION_VIEW handlers, then always launches Android's chooser with
- * explicit components. It never remembers or bypasses a user's choice, even for one installed app.
+ * Enumerates real, exported ACTION_VIEW handlers. Launches directly when only one navigation app
+ * is installed, and opens Android's chooser with explicit components when multiple apps exist.
  * Call from an Activity/window context where possible. This class never reads the user's position.
  */
 class NavigationLauncher(context: Context, private val tencentDeveloperKey: String? = null) {
@@ -47,8 +47,9 @@ class NavigationLauncher(context: Context, private val tencentDeveloperKey: Stri
         // Re-query at the moment of use: a previously discovered app might have been uninstalled.
         val targets = resolveTargets(destination)
         if (targets.isEmpty()) return ExternalActionResult.NoNavigationApp(urls.webFallback(destination))
-        val chooser = createNavigationChooser(targets.map { it.intent }, title)
-        return if (launch(context, chooser)) ExternalActionResult.Opened
+        // Launch directly when only one navigation app is installed; show the chooser otherwise.
+        val intent = if (targets.size == 1) targets.single().intent else createNavigationChooser(targets.map { it.intent }, title)
+        return if (launch(context, intent)) ExternalActionResult.Opened
         else ExternalActionResult.NoNavigationApp(urls.webFallback(destination))
     }
 
@@ -123,7 +124,6 @@ internal fun createNavigationChooser(intents: List<Intent>, title: String): Inte
         // EXTRA_INITIAL_INTENTS is capped at two additional apps on Android 10+. Alternate intents
         // are resolved as peers; explicit components and package deduplication avoid duplicate rows.
         if (intents.size > 1) putExtra(Intent.EXTRA_ALTERNATE_INTENTS, intents.drop(1).toTypedArray())
-        disallowSingleChoiceAutoLaunch()
     }
 }
 

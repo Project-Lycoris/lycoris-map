@@ -12,6 +12,9 @@ class PlaceLinkTest {
         }
         assertEquals(7L, PlaceLink.parse("lycoris://maps/?lang=zh&markerId=7")?.markerId)
         assertEquals(7L, PlaceLink.parse("https://LYCORIS-MAP.COM/maps?markerId=7")?.markerId)
+        assertEquals(7L, PlaceLink.parse("https://lycoris-map.com/maps/?markerId=7&lang=zh")?.markerId)
+        assertEquals(8L, PlaceLink.parse("https://lycoris-map.cn/maps?markerId=8")?.markerId)
+        assertEquals(8L, PlaceLink.parse("https://www.lycoris-map.cn/maps/?markerId=8&lang=en")?.markerId)
     }
 
     @Test fun `userinfo ports fragments deceptive authorities and wrong routes are rejected`() {

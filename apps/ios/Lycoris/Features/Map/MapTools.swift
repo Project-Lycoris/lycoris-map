@@ -26,7 +26,7 @@ struct MapTools: View {
             .frame(width: 48, height: 48).contentShape(Rectangle())
         }.accessibilityLabel("Current location").accessibilityIdentifier("map.locate")
       }
-      .glassEffect(in: .rect(cornerRadius: 24))
+      .lycorisGlassSurface(in: .rect(cornerRadius: 24))
 
       VStack(spacing: 0) {
         Button(action: contribute) {
@@ -41,7 +41,7 @@ struct MapTools: View {
         .accessibilityLabel("Find Nearby")
         .accessibilityIdentifier("map.nearby")
       }
-      .glassEffect(in: .rect(cornerRadius: 24))
+      .lycorisGlassSurface(in: .rect(cornerRadius: 24))
     }
     .buttonStyle(.plain)
     .fixedSize()

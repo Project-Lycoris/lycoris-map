@@ -385,11 +385,12 @@ class AppSmokeTest {
     private fun withModel(block: (HomeViewModel) -> Unit) {
         scenario!!.onActivity { block(ViewModelProvider(it)[HomeViewModel::class.java]) }
     }
-    // A place row can also contain the Chinese category label, but it is not a category card.
-    private fun categoryCard(english: String, chinese: String) = hasClickAction() and SemanticsMatcher("category card: $english") { node ->
-        val labels = node.config.getOrNull(SemanticsProperties.Text)?.map { it.text }
-        labels == listOf(english) || labels == listOf(chinese)
-    }
+    // A place row or top map filter chip can also contain the category label; scope to panel cards.
+    private fun categoryCard(english: String, chinese: String) =
+        hasClickAction() and hasAnyAncestor(hasTestTag("panel-list")) and SemanticsMatcher("category card: $english") { node ->
+            val labels = node.config.getOrNull(SemanticsProperties.Text)?.map { it.text }
+            labels == listOf(english) || labels == listOf(chinese)
+        }
     private fun text(english: String, chinese: String) = hasText(english) or hasText(chinese)
     private fun description(english: String, chinese: String) = hasContentDescription(english) or hasContentDescription(chinese)
     private fun heading(english: String, chinese: String) = text(english, chinese) and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)

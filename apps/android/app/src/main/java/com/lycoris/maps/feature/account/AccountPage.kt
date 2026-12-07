@@ -29,6 +29,7 @@ internal fun accountFailureMessage(failure: ApiFailure, language: Language, page
         failure.serviceCode == 40022 -> language.text("请输入有效的邮箱地址。", "Enter a valid email address.")
         failure.serviceCode == 42931 -> language.text("验证码错误达到 5 次，已冷却 1 小时。", "Too many incorrect codes. Try again in one hour.")
         failure.serviceCode == 42932 -> language.text("请求过于频繁，请稍后重新获取验证码。", "Please wait before requesting another code.")
+        failure.serviceCode == 42933 -> language.text("登录尝试次数过多，请稍后再试。", "Too many sign-in attempts. Try again later.")
         failure.serviceCode == 50321 -> language.text("邮箱验证暂时不可用，请稍后重试。", "Email verification is temporarily unavailable. Try again later.")
         failure.status == 401 -> language.text("账号或密码不正确，请重试。", "The account or password is incorrect. Please try again.")
         failure.status == 409 -> language.text("资料已经更新，请检查最新内容后再保存。", "Your profile has changed. Review the latest details and save again.")

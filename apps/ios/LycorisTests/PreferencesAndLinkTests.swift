@@ -100,11 +100,16 @@ import Testing
   @Test func linksRejectAmbiguousOrUntrustedRoutesWithoutLosingInt64Precision() throws {
     let id = Int64.max
     let url = try #require(PlaceLink.url(id: id))
+    #expect(url.absoluteString == "https://lycoris-map.com/maps?markerId=\(id)")
     #expect(PlaceLink(url: url)?.id == id)
-    // Optional Web-compatible language is accepted; the recipient's preference wins.
+    // Universal Links (.com/.cn, optional trailing slash) and legacy custom scheme are accepted.
+    #expect(PlaceLink(url: URL(string: "https://lycoris-map.com/maps/?markerId=42&lang=zh")!)?.id == 42)
+    #expect(PlaceLink(url: URL(string: "https://lycoris-map.cn/maps?markerId=99&lang=en")!)?.id == 99)
     #expect(PlaceLink(url: URL(string: "lycoris://maps?markerId=7&lang=zh")!)?.id == 7)
     for raw in [
-      "https://unknown.test/maps?markerId=7", "lycoris://maps?markerId=0",
+      "https://unknown.test/maps?markerId=7", "http://lycoris-map.com/maps?markerId=7",
+      "https://lycoris-map.com/admin?markerId=7", "https://lycoris-map.com/maps?markerId=0",
+      "lycoris://maps?markerId=0",
       "lycoris://maps?markerId=-1", "lycoris://maps?markerId=01",
       "lycoris://maps?markerId=1&markerId=2", "lycoris://maps?markerId=9223372036854775808",
       "lycoris://user@maps?markerId=1", "lycoris://maps:80?markerId=1",

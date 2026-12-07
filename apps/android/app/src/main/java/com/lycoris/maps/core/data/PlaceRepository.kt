@@ -1,5 +1,6 @@
 package com.lycoris.maps.core.data
 
+import com.lycoris.maps.core.data.cache.OfflineReadCache
 import com.lycoris.maps.core.data.preferences.SearchType
 import com.lycoris.maps.core.model.GeoBounds
 import com.lycoris.maps.core.model.Language
@@ -51,6 +52,8 @@ class PlaceRepository(
     private val publicApi: LycorisApi,
     private val scope: CoroutineScope,
     private val accounts: AccountRepository? = null,
+    private val offlineCache: OfflineReadCache? = null,
+    private val origin: String = "",
 ) {
     private class Channel {
         val state = MutableStateFlow(PlaceListState())
@@ -89,7 +92,23 @@ class PlaceRepository(
     }
 
     fun loadViewport(bounds: GeoBounds, language: Language, categories: Set<PlaceCategory> = emptySet()): Job =
-        requestList(viewportChannel, "${bounds}|${categories.sortedBy { it.wireValue }}", language, retainSameLanguage = true) {
+        requestList(
+            channel = viewportChannel,
+            query = "${bounds}|${categories.sortedBy { it.wireValue }}",
+            language = language,
+            retainSameLanguage = true,
+            onLoaded = { markers ->
+                if (categories.isEmpty()) offlineCache?.savePublicMarkers(origin, language, markers)
+            },
+            offlineFallback = {
+                val cached = offlineCache?.loadPublicMarkers(origin, language, bounds).orEmpty()
+                if (categories.isEmpty()) cached
+                else {
+                    val allowed = categories.map { it.wireValue }.toSet()
+                    cached.filter { marker -> marker.facilityCategories.any { it in allowed } }
+                }
+            },
+        ) {
             coroutineScope {
                 bounds.segments().map { segment -> async {
                     publicApi.viewport(
@@ -141,7 +160,7 @@ class PlaceRepository(
                 } ?: throw ApiFailure.SessionChanged() else null
                 detailRequestStarted = true
                 val place = apiCall {
-                    if (identity != null) accounts!!.withAuthenticatedRead(expectedIdentity = identity) { api, _ -> api.marker(id, language.tag).requireBody() }
+                    if (identity != null && accounts != null) accounts.withAuthenticatedRead(expectedIdentity = identity) { api, _ -> api.marker(id, language.tag).requireBody() }
                     else publicApi.marker(id, language.tag).requireBody()
                 }
                 if (!place.hasValidLocation || place.id != id || place.deactivated) throw ApiFailure.InvalidResponse()
@@ -151,14 +170,36 @@ class PlaceRepository(
                         detailMutable.value = PlaceDetailState(id, place, language)
                     }
                 }
+                if (place.publiclyVisible) {
+                    offlineCache?.savePublicMarkers(origin, language, listOf(place))
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: ApiFailure) {
+                val cachedDetail = if (failure is ApiFailure.Network && detailMutable.value.place == null) {
+                    offlineCache?.loadPublicMarker(origin, language, id)
+                        ?: accounts?.state?.value?.favoritePlaces?.firstOrNull { it.id == id }
+                        ?: accounts?.identity()?.let { identity ->
+                            offlineCache?.loadFavorites(identity.origin, identity.publicId, language)
+                                ?.firstOrNull { it.id == id }
+                        }
+                        ?: accounts?.state?.value?.offlineCachedOwner?.takeIf { accounts.hasUnverifiedSession() }?.let { owner ->
+                            offlineCache?.loadFavorites(origin, owner, language)
+                                ?.firstOrNull { it.id == id }
+                        }
+                } else null
                 synchronized(lock) {
                     if (generation == detailGeneration && (!detailRequestStarted || requestEpoch == accounts?.state?.value?.epoch)) {
                         val missing = detailRequestStarted && failure is ApiFailure.Http && failure.status == 404
                         if (missing) pruneLocked(id)
-                        detailMutable.update { it.copy(place = if (missing) null else it.place, loading = false, failure = failure, missing = missing) }
+                        detailMutable.update {
+                            it.copy(
+                                place = if (missing) null else (it.place ?: cachedDetail),
+                                loading = false,
+                                failure = failure,
+                                missing = missing,
+                            )
+                        }
                     }
                 }
             } finally {
@@ -186,6 +227,7 @@ class PlaceRepository(
     private fun pruneLocked(id: Long) {
         inaccessible += id
         accounts?.prunePlace(id)
+        offlineCache?.let { cache -> scope.launch { cache.removePublicMarker(origin, id) } }
         for (channel in listOf(viewportChannel, searchChannel, nearbyChannel)) {
             channel.state.update { it.copy(places = it.places.filterNot { place -> place.id == id }) }
         }
@@ -198,6 +240,8 @@ class PlaceRepository(
         language: Language,
         retainSameLanguage: Boolean = false,
         debounceMillis: Long = 0,
+        onLoaded: (suspend (List<Marker>) -> Unit)? = null,
+        offlineFallback: (suspend () -> List<Marker>)? = null,
         load: suspend () -> List<Marker>,
     ): Job = synchronized(lock) {
         channel.job?.cancel()
@@ -212,16 +256,35 @@ class PlaceRepository(
             try {
                 if (debounceMillis > 0) delay(debounceMillis)
                 val result = apiCall { load() }.validMarkers().filter { it.publiclyVisible }
-                synchronized(lock) {
-                    if (generation == channel.generation) channel.state.value = PlaceListState(
-                        result.filterNot { it.id in inaccessible }, language, loaded = true, query = query,
-                    )
+                val filtered = synchronized(lock) {
+                    result.filterNot { it.id in inaccessible }.also { items ->
+                        if (generation == channel.generation) channel.state.value = PlaceListState(
+                            items, language, loaded = true, query = query,
+                        )
+                    }
                 }
+                onLoaded?.invoke(filtered)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: ApiFailure) {
+                val cached = if (failure is ApiFailure.Network) {
+                    offlineFallback?.invoke().orEmpty()
+                } else emptyList()
                 synchronized(lock) {
-                    if (generation == channel.generation) channel.state.update { it.copy(loading = false, failure = failure) }
+                    if (generation == channel.generation) {
+                        channel.state.update {
+                            if (cached.isNotEmpty()) {
+                                it.copy(
+                                    places = cached.filterNot { place -> place.id in inaccessible },
+                                    loading = false,
+                                    loaded = true,
+                                    failure = failure,
+                                )
+                            } else {
+                                it.copy(loading = false, failure = failure)
+                            }
+                        }
+                    }
                 }
             } finally {
                 synchronized(lock) {

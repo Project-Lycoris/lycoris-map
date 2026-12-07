@@ -1,6 +1,9 @@
 package com.lycoris.maps.app
 
 import android.content.Context
+import com.lycoris.maps.core.data.cache.OfflineCacheDatabase
+import com.lycoris.maps.core.data.cache.OfflineReadCache
+import com.lycoris.maps.core.data.cache.RoomOfflineReadCache
 import com.lycoris.maps.core.data.drafts.*
 import com.lycoris.maps.core.media.PhotoImporter
 import com.lycoris.maps.feature.contributions.*
@@ -17,7 +20,9 @@ class AppContainer(context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val clients = ApiClients.create(context, BuildConfig.API_BASE_URL,
         "LycorisAndroid/${BuildConfig.VERSION_NAME} (+https://lycoris-map.com)", BuildConfig.TEST_ENVIRONMENT)
-    val accounts = AccountRepository(clients, scope)
+    private val offlineDatabase = OfflineCacheDatabase.open(context)
+    val offlineCache: OfflineReadCache = RoomOfflineReadCache(offlineDatabase.cache())
+    val accounts = AccountRepository(clients, scope, offlineCache = offlineCache)
     val googleMapsAvailability = com.lycoris.maps.core.map.GoogleMapsAvailability.check(context)
     val preferences = PreferencesRepository(context, scope, tiandituAvailable = BuildConfig.TIANDITU_MAPS_CONFIGURED,
         googleAvailable = googleMapsAvailability == com.lycoris.maps.core.map.GoogleMapsAvailability.AVAILABLE,

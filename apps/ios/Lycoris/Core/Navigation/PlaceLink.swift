@@ -3,10 +3,17 @@ import Foundation
 struct PlaceLink: Equatable, Sendable {
   let id: Int64
 
+  private static let universalHosts: Set<String> = [
+    "lycoris-map.com",
+    "www.lycoris-map.com",
+    "lycoris-map.cn",
+    "www.lycoris-map.cn",
+  ]
+
   init?(url: URL) {
     guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-      parts.scheme == "lycoris", parts.host == "maps",
-      parts.path.isEmpty || parts.path == "/",
+      let scheme = parts.scheme?.lowercased(),
+      let host = parts.host?.lowercased(),
       parts.user == nil, parts.password == nil, parts.port == nil, parts.fragment == nil,
       let items = parts.queryItems, items.allSatisfy({ ["markerId", "lang"].contains($0.name) }),
       Set(items.map(\.name)).count == items.count,
@@ -14,6 +21,17 @@ struct PlaceLink: Equatable, Sendable {
       raw.range(of: #"^[1-9][0-9]*$"#, options: .regularExpression) != nil,
       let id = Int64(raw), id > 0
     else { return nil }
+
+    let validRoute: Bool
+    if scheme == "lycoris" {
+      validRoute = host == "maps" && (parts.path.isEmpty || parts.path == "/")
+    } else if scheme == "https" {
+      validRoute = Self.universalHosts.contains(host) && (parts.path == "/maps" || parts.path == "/maps/")
+    } else {
+      validRoute = false
+    }
+    guard validRoute else { return nil }
+
     if let language = items.first(where: { $0.name == "lang" }),
       !["en", "zh"].contains(language.value ?? "")
     {
@@ -24,6 +42,6 @@ struct PlaceLink: Equatable, Sendable {
 
   static func url(id: Int64) -> URL? {
     guard id > 0 else { return nil }
-    return URL(string: "lycoris://maps?markerId=\(id)")
+    return URL(string: "https://lycoris-map.com/maps?markerId=\(id)")
   }
 }

@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.Lycoris" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">@font/lycoris_regular</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:colorAccent">#DFB8E8</item>
+        <item name="android:windowBackground">#17131A</item>
+    </style>
+</resources>

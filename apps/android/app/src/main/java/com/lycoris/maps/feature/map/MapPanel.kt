@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -208,7 +209,7 @@ fun MapPanel(
             }
         }
             .clip(RoundedCornerShape(topStart = 25.dp, topEnd = 25.dp))
-            .background(LycorisColors.Surface).nestedScroll(connection)
+            .background(MaterialTheme.colorScheme.surface).nestedScroll(connection)
             .draggable(
                 state = sheetDragState,
                 orientation = Orientation.Vertical,
@@ -227,7 +228,7 @@ fun MapPanel(
     ) {
         Box(Modifier.testTag("panel-grabber").fillMaxWidth().height(PanelGrabberHeight), contentAlignment = androidx.compose.ui.Alignment.TopCenter) {
             Box(Modifier.padding(top = 8.dp).width(48.dp).height(4.dp)
-                .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.2f), RoundedCornerShape(4.dp)))
+                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f), RoundedCornerShape(4.dp)))
         }
         LazyColumn(Modifier.fillMaxWidth().testTag("panel-list"), state = scroll, content = content)
     }

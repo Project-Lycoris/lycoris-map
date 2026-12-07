@@ -100,7 +100,12 @@ final class MapCoordinateResolver {
       guard let response = try? await search.start(), !Task.isCancelled else { return nil }
       return classify(
         response.mapItems.compactMap { item in
-          let coordinate = item.location.coordinate
+          let coordinate: CLLocationCoordinate2D
+          if #available(iOS 26.0, *) {
+            coordinate = item.location.coordinate
+          } else {
+            coordinate = item.placemark.coordinate
+          }
           guard let point = GeoPoint(latitude: coordinate.latitude, longitude: coordinate.longitude)
           else { return nil }
           return Candidate(name: item.name ?? "", point: point)

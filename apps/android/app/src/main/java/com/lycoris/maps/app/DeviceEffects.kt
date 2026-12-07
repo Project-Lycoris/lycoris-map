@@ -47,6 +47,9 @@ import com.lycoris.maps.core.device.StartupPermissionPolicy
 import com.lycoris.maps.core.map.NativeMapState
 import com.lycoris.maps.core.model.Language
 import com.lycoris.maps.BuildConfig
+import com.lycoris.maps.R
+import com.lycoris.maps.core.designsystem.localizedFor
+import com.lycoris.maps.core.designsystem.lycorisString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -108,7 +111,7 @@ fun rememberDeviceActions(
         } else {
             val report = if (locateRequested) message else backgroundMessage
             locateRequested = false
-            report(currentLanguage.deviceText("未授权定位。你仍然可以移动地图查找点位。", "Location is not allowed. You can still move the map to find places."))
+            report(context.localizedFor(currentLanguage).getString(R.string.perm_location_denied))
         }
     }
     val microphoneLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -117,17 +120,14 @@ fun rememberDeviceActions(
         voiceRequested = granted && voiceRequested
         if (!granted) {
             voiceRequested = false
-            message(currentLanguage.deviceText("未授权麦克风。你可以继续使用文字搜索。", "Microphone access is not allowed. Text search is still available."))
+            message(context.localizedFor(currentLanguage).getString(R.string.perm_mic_denied))
         }
     }
     val localNetworkLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         localNetworkRequestInFlight = false
         if (requiresLocalNetwork) {
             if (granted) localNetworkGranted()
-            else backgroundMessage(currentLanguage.deviceText(
-                "未允许本地网络访问，暂时无法连接测试服务。可在应用的系统权限设置中开启。",
-                "Local network access was not allowed. Enable it in app permissions to connect to test services.",
-            ))
+            else backgroundMessage(context.localizedFor(currentLanguage).getString(R.string.perm_local_net_denied))
         }
     }
 
@@ -206,7 +206,7 @@ fun rememberDeviceActions(
         if (foreground && voiceRequested && !microphoneRequestInFlight) {
             voiceRequested = false
             if (voiceController.hasRecordingPermission()) voiceController.start(currentLanguage.speechTag())
-            else message(currentLanguage.deviceText("麦克风暂不可用，请检查系统权限与麦克风开关。", "The microphone is unavailable. Check system permissions and the microphone switch."))
+            else message(context.localizedFor(currentLanguage).getString(R.string.perm_mic_unavailable))
         }
     }
     LaunchedEffect(lifecycle, locationController, headingController) {
@@ -238,13 +238,13 @@ fun rememberDeviceActions(
             LocationStatus.TIMED_OUT -> {
                 val report = if (locateRequested) message else backgroundMessage
                 locateRequested = false
-                report(currentLanguage.deviceText("定位超时，请重试或移动地图。", "Location timed out. Retry or move the map."))
+                report(context.localizedFor(currentLanguage).getString(R.string.location_timed_out))
             }
-            LocationStatus.DISABLED -> (if (locateRequested) message else backgroundMessage)(currentLanguage.deviceText("设备定位已关闭。请开启定位，或继续移动地图。", "Device location is turned off. Enable it or continue moving the map."))
+            LocationStatus.DISABLED -> (if (locateRequested) message else backgroundMessage)(context.localizedFor(currentLanguage).getString(R.string.location_disabled))
             LocationStatus.UNAVAILABLE -> {
                 val report = if (locateRequested) message else backgroundMessage
                 locateRequested = false
-                report(currentLanguage.deviceText("暂时无法获取位置，请重试或移动地图。", "Location is currently unavailable. Retry or move the map."))
+                report(context.localizedFor(currentLanguage).getString(R.string.location_unavailable))
             }
             else -> Unit
         }
@@ -257,11 +257,11 @@ fun rememberDeviceActions(
                 if (result.isNotBlank()) transcript(result)
             }
             VoiceStatus.UNAVAILABLE -> {
-                message(currentLanguage.deviceText("此设备暂不支持离线语音输入，请使用文字搜索。", "On-device speech input is unavailable on this device. Use text search."))
+                message(context.localizedFor(currentLanguage).getString(R.string.voice_unavailable))
                 voiceController.consumeResult()
             }
             VoiceStatus.PERMISSION_REQUIRED -> {
-                message(currentLanguage.deviceText("麦克风权限不可用，请检查权限或使用文字搜索。", "Microphone access is unavailable. Check permissions or use text search."))
+                message(context.localizedFor(currentLanguage).getString(R.string.voice_perm_required))
                 voiceController.consumeResult()
             }
             VoiceStatus.ERROR -> {
@@ -279,11 +279,11 @@ fun rememberDeviceActions(
         }
         AlertDialog(
             onDismissRequest = ::dismissSettings,
-            title = { Text(language.deviceText("权限与设置", "Permissions and Settings")) },
+            title = { Text(lycorisString(R.string.perm_settings_title, language)) },
             text = { Text(when (target) {
-                DeviceSettings.LOCATION_PERMISSION -> language.deviceText("在系统设置中允许 Lycoris 使用位置，便可定位并查找附近点位。", "Allow location access for Lycoris in system settings to locate yourself and find nearby places.")
-                DeviceSettings.LOCATION_SERVICE -> language.deviceText("开启设备定位后，Lycoris 才能获取当前位置。", "Turn on device location so Lycoris can find your current position.")
-                DeviceSettings.MICROPHONE_PERMISSION -> language.deviceText("在系统设置中允许麦克风后，再点一次语音搜索即可开始。", "Allow microphone access in system settings, then tap voice search again to start.")
+                DeviceSettings.LOCATION_PERMISSION -> lycorisString(R.string.perm_location_body, language)
+                DeviceSettings.LOCATION_SERVICE -> lycorisString(R.string.perm_location_service_body, language)
+                DeviceSettings.MICROPHONE_PERMISSION -> lycorisString(R.string.perm_microphone_body, language)
             }) },
             confirmButton = { TextButton(onClick = {
                 settings = null
@@ -291,10 +291,10 @@ fun rememberDeviceActions(
                 else Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
                 if (activity == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 runCatching { context.startActivity(intent) }.onFailure {
-                    message(currentLanguage.deviceText("无法打开系统设置，请手动打开。", "System settings could not be opened. Open them manually."))
+                    message(context.localizedFor(currentLanguage).getString(R.string.perm_settings_failed))
                 }
-            }) { Text(language.deviceText("打开设置", "Open Settings")) } },
-            dismissButton = { TextButton(onClick = ::dismissSettings) { Text(language.deviceText("取消", "Cancel")) } },
+            }) { Text(lycorisString(R.string.perm_open_settings, language)) } },
+            dismissButton = { TextButton(onClick = ::dismissSettings) { Text(lycorisString(R.string.action_cancel, language)) } },
         )
     }
 

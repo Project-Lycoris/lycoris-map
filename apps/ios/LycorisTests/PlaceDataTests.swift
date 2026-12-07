@@ -113,7 +113,9 @@ struct PlaceDataTests {
     let params = Dictionary(
       uniqueKeysWithValues: components.queryItems!.map { ($0.name, $0.value!) })
     #expect(params == ["markerId": "1"])
-    #expect(components.scheme == "lycoris" && components.host == "maps")
+    #expect(
+      components.scheme == "https" && components.host == "lycoris-map.com"
+        && components.path == "/maps")
     #expect(place.photoAsset == nil)
   }
 }

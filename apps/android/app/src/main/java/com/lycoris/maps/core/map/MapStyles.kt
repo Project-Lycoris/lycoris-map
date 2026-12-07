@@ -13,11 +13,13 @@ object MapStyles {
         require(key.matches(Regex("[A-Fa-f0-9]{32}"))) { "Tianditu Maps requires a configured key" }
         val labelLayer = if (chinese) "cva" else "eva"
         val attribution = if (chinese) "© 天地图" else "© Tianditu"
-        fun tiles(layer: String) = "https://t0.tianditu.gov.cn/${layer}_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=$layer&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk=$key"
+        fun tiles(layer: String): String = (0..7).joinToString(",") { server ->
+            """"https://t$server.tianditu.gov.cn/${layer}_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=$layer&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk=$key""""
+        }
         return """
             {"version":8,"sources":{
-                "tianditu-vector":{"type":"raster","tiles":["${tiles("vec")}"],"tileSize":256,"minzoom":1,"maxzoom":18,"attribution":"$attribution"},
-                "tianditu-labels":{"type":"raster","tiles":["${tiles(labelLayer)}"],"tileSize":256,"minzoom":1,"maxzoom":19,"attribution":"$attribution"}
+                "tianditu-vector":{"type":"raster","tiles":[${tiles("vec")}],"tileSize":256,"minzoom":1,"maxzoom":18,"attribution":"$attribution"},
+                "tianditu-labels":{"type":"raster","tiles":[${tiles(labelLayer)}],"tileSize":256,"minzoom":1,"maxzoom":19,"attribution":"$attribution"}
             },"layers":[
                 {"id":"background","type":"background","paint":{"background-color":"#F3F0F5"}},
                 {"id":"tianditu-vector","type":"raster","source":"tianditu-vector"},

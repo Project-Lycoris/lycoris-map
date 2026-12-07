@@ -1,6 +1,7 @@
 package com.lycoris.maps.feature.contributions
 
 import android.net.Uri
+import java.io.File
 import com.lycoris.maps.core.data.AccountRepository
 import com.lycoris.maps.core.data.SessionIdentity
 import com.lycoris.maps.core.data.drafts.DraftLocks
@@ -135,6 +136,17 @@ class ContributionCoordinator(
         requireIdentity(identity)
         store.insert(draft)
         draft.id
+    }
+
+    fun photoFile(photo: EncodedPhoto): File? = runCatching { importer.files.file(photo) }.getOrNull()
+
+    suspend fun updateLocation(id: String, latitude: Double, longitude: Double) = owned { identity ->
+        require(validCoordinate(latitude, longitude))
+        locks.forDraft(id).withLock {
+            val draft = requireOwned(id, identity)
+            require(draft.editable && draft.original == null)
+            store.update(draft, draft.copy(latitude = latitude, longitude = longitude, paused = false, problem = null))
+        }
     }
 
     suspend fun updateFields(id: String, fields: ContributionFields) = owned { identity -> writeFields(id, fields, identity) }

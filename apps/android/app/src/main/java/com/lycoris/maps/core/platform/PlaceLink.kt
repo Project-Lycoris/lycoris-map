@@ -7,6 +7,7 @@ import java.net.URLDecoder
 data class PlaceLink private constructor(val markerId: Long) {
     companion object {
         const val PUBLIC_HOST = "lycoris-map.com"
+        private val allowedHttpsHosts = setOf("lycoris-map.com", "www.lycoris-map.com", "lycoris-map.cn", "www.lycoris-map.cn")
         private val idSyntax = Regex("[1-9][0-9]*")
 
         fun parse(value: String?): PlaceLink? {
@@ -17,7 +18,7 @@ data class PlaceLink private constructor(val markerId: Long) {
             // Checking the raw authority also rejects escaped/deceptive hosts and empty ports.
             if (!uri.rawAuthority.equals(host, ignoreCase = true)) return null
             when (uri.scheme?.lowercase(java.util.Locale.ROOT)) {
-                "https" -> if (!host.equals(PUBLIC_HOST, ignoreCase = true) || uri.rawPath != "/maps") return null
+                "https" -> if (host.lowercase(java.util.Locale.ROOT) !in allowedHttpsHosts || uri.rawPath !in setOf("/maps", "/maps/")) return null
                 "lycoris" -> if (!host.equals("maps", ignoreCase = true) || uri.rawPath !in setOf("", "/")) return null
                 else -> return null
             }

@@ -1,11 +1,15 @@
 package com.lycoris.maps.app
 
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.DisposableEffect
 import com.lycoris.maps.core.designsystem.LycorisTheme
 import com.lycoris.maps.core.platform.PlaceLink
 import com.lycoris.maps.feature.map.HomeViewModel
@@ -16,7 +20,25 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (savedInstanceState == null) openPlace(intent)
-        setContent { LycorisTheme { LycorisRoot(home) } }
+        setContent {
+            val darkTheme = isSystemInDarkTheme()
+            DisposableEffect(darkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                )
+                onDispose {}
+            }
+            LycorisTheme(darkTheme = darkTheme) { LycorisRoot(home) }
+        }
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
