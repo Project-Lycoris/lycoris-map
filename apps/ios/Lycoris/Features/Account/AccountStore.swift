@@ -48,13 +48,13 @@ final class AccountStore {
   @ObservationIgnored var onMarkerDeleted: ((Int64) -> Void)?
 
   var baseURL: URL? { api.baseURL }
-  private(set) var language = AppLanguage.current().rawValue
+  private(set) var language: String
 
   func updateLanguage(_ value: String) {
     guard language != value else { return }
     language = value
-    message = nil
     if user != nil {
+      message = nil
       reloadLibrary()
       if let selectedMarker { select(selectedMarker) }
     } else if let owner = offlineCachedOwner {
@@ -70,12 +70,19 @@ final class AccountStore {
           owner: owner, token: token, generation: generation,
           targetLanguage: value, expectedLibraryGeneration: libGen)
       }
+    } else if !isChecking {
+      message = nil
     }
   }
 
-  init(api: any AccountServing = AccountAPI(), offlineCache: OfflinePlaceCache? = nil) {
+  init(
+    api: any AccountServing = AccountAPI(),
+    offlineCache: OfflinePlaceCache? = nil,
+    initialLanguage: String = AppLanguage.current().rawValue
+  ) {
     self.api = api
     self.offlineCache = offlineCache
+    self.language = initialLanguage
   }
 
   /// Suspends until any in-flight session restore or account write settles, without polling.
@@ -146,17 +153,25 @@ final class AccountStore {
   ) async {
     guard let cache = offlineCache, let origin = api.baseURL else { return }
     await cacheOpsTask?.value
-    let cached = await cache.loadFavorites(origin: origin, owner: owner, language: targetLanguage)
-    guard !Task.isCancelled,
-      token == epoch,
-      generation == identityGeneration,
-      expectedLibraryGeneration == libraryGeneration,
-      targetLanguage == language,
-      user == nil
-    else { return }
-    offlineCachedOwner = owner
-    bookmarks = cached ?? []
-    if let errorMessage { libraryMessage = errorMessage }
+    var target = targetLanguage
+    while true {
+      let cached = await cache.loadFavorites(origin: origin, owner: owner, language: target)
+      guard !Task.isCancelled,
+        token == epoch,
+        generation == identityGeneration,
+        expectedLibraryGeneration == libraryGeneration,
+        user == nil
+      else { return }
+      if target != language {
+        // Language switched mid-read (e.g. during cold-start offline restore); retry for current language.
+        target = language
+        continue
+      }
+      offlineCachedOwner = owner
+      bookmarks = cached ?? []
+      if let errorMessage { libraryMessage = errorMessage }
+      return
+    }
   }
 
   /// Auth and account writes are serialized. A dismissed sheet cannot cancel a cookie-changing request.

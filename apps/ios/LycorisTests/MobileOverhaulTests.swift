@@ -192,7 +192,7 @@ struct MobileOverhaulTests {
     await cache.saveFavorites([otherMarker], origin: origin, owner: "owner-2", language: "en", generation: gen)
 
     await api.setFailLibrary(true)
-    let store = AccountStore(api: api, offlineCache: cache)
+    let store = AccountStore(api: api, offlineCache: cache, initialLanguage: "en")
     await store.restore()
     await store.loadLibrary()
 
@@ -220,7 +220,7 @@ struct MobileOverhaulTests {
 
     // 1. Cold start offline: /api/me throws URLError -> read-only favorites load while user remains nil.
     await api.setFailMeOffline(true)
-    let store = AccountStore(api: api, offlineCache: cache)
+    let store = AccountStore(api: api, offlineCache: cache, initialLanguage: "en")
     var offlineInvalidations = 0
     store.onOfflineFavoritesInvalidated = { offlineInvalidations += 1 }
     await store.restore()
@@ -230,8 +230,8 @@ struct MobileOverhaulTests {
     #expect(store.libraryMessage != nil)
     #expect(offlineInvalidations == 0)
 
-    // 1b. Language switch while offline retains existing bookmarks synchronously (no empty-state flash)
-    // and then swaps in the new language's cached favorites atomically.
+    // 1b. Rapid language switches while offline retain existing bookmarks synchronously (no empty-state flash)
+    // and publish the final language's cached favorites atomically without out-of-order overwrite.
     let zhMarker = Marker(
       id: 82, version: 1, lat: 31.23, lng: 121.47, category: .toilet,
       title: "地铁离线收藏", description: nil, openTimeStart: nil, openTimeEnd: nil,
@@ -243,6 +243,20 @@ struct MobileOverhaulTests {
       try await Task.sleep(for: .milliseconds(5))
     }
     #expect(store.bookmarks.map(\.id) == [82])
+    #expect(store.offlineCachedOwner == "owner-1")
+
+    // Rapid back-and-forth zh -> en -> zh must settle on zh without reverting to en.
+    store.updateLanguage("en")
+    store.updateLanguage("zh")
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(store.bookmarks.map(\.id) == [82])
+    #expect(store.offlineCachedOwner == "owner-1")
+
+    store.updateLanguage("en")
+    for _ in 0..<100 where store.bookmarks.map(\.id) != [81] {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(store.bookmarks.map(\.id) == [81])
     #expect(store.offlineCachedOwner == "owner-1")
 
     // 2. Network returns with 401 -> wipes read-only favorites, persisted owner, and disk cache.
