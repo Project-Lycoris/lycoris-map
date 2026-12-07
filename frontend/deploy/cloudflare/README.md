@@ -39,6 +39,18 @@ On a cache miss, the Worker fetches the image with `If-Match`, validates the con
 
 The backend retains originals and `thumb` / `detail` renditions for recovery. Files above the Worker's buffering limit stream from the origin. R2 is a delivery copy, and deactivating a place changes access without physically deleting stored objects.
 
+## Universal Links and Android App Links
+
+The Worker serves `/.well-known/apple-app-site-association` and `/.well-known/assetlinks.json` directly as `application/json` (without SPA fallback or redirects) once the signing identifiers are configured as Cloudflare Pages environment variables on every active web host (`lycoris-map.com`, `www.lycoris-map.com`, `lycoris-map.cn`, `www.lycoris-map.cn`):
+
+| Variable | Format |
+| --- | --- |
+| `IOS_APP_IDS` | Comma-separated `<10-char Apple Team ID>.com.lycoris.maps` |
+| `ANDROID_SHA256_CERT_FINGERPRINTS` | Comma-separated colon-delimited release signing SHA-256 fingerprints |
+| `ANDROID_PACKAGE_NAME` | Optional override (defaults to `com.lycoris.maps`) |
+
+When a variable is unset, the corresponding `/.well-known/*` route returns `404` (`Cache-Control: no-store`) instead of SPA HTML so Apple/Google verifiers never cache an invalid HTML or placeholder document.
+
 ## Domain and release checks
 
 Pages owns the Web domain; Caddy terminates HTTPS for the API origin. Keep the Worker upstream on HTTPS and the backend write-origin allowlist aligned with the production site. The retired domain redirects to the current site.

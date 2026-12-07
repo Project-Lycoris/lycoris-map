@@ -22,6 +22,13 @@ struct SessionCookieVault: Sendable {
       kSecAttrAccount as String: origin.absoluteString,
     ]
   }
+  private var ownerKey: [String: Any] {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: Self.service,
+      kSecAttrAccount as String: "owner:\(origin.absoluteString)",
+    ]
+  }
 
   func restore(into storage: HTTPCookieStorage) {
     Self.vaultLock.withLock { _ in
@@ -72,7 +79,8 @@ struct SessionCookieVault: Sendable {
 
   func save(from storage: HTTPCookieStorage) throws {
     try Self.vaultLock.withLock { _ in
-      let data = try Self.encode(storage.cookies(for: cookieURL) ?? [])
+      let cookies = storage.cookies(for: cookieURL) ?? []
+      let data = try Self.encode(cookies)
       let attributes: [String: Any] = [
         kSecValueData as String: data,
         kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
@@ -86,6 +94,45 @@ struct SessionCookieVault: Sendable {
       } else if status != errSecSuccess {
         throw SessionStorageFailure(status: status)
       }
+      if !Self.hasValidPersistentCookie(in: cookies) {
+        SecItemDelete(ownerKey as CFDictionary)
+      }
+    }
+  }
+
+  func saveOwner(_ publicId: String) {
+    let trimmed = publicId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
+    Self.vaultLock.withLock { _ in
+      let attributes: [String: Any] = [
+        kSecValueData as String: data,
+        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+      ]
+      let status = SecItemUpdate(ownerKey as CFDictionary, attributes as CFDictionary)
+      if status == errSecItemNotFound {
+        var item = ownerKey
+        item.merge(attributes) { _, new in new }
+        SecItemAdd(item as CFDictionary, nil)
+      }
+    }
+  }
+
+  /// Returns the last verified owner publicId ONLY when a valid unexpired session cookie exists.
+  func loadOwner(matching storage: HTTPCookieStorage?, now: Date = Date()) -> String? {
+    Self.vaultLock.withLock { _ in
+      guard let storage,
+        Self.hasValidPersistentCookie(in: storage.cookies(for: cookieURL) ?? [], now: now)
+      else { return nil }
+      var query = ownerKey
+      query[kSecReturnData as String] = true
+      query[kSecMatchLimit as String] = kSecMatchLimitOne
+      var value: CFTypeRef?
+      guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
+        let data = value as? Data,
+        let owner = String(data: data, encoding: .utf8),
+        !owner.isEmpty
+      else { return nil }
+      return owner
     }
   }
 
@@ -98,6 +145,15 @@ struct SessionCookieVault: Sendable {
         }
       }
       SecItemDelete(key as CFDictionary)
+      SecItemDelete(ownerKey as CFDictionary)
+    }
+  }
+
+  private static func hasValidPersistentCookie(in cookies: [HTTPCookie], now: Date = Date()) -> Bool
+  {
+    cookies.contains { cookie in
+      guard let expires = cookie.expiresDate else { return false }
+      return expires > now && !cookie.isSessionOnly
     }
   }
 

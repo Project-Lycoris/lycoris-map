@@ -32,21 +32,33 @@ class SessionCookieJar(
     private val now: () -> Long = System::currentTimeMillis,
 ) : CookieJar {
     private var cookies: List<Cookie> = emptyList()
+    private var persistedOwner: String? = null
     private var restored = false
     private var generation = 0L
 
     @Synchronized
     fun restore() {
         if (restored) return
-        cookies = try {
+        val loaded = try {
             persistence.read()?.let { bytes ->
-                LycorisJson.decodeFromString<List<StoredCookie>>(bytes.decodeToString())
-                    .mapNotNull { it.cookie() }.filter(::validPersistentCookie)
-            }.orEmpty()
+                val text = bytes.decodeToString().trim()
+                if (text.startsWith("[")) {
+                    // Legacy cookie-only snapshot format.
+                    val items = LycorisJson.decodeFromString<List<StoredCookie>>(text)
+                        .mapNotNull { it.cookie() }.filter(::validPersistentCookie)
+                    items to null
+                } else {
+                    val session = LycorisJson.decodeFromString<StoredSession>(text)
+                    val items = session.cookies.mapNotNull { it.cookie() }.filter(::validPersistentCookie)
+                    items to session.ownerPublicId?.takeIf { it.isNotBlank() && items.isNotEmpty() }
+                }
+            } ?: (emptyList<Cookie>() to null)
         } catch (_: Exception) {
             // A removed/invalidated Keystore key requires sign-in; never use plaintext fallback.
-            emptyList()
+            emptyList<Cookie>() to null
         }
+        cookies = loaded.first
+        persistedOwner = loaded.second
         restored = true
     }
 
@@ -83,8 +95,29 @@ class SessionCookieJar(
             current.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
             if (cookie.expiresAt > now()) current += cookie
         }
-        persist(current)
+        if (current.none(::validPersistentCookie)) persistedOwner = null
+        persist(current, persistedOwner)
         cookies = current
+    }
+
+    /** Records the verified owner alongside the encrypted session cookies for offline read-only cache lookup. */
+    @Synchronized
+    fun saveOwner(publicId: String) {
+        val trimmed = publicId.trim()
+        if (trimmed.isEmpty()) return
+        restore()
+        val active = cookies.filter(::validPersistentCookie)
+        if (active.isEmpty()) return
+        if (persistedOwner == trimmed) return
+        persistedOwner = trimmed
+        runCatching { persist(active, trimmed) }
+    }
+
+    /** Returns the persisted owner publicId ONLY when valid unexpired session cookies exist. */
+    @Synchronized
+    fun persistedOwner(): String? {
+        restore()
+        return persistedOwner?.takeIf { cookies.any(::validPersistentCookie) }
     }
 
     /** Invalidate late responses even when preserving a session for a retryable service error. */
@@ -93,6 +126,7 @@ class SessionCookieJar(
         if (clear) {
             // Clear memory first even if disk storage has failed; do not continue a stale session.
             cookies = emptyList()
+            persistedOwner = null
             generation++
             restored = true
             try { persistence.clear() } catch (_: Exception) { throw ApiFailure.SecureStorage() }
@@ -108,9 +142,14 @@ class SessionCookieJar(
         return cookies.any { it.expiresAt > now() }
     }
 
-    private fun persist(value: List<Cookie>) {
+    private fun persist(value: List<Cookie>, owner: String?) {
         try {
-            persistence.write(LycorisJson.encodeToString(value.filter(::validPersistentCookie).map(StoredCookie::from)).encodeToByteArray())
+            val valid = value.filter(::validPersistentCookie)
+            val payload = StoredSession(
+                cookies = valid.map(StoredCookie::from),
+                ownerPublicId = owner?.takeIf { it.isNotBlank() && valid.isNotEmpty() },
+            )
+            persistence.write(LycorisJson.encodeToString(payload).encodeToByteArray())
         } catch (_: Exception) {
             throw ApiFailure.SecureStorage()
         }
@@ -128,6 +167,12 @@ class SessionCookieJar(
 
 fun sameOrigin(first: HttpUrl, second: HttpUrl): Boolean =
     first.scheme == second.scheme && first.host == second.host && first.port == second.port
+
+@Serializable
+private data class StoredSession(
+    val cookies: List<StoredCookie>,
+    val ownerPublicId: String? = null,
+)
 
 @Serializable
 private data class StoredCookie(

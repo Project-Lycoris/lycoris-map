@@ -360,60 +360,62 @@ fun HomeScreen(
             }
         }
 
-        if (tabletDocked) {
+        if (isExpandedWidth) {
             Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-                NavigationRail(
-                    modifier = Modifier.fillMaxHeight().padding(top = topInset + 8.dp, bottom = bottom + 8.dp),
-                    containerColor = MaterialTheme.colorScheme.surface,
-                ) {
-                    Spacer(Modifier.height(8.dp))
-                    MainSection.entries.forEach { item ->
-                        val label = sectionLabel(item, chinese)
-                        val icon = sectionIcon(item)
-                        NavigationRailItem(
-                            selected = section == item,
-                            onClick = { focus.clearFocus(); onSection(item) },
-                            icon = { FigmaIcon(icon, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurface) },
-                            label = { Text(label) },
-                        )
-                    }
-                }
-                Surface(
-                    Modifier.width(368.dp).fillMaxHeight()
-                        .padding(top = topInset + 8.dp, bottom = bottom + 8.dp, end = 8.dp),
-                    shape = RoundedCornerShape(26.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    tonalElevation = 1.dp,
-                    shadowElevation = 2.dp,
-                ) {
-                    Column(Modifier.fillMaxSize()) {
-                        SearchBar(
-                            query, onQuery, { focus.clearFocus(); onSearch() },
-                            onVoice, accountAvatar, onAccount, chinese,
-                            Modifier.padding(12.dp),
-                        )
-                        LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag("panel-list")) {
-                            panelHeaderItem(
-                                secondary = secondary,
-                                secondaryKey = secondaryKey,
-                                secondaryTitle = secondaryTitle,
-                                onCloseSecondary = onCloseSecondary,
-                                chinese = chinese,
-                                section = section,
-                                onNearby = onNearby,
-                                radius = radius,
-                                mapSourceName = mapSourceName,
-                                searchType = searchType,
-                                onSetting = onSetting,
-                                onMeasureMiddle = null,
+                if (tabletDocked) {
+                    NavigationRail(
+                        modifier = Modifier.fillMaxHeight().padding(top = topInset + 8.dp, bottom = bottom + 8.dp),
+                        containerColor = MaterialTheme.colorScheme.surface,
+                    ) {
+                        Spacer(Modifier.height(8.dp))
+                        MainSection.entries.forEach { item ->
+                            val label = sectionLabel(item, chinese)
+                            val icon = sectionIcon(item)
+                            NavigationRailItem(
+                                selected = section == item,
+                                onClick = { focus.clearFocus(); onSection(item) },
+                                icon = { FigmaIcon(icon, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurface) },
+                                label = { Text(label) },
                             )
-                            panelContent()
-                            item(key = "panel-footer", contentType = "spacing") { Spacer(Modifier.height(22.dp)) }
+                        }
+                    }
+                    Surface(
+                        Modifier.width(368.dp).fillMaxHeight()
+                            .padding(top = topInset + 8.dp, bottom = bottom + 8.dp, end = 8.dp),
+                        shape = RoundedCornerShape(26.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 1.dp,
+                        shadowElevation = 2.dp,
+                    ) {
+                        Column(Modifier.fillMaxSize()) {
+                            SearchBar(
+                                query, onQuery, { focus.clearFocus(); onSearch() },
+                                onVoice, accountAvatar, onAccount, chinese,
+                                Modifier.padding(12.dp),
+                            )
+                            LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag("panel-list")) {
+                                panelHeaderItem(
+                                    secondary = secondary,
+                                    secondaryKey = secondaryKey,
+                                    secondaryTitle = secondaryTitle,
+                                    onCloseSecondary = onCloseSecondary,
+                                    chinese = chinese,
+                                    section = section,
+                                    onNearby = onNearby,
+                                    radius = radius,
+                                    mapSourceName = mapSourceName,
+                                    searchType = searchType,
+                                    onSetting = onSetting,
+                                    onMeasureMiddle = null,
+                                )
+                                panelContent()
+                                item(key = "panel-footer", contentType = "spacing") { Spacer(Modifier.height(22.dp)) }
+                            }
                         }
                     }
                 }
-                // Putting the map in weight(1f) keeps camera center, pins, logos, and compasses
-                // strictly inside the unobscured right pane.
+                // Keeping the map in this single Row slot on expanded screens ensures toggling
+                // pickingLocation resizes the map in place without destroying or recreating it.
                 BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
                     mapCanvas(maxWidth)
                 }

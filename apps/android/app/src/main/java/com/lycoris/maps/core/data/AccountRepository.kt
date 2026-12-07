@@ -65,6 +65,8 @@ data class AccountState(
     val submissionsLoading: Boolean = false,
     val pendingFavoriteIds: Set<Long> = emptySet(),
     val loginLockedUntilMs: Long = 0L,
+    /** Non-null when read-only offline favorites are available for a persisted cookie whose `/me` failed offline. */
+    val offlineCachedOwner: String? = null,
 )
 
 /** Session transitions and writes share a gate; reads are cancelled on an epoch change. */
@@ -125,10 +127,48 @@ class AccountRepository(
                 val user = apiCall { apiForEpoch(epoch).me().requireUserData().validUser() }
                 publishUser(epoch, user)
             } catch (failure: ApiFailure) {
-                if (failure is ApiFailure.Http && failure.status == 401) expire(epoch)
-                else mutable.update { if (it.epoch == epoch) it.copy(initialized = true, failure = failure) else it }
+                if (failure is ApiFailure.Http && failure.status == 401) {
+                    expire(epoch)
+                } else {
+                    val cachedOwner = if (failure is ApiFailure.Network) cookies.persistedOwner() else null
+                    mutable.update {
+                        if (it.epoch == epoch) it.copy(
+                            initialized = true,
+                            failure = failure,
+                            offlineCachedOwner = cachedOwner,
+                        ) else it
+                    }
+                }
             } finally {
                 mutable.update { if (it.epoch == epoch) it.copy(busy = false, initialized = true) else it }
+            }
+        }
+    }
+
+    /**
+     * Loads read-only cached favorites when the app cold-starts offline with a valid session cookie
+     * and persisted owner identity. Leaves `user == null` and `favoritesInitialized == false` so
+     * no authenticated writes can run until `/me` verifies the session online.
+     */
+    suspend fun loadOfflineFavorites(language: Language) {
+        val snapshot = state.value
+        if (snapshot.user != null || offlineCache == null) return
+        val owner = snapshot.offlineCachedOwner ?: cookies.persistedOwner() ?: return
+        if (!cookies.hasCookies()) return
+        val epoch = snapshot.epoch
+        val cached = offlineCache.loadFavorites(cookies.origin.toString(), owner, language)
+        synchronized(sessionLock) {
+            val current = state.value
+            if (current.epoch == epoch && current.user == null && cookies.hasCookies()) {
+                mutable.update {
+                    it.copy(
+                        offlineCachedOwner = owner,
+                        privateLanguage = language,
+                        favoriteIds = cached.map { m -> m.id }.toSet(),
+                        favoritePlaces = cached,
+                        favoritesInitialized = false,
+                    )
+                }
             }
         }
     }
@@ -577,17 +617,20 @@ class AccountRepository(
         synchronized(sessionLock) {
             val previous = state.value
             if (previous.epoch != epoch) throw ApiFailure.SessionChanged()
-            if (previous.user != null && previous.user.publicId != user.publicId) {
-                // Even an unexpected server-side identity replacement must not keep private caches.
+            val priorOwner = previous.user?.publicId ?: previous.offlineCachedOwner
+            if (priorOwner != null && priorOwner != user.publicId) {
+                // Even an unexpected server-side identity replacement (or offline-cache owner mismatch)
+                // must not keep private caches.
                 transition(clearCookies = false, clearPrivateCache = true)
-                mutable.update { it.copy(user = user, initialized = true, busy = false) }
+                mutable.update { it.copy(user = user, initialized = true, busy = false, offlineCachedOwner = null) }
             } else {
-                mutable.update { it.copy(user = user, initialized = true, busy = false, failure = null) }
+                mutable.update { it.copy(user = user, initialized = true, busy = false, failure = null, offlineCachedOwner = null) }
                 offlineCache?.let { cache ->
                     val origin = cookies.origin.toString()
                     scope.launch(io) { cache.pruneOtherOwners(origin, user.publicId) }
                 }
             }
+            cookies.saveOwner(user.publicId)
         }
     }
 

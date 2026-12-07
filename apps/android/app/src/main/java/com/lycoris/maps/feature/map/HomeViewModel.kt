@@ -21,8 +21,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -60,6 +62,8 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
     val allowInitialCenter = saved.getStateFlow("allowInitialCenter", true)
     val pickingLocation = saved.getStateFlow("pickingLocation", false)
     val draftId = saved.getStateFlow<String?>("draftId", null)
+    private val deletingMarkerIdMutable = MutableStateFlow<Long?>(null)
+    val deletingMarkerId: StateFlow<Long?> = deletingMarkerIdMutable.asStateFlow()
     private var viewportJob: Job? = null
     private var creatingDraft = false
     private var lastSessionRetryElapsedMs = Long.MIN_VALUE
@@ -71,20 +75,24 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
             var restoring = !accounts.state.value.initialized
             var firstReady = true
             var observedIdentity: Pair<Long, String?>? = null
+            var observedOfflineOwner: String? = null
             accounts.state.collect { account ->
                     if (!account.initialized) { restoring = true; return@collect }
                     if (account.busy) return@collect
                     val user = account.user?.publicId
+                    val offlineOwner = account.offlineCachedOwner
                     val restored = restoring
                     restoring = false
-                    // Passive /me restoration has no login-form completion callback.
-                    if ((restored || firstReady) && user != null && page.value == SecondaryPage.ACCOUNT && hasPendingAccountAction()) signedIn()
-                    firstReady = false
                     val identity = account.epoch to user
-                    if (identity == observedIdentity) return@collect
+                    val identityChanged = identity != observedIdentity
                     val priorIdentity = observedIdentity
+                    val priorOfflineOwner = observedOfflineOwner
                     observedIdentity = identity
-                    if (priorIdentity != null) {
+                    observedOfflineOwner = offlineOwner
+
+                    // Clear picking/draft state BEFORE signedIn(), and only on actual logout or
+                    // account switch — never when a background /me restore transitions null -> user.
+                    if (identityChanged && priorIdentity?.second != null && priorIdentity.second != user) {
                         saved["pickingLocation"] = false
                         saved["repickDraftId"] = null
                         saved["draftId"] = null
@@ -92,7 +100,20 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
                             saved["page"] = null
                         }
                     }
-                    if (user != null) viewModelScope.launch { accounts.refreshFavorites(preferences.value.language) }
+                    // If an offline read-only favorite session expires (401) or recovers as a different owner,
+                    // close any open detail view before it can display stale private data.
+                    if (identityChanged && priorOfflineOwner != null && user != priorOfflineOwner && offlineOwner != priorOfflineOwner) {
+                        if (page.value == SecondaryPage.DETAIL) places.closeDetail()
+                    }
+                    // Passive /me restoration has no login-form completion callback.
+                    if ((restored || firstReady) && user != null && page.value == SecondaryPage.ACCOUNT && hasPendingAccountAction()) signedIn()
+                    firstReady = false
+                    if (!identityChanged) return@collect
+                    if (user != null) {
+                        viewModelScope.launch { accounts.refreshFavorites(preferences.value.language) }
+                    } else if (offlineOwner != null) {
+                        viewModelScope.launch { accounts.loadOfflineFavorites(preferences.value.language) }
+                    }
                     val current = page.value
                     val returning = saved.get<SecondaryPage>("returnPage")
                     if (current == SecondaryPage.DETAIL || returning == SecondaryPage.DETAIL) {
@@ -117,6 +138,8 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
                     viewModelScope.launch { accounts.refreshFavorites(it) }
                     if (page.value == SecondaryPage.CREATED) viewModelScope.launch { accounts.refreshCreated(it) }
                     if (page.value == SecondaryPage.SUBMISSIONS) viewModelScope.launch { accounts.refreshSubmissions(it) }
+                } else if (accounts.state.value.offlineCachedOwner != null) {
+                    viewModelScope.launch { accounts.loadOfflineFavorites(it) }
                 }
             }
         }
@@ -173,7 +196,10 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
         beginNavigation()
         abandonPendingAccountAction(); saved["page"] = null; saved["pickingLocation"] = false; saved["repickDraftId"] = null
         places.closeDetail(); saved["section"] = value
-        if (value == MainSection.BOOKMARKS && accounts.state.value.user != null) viewModelScope.launch { accounts.refreshFavorites(preferences.value.language) }
+        if (value == MainSection.BOOKMARKS) {
+            if (accounts.state.value.user != null) viewModelScope.launch { accounts.refreshFavorites(preferences.value.language) }
+            else if (accounts.state.value.offlineCachedOwner != null) viewModelScope.launch { accounts.loadOfflineFavorites(preferences.value.language) }
+        }
     }
     fun setQuery(value: String) {
         beginNavigation(); saved["pickingLocation"] = false; saved["repickDraftId"] = null
@@ -295,11 +321,17 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
     fun myPlaces() { beginNavigation(); saved["page"] = SecondaryPage.CREATED; viewModelScope.launch { accounts.refreshCreated(preferences.value.language) } }
     fun mySubmissions() { beginNavigation(); saved["page"] = SecondaryPage.SUBMISSIONS; viewModelScope.launch { accounts.refreshSubmissions(preferences.value.language) } }
     fun deletePlace(id: Long) {
+        if (deletingMarkerIdMutable.value != null) return
+        deletingMarkerIdMutable.value = id
         action {
-            accounts.deleteMarker(id)
-            places.prune(id)
-            if (page.value == SecondaryPage.DETAIL && saved.get<Long>("markerId") == id) {
-                closeSecondary()
+            try {
+                accounts.deleteMarker(id)
+                places.prune(id)
+                if (page.value == SecondaryPage.DETAIL && saved.get<Long>("markerId") == id) {
+                    closeSecondary()
+                }
+            } finally {
+                if (deletingMarkerIdMutable.value == id) deletingMarkerIdMutable.value = null
             }
         }
     }

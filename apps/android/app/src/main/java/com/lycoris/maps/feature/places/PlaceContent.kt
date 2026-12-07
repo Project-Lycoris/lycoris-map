@@ -178,9 +178,7 @@ fun PlaceDetailContent(
     val context = LocalContext.current
     var copiedCoordinates by remember(place.id) { mutableStateOf(false) }
     var confirmDelete by remember(place.id) { mutableStateOf(false) }
-    var deleteRequested by remember(place.id) { mutableStateOf(false) }
     var lightboxPlace by remember(place.id) { mutableStateOf<Marker?>(null) }
-    LaunchedEffect(deleteBusy) { if (!deleteBusy) deleteRequested = false }
 
     LaunchedEffect(copiedCoordinates) {
         if (copiedCoordinates) {
@@ -281,7 +279,7 @@ fun PlaceDetailContent(
         if (canDelete && onDelete != null) {
             OutlinedButton(
                 onClick = { confirmDelete = true },
-                enabled = !deleteBusy && !deleteRequested,
+                enabled = !deleteBusy,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 shape = RoundedCornerShape(22.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
@@ -300,8 +298,8 @@ fun PlaceDetailContent(
             text = { Text(lycorisString(R.string.confirm_delete_place_body, chinese)) },
             confirmButton = {
                 TextButton(
-                    onClick = { confirmDelete = false; deleteRequested = true; onDelete() },
-                    enabled = !deleteBusy && !deleteRequested,
+                    onClick = { confirmDelete = false; onDelete() },
+                    enabled = !deleteBusy,
                 ) {
                     Text(lycorisString(R.string.action_delete_place, chinese), color = MaterialTheme.colorScheme.error)
                 }

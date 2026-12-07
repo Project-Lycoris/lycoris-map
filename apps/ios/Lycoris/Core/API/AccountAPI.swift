@@ -65,10 +65,14 @@ protocol AccountServing: Sendable {
   var baseURL: URL? { get }
   func send(_ request: AccountRequest) async throws -> Data
   func clearSession()
+  func recordSessionOwner(_ publicId: String)
+  func persistedSessionOwner() -> String?
 }
 
 extension AccountServing {
   func clearSession() {}
+  func recordSessionOwner(_ publicId: String) {}
+  func persistedSessionOwner() -> String? { nil }
 }
 
 /// Only this session carries account cookies. Cookies live in an isolated ephemeral
@@ -101,6 +105,14 @@ struct AccountAPI: AccountServing {
 
   func clearSession() {
     cookieVault?.clear(from: cookieStorage)
+  }
+
+  func recordSessionOwner(_ publicId: String) {
+    cookieVault?.saveOwner(publicId)
+  }
+
+  func persistedSessionOwner() -> String? {
+    cookieVault?.loadOwner(matching: cookieStorage)
   }
 
   func send(_ input: AccountRequest) async throws -> Data {

@@ -1,5 +1,6 @@
 import Foundation
 import MapKit
+import Synchronization
 import Testing
 
 @testable import Lycoris
@@ -201,6 +202,58 @@ struct MobileOverhaulTests {
     #expect(await cache.loadFavorites(origin: origin, owner: "owner-2", language: "en") == nil)
   }
 
+  @Test func coldStartOfflineRestoreShowsReadOnlyFavoritesAndWipesOn401OrOwnerChange() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "lycoris-offline-cold-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = OfflinePlaceCache(directory: dir)
+    let api = OverhaulAccountFixture()
+    let origin = try #require(api.baseURL)
+
+    let savedMarker = Marker(
+      id: 81, version: 1, lat: 31.23, lng: 121.47, category: .toilet,
+      title: "Offline Subway Favorite", description: nil, openTimeStart: nil, openTimeEnd: nil,
+      markImage: nil, contentLanguage: "en", isPublic: false, reviewStatus: "PENDING")
+    let gen = await cache.currentPrivateGeneration()
+    await cache.saveFavorites([savedMarker], origin: origin, owner: "owner-1", language: "en", generation: gen)
+    api.recordSessionOwner("owner-1")
+
+    // 1. Cold start offline: /api/me throws URLError -> read-only favorites load while user remains nil.
+    await api.setFailMeOffline(true)
+    let store = AccountStore(api: api, offlineCache: cache)
+    var offlineInvalidations = 0
+    store.onOfflineFavoritesInvalidated = { offlineInvalidations += 1 }
+    await store.restore()
+    #expect(store.user == nil)
+    #expect(store.offlineCachedOwner == "owner-1")
+    #expect(store.bookmarks.map(\.id) == [81])
+    #expect(store.libraryMessage != nil)
+    #expect(offlineInvalidations == 0)
+
+    // 2. Network returns with 401 -> wipes read-only favorites, persisted owner, and disk cache.
+    await api.setFailMeOffline(false)
+    await api.setIdentity(nil)
+    await store.restore()
+    #expect(store.user == nil)
+    #expect(store.offlineCachedOwner == nil)
+    #expect(store.bookmarks.isEmpty)
+    #expect(api.persistedSessionOwner() == nil)
+    #expect(offlineInvalidations == 1)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en") == nil)
+  }
+
+  @Test func submissionsFailureSetsSubmissionsMessageInsteadOfSilentEmptyState() async throws {
+    let api = OverhaulAccountFixture()
+    await api.setFailSubmissions(true)
+    let store = AccountStore(api: api)
+    await store.restore()
+    await store.loadLibrary()
+    #expect(store.submissions.isEmpty)
+    #expect(store.submissionsSupported)
+    #expect(store.submissionsMessage != nil)
+  }
+
   @Test func externalNavigationEscapesQueryDelimitersAndSanitizesBaiduSeparators() throws {
     let shanghai = try #require(GeoPoint(latitude: 31.2304, longitude: 121.4737))
     let trickyTitle = "A&B=C+D#E;F|latlng:0,0"
@@ -309,14 +362,30 @@ struct MobileOverhaulTests {
 
 private actor OverhaulAccountFixture: AccountServing {
   nonisolated let baseURL = URL(string: "https://overhaul.example.test")
+  private nonisolated let persistedOwnerBox = Mutex<String?>(nil)
   var identity: String? = "owner-1"
   var lockoutSeconds: Int?
   var markerDeleted = false
   var failLibrary = false
+  var failMeOffline = false
+  var failSubmissions = false
 
   func setLoginLockout(seconds: Int) { lockoutSeconds = seconds }
   func clearLoginLockout() { lockoutSeconds = nil }
   func setFailLibrary(_ value: Bool) { failLibrary = value }
+  func setFailMeOffline(_ value: Bool) { failMeOffline = value }
+  func setFailSubmissions(_ value: Bool) { failSubmissions = value }
+  func setIdentity(_ value: String?) { identity = value }
+
+  nonisolated func clearSession() {
+    persistedOwnerBox.withLock { $0 = nil }
+  }
+  nonisolated func recordSessionOwner(_ publicId: String) {
+    persistedOwnerBox.withLock { $0 = publicId }
+  }
+  nonisolated func persistedSessionOwner() -> String? {
+    persistedOwnerBox.withLock { $0 }
+  }
 
   func send(_ request: AccountRequest) async throws -> Data {
     switch (request.method, request.path) {
@@ -327,6 +396,7 @@ private actor OverhaulAccountFixture: AccountServing {
       identity = "owner-1"
       return Data(#"{"code":0,"data":{"publicId":"owner-1","username":"owner"}}"#.utf8)
     case ("GET", "api/me"):
+      if failMeOffline { throw URLError(.notConnectedToInternet) }
       guard let identity else { throw AccountFailure(status: 401) }
       return Data("{\"code\":0,\"data\":{\"publicId\":\"\(identity)\",\"username\":\"owner\"}}".utf8)
     case ("GET", "api/markers/me/favorites/details"):
@@ -335,6 +405,7 @@ private actor OverhaulAccountFixture: AccountServing {
     case ("GET", "api/markers/me/created"):
       return Data(markerDeleted ? "[]".utf8 : Self.markerList.utf8)
     case ("GET", "api/markers/me/submissions"):
+      if failSubmissions { throw URLError(.notConnectedToInternet) }
       return Data(markerDeleted ? "[]".utf8 : Self.submissionList.utf8)
     case ("DELETE", "api/markers/10"):
       markerDeleted = true

@@ -183,6 +183,10 @@ class PlaceRepository(
                             offlineCache?.loadFavorites(identity.origin, identity.publicId, language)
                                 ?.firstOrNull { it.id == id }
                         }
+                        ?: accounts?.state?.value?.offlineCachedOwner?.takeIf { accounts.hasUnverifiedSession() }?.let { owner ->
+                            offlineCache?.loadFavorites(origin, owner, language)
+                                ?.firstOrNull { it.id == id }
+                        }
                 } else null
                 synchronized(lock) {
                     if (generation == detailGeneration && (!detailRequestStarted || requestEpoch == accounts?.state?.value?.epoch)) {

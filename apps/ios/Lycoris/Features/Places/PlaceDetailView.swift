@@ -126,12 +126,17 @@ struct PlaceDetailView: View {
               }
               .font(.caption)
               .foregroundStyle(.secondary)
-              .padding(.vertical, 4)
+              .frame(minHeight: 44, alignment: .leading)
               .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(
               String(appLocalized: "Copy coordinates", language: appLanguage)
+            )
+            .accessibilityValue(
+              copiedCoordinates
+                ? String(appLocalized: "Coordinates copied", language: appLanguage)
+                : String(format: "%.5f, %.5f", place.latitude, place.longitude)
             )
             .accessibilityIdentifier("place.copy-coordinates")
           }

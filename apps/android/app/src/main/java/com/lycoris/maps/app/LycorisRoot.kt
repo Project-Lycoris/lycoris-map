@@ -75,6 +75,7 @@ fun LycorisRoot(model: HomeViewModel) {
     val allowInitialCenter by model.allowInitialCenter.collectAsStateWithLifecycle()
     val picking by model.pickingLocation.collectAsStateWithLifecycle()
     val draftId by model.draftId.collectAsStateWithLifecycle()
+    val deletingMarkerId by model.deletingMarkerId.collectAsStateWithLifecycle()
     val drafts by model.container.contributions.drafts.collectAsStateWithLifecycle()
     val zh = preferences.language == Language.ZH
 
@@ -259,7 +260,7 @@ fun LycorisRoot(model: HomeViewModel) {
                                         },
                                         onEdit = { model.edit(place) },
                                         canDelete = isOwner,
-                                        deleteBusy = account.busy,
+                                        deleteBusy = deletingMarkerId == place.id || account.busy,
                                         onDelete = { model.deletePlace(place.id) },
                                     )
                                 }
@@ -326,7 +327,7 @@ fun LycorisRoot(model: HomeViewModel) {
                                     horizontalPadding = 11.dp, referenceLat = refLat, referenceLng = refLng,
                                 )
                             }
-                            MainSection.BOOKMARKS -> if (account.user == null) item(key = "bookmark-sign-in", contentType = "account-prompt") {
+                            MainSection.BOOKMARKS -> if (account.user == null && account.favoritePlaces.isEmpty()) item(key = "bookmark-sign-in", contentType = "account-prompt") {
                                 Column(Modifier.padding(horizontal = 11.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     Text(lycorisString(R.string.bookmarks_sign_in_prompt, preferences.language))
                                     Button(model::account, Modifier.fillMaxWidth()) { Text(lycorisString(R.string.action_log_in_short, preferences.language)) }
@@ -334,7 +335,7 @@ fun LycorisRoot(model: HomeViewModel) {
                             } else placeItems(
                                 PlaceListState(account.favoritePlaces, preferences.language, account.favoritesLoading, account.failure, account.favoritesInitialized),
                                 model.container.clients, account, zh, model::detail,
-                                { model.selectSection(MainSection.BOOKMARKS) },
+                                { model.retryUnverifiedSession(); model.selectSection(MainSection.BOOKMARKS) },
                                 horizontalPadding = 11.dp, referenceLat = refLat, referenceLng = refLng,
                             )
                             MainSection.SETTINGS -> Unit

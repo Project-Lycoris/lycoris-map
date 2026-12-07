@@ -9,7 +9,9 @@
         "/uploads/*",
         "/health",
         "/health/*",
-        "/__lycoris_media_cache/*"
+        "/__lycoris_media_cache/*",
+        "/.well-known/apple-app-site-association",
+        "/.well-known/assetlinks.json"
     ],
     "exclude": []
 }

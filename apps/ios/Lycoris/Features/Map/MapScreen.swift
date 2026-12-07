@@ -542,6 +542,9 @@ struct MapScreen: View {
         applyPreferences()
         requestStartupLocation()
         if !store.isPreview {
+          account.onOfflineFavoritesInvalidated = { [store] in
+            store.closeDetail()
+          }
           account.onMarkerDeleted = { [store] id in
             if store.selectedPlace?.id == String(id) {
               store.closeDetail()
@@ -776,7 +779,9 @@ struct MapScreen: View {
       Group {
         if selectedPlace != nil {
           placeDetails(bottomInset: 12, reportsContentHeight: false)
-        } else if sidebarDestination == .bookmarks && account.user != nil {
+        } else if sidebarDestination == .bookmarks
+          && (account.user != nil || !account.bookmarks.isEmpty)
+        {
           AccountPlacesView(store: account, created: false, onSelect: selectAccountPlace)
             .scrollContentBackground(.hidden)
         } else {
@@ -918,7 +923,9 @@ struct MapScreen: View {
           bottomInset: layout.bottomInset,
           reportsContentHeight: dragTranslation == 0 && contentDragTop == nil
             && detent != .collapsed)
-      } else if sidebarDestination == .bookmarks && account.user != nil {
+      } else if sidebarDestination == .bookmarks
+        && (account.user != nil || !account.bookmarks.isEmpty)
+      {
         NavigationStack {
           AccountPlacesView(store: account, created: false, onSelect: selectAccountPlace)
             .toolbar {
@@ -990,7 +997,7 @@ struct MapScreen: View {
               bottomInset: keyboardHeight > 0 ? 12 : max(layout.bottomInset, 12),
               viewportState: store.viewportState, onRetry: store.retryResults,
               bookmarks: store.isPreview ? bookmarks : account.bookmarks.map(store.presentation),
-              showsBookmarks: account.user != nil,
+              showsBookmarks: account.user != nil || !account.bookmarks.isEmpty,
               bookmarksLoading: account.libraryLoading, bookmarksMessage: account.libraryMessage,
               onBookmarks: {
                 if store.isPreview {
@@ -1108,8 +1115,10 @@ struct MapScreen: View {
   private func selectPlace(_ place: PlacePresentation) {
     sidebarContentVisible = true
     cancelVoiceSearch()
-    if let marker = (account.bookmarks + account.created).first(where: { String($0.id) == place.id }
-    ) {
+    if account.user != nil,
+      let marker = (account.bookmarks + account.created).first(where: { String($0.id) == place.id }
+      )
+    {
       selectAccountPlace(marker)
       return
     }
@@ -1241,6 +1250,10 @@ struct MapScreen: View {
   }
 
   private func selectAccountPlace(_ marker: Marker) {
+    guard account.user != nil else {
+      selectPlace(store.presentation(marker))
+      return
+    }
     sidebarContentVisible = true
     cancelVoiceSearch()
     isSearchFocused = false

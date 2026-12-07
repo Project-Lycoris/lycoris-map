@@ -22,6 +22,18 @@ struct AccountSheet: View {
             .navigationDestination(for: AccountDestination.self) { content($0, user: user) }
         }
         .id(user.publicId)
+      } else if destination == .bookmarks && !store.bookmarks.isEmpty {
+        NavigationStack {
+          AccountPlacesView(store: store, created: false) { marker in
+            dismiss()
+            onSelect(marker)
+          }
+          .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+              Button("Done") { dismiss() }.accessibilityIdentifier("account.close")
+            }
+          }
+        }
       } else {
         AuthenticationView(store: store, onAuthenticated: onAuthenticated) { dismiss() }
       }
@@ -302,7 +314,13 @@ struct AccountPlacesView: View {
       }
       if let message = store.libraryMessage {
         Text(message)
-        Button("Try again") { store.reloadLibrary() }
+        Button("Try again") {
+          if store.user == nil {
+            Task { await store.restore() }
+          } else {
+            store.reloadLibrary()
+          }
+        }
       } else if !store.libraryLoading && places.isEmpty {
         Text(created ? "No places yet." : "No bookmarks yet.").foregroundStyle(.secondary)
       }
@@ -328,7 +346,7 @@ struct AccountPlacesView: View {
                 pendingDeleteMarker = marker
               }
               .disabled(store.isBusy)
-            } else {
+            } else if store.user != nil {
               Button("Remove bookmark", role: .destructive) {
                 Task { await store.toggleBookmark(marker.id) }
               }
@@ -359,7 +377,13 @@ struct AccountPlacesView: View {
       store.message = nil
       contributions?.refreshDrafts()
     }
-    .refreshable { await store.loadLibrary() }
+    .refreshable {
+      if store.user == nil {
+        await store.restore()
+      } else {
+        await store.loadLibrary()
+      }
+    }
   }
 
   private func reviewLabel(_ value: String?) -> String {
@@ -382,7 +406,7 @@ private struct AccountSubmissionsView: View {
       if store.libraryLoading && store.submissions.isEmpty {
         ProgressView()
       }
-      if let message = store.libraryMessage {
+      if let message = store.submissionsMessage ?? store.libraryMessage {
         Text(message)
         Button("Try again") { store.reloadLibrary() }
       } else if !store.libraryLoading && store.submissions.isEmpty {
@@ -405,7 +429,13 @@ private struct AccountSubmissionsView: View {
       }
     }
     .navigationTitle("My Submissions").navigationBarTitleDisplayMode(.inline)
-    .refreshable { await store.loadLibrary() }
+    .refreshable {
+      if store.user == nil {
+        await store.restore()
+      } else {
+        await store.loadLibrary()
+      }
+    }
   }
 
   private func rowContent(_ submission: Submission) -> some View {

@@ -429,3 +429,66 @@ test('OSM tile proxy blocks cross-site hotlinking and sends nosniff header', asy
     assert.equal(allowed.headers.get('X-Content-Type-Options'), 'nosniff')
     assert.equal(upstreamCalled, true)
 })
+
+test('well-known Universal Links and Android App Links endpoints return 404 when unconfigured and valid JSON when configured', async () => {
+    for (const path of [
+        '/.well-known/apple-app-site-association',
+        '/.well-known/assetlinks.json',
+    ]) {
+        const unconfigured = await worker.fetch(new Request(`https://lycoris-map.com${path}`), {})
+        assert.equal(unconfigured.status, 404)
+        assert.equal(unconfigured.headers.get('Cache-Control'), 'no-store')
+
+        const post = await worker.fetch(
+            new Request(`https://lycoris-map.com${path}`, { method: 'POST' }),
+            {},
+        )
+        assert.equal(post.status, 405)
+        assert.equal(post.headers.get('Allow'), 'GET, HEAD')
+    }
+
+    const aasa = await worker.fetch(
+        new Request('https://lycoris-map.com/.well-known/apple-app-site-association'),
+        { IOS_APP_IDS: 'AB12CD34EF.com.lycoris.maps, invalid-id' },
+    )
+    assert.equal(aasa.status, 200)
+    assert.equal(aasa.headers.get('Content-Type'), 'application/json; charset=utf-8')
+    assert.deepEqual(await aasa.json(), {
+        applinks: {
+            details: [
+                {
+                    appIDs: ['AB12CD34EF.com.lycoris.maps'],
+                    components: [
+                        { '/': '/maps', '?': { markerId: '?*' } },
+                        { '/': '/maps/', '?': { markerId: '?*' } },
+                    ],
+                },
+            ],
+        },
+    })
+
+    const fp = 'aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99'
+    const assetlinks = await worker.fetch(
+        new Request('https://lycoris-map.cn/.well-known/assetlinks.json'),
+        { ANDROID_SHA256_CERT_FINGERPRINTS: `${fp}, not-a-fingerprint` },
+    )
+    assert.equal(assetlinks.status, 200)
+    assert.equal(assetlinks.headers.get('Content-Type'), 'application/json; charset=utf-8')
+    assert.deepEqual(await assetlinks.json(), [
+        {
+            relation: ['delegate_permission/common.handle_all_urls'],
+            target: {
+                namespace: 'android_app',
+                package_name: 'com.lycoris.maps',
+                sha256_cert_fingerprints: [fp.toUpperCase()],
+            },
+        },
+    ])
+
+    const head = await worker.fetch(
+        new Request('https://www.lycoris-map.com/.well-known/assetlinks.json', { method: 'HEAD' }),
+        { ANDROID_SHA256_CERT_FINGERPRINTS: fp },
+    )
+    assert.equal(head.status, 200)
+    assert.equal(await head.text(), '')
+})

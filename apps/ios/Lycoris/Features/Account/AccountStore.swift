@@ -21,6 +21,10 @@ final class AccountStore {
   private(set) var libraryLoading = false
   private(set) var bookmarkStatusLoading = false
   private(set) var libraryMessage: String?
+  private(set) var submissionsMessage: String?
+  /// Non-nil when `bookmarks` currently displays read-only offline cache for a persisted
+  /// session cookie whose live `/api/me` verification failed due to a network outage.
+  private(set) var offlineCachedOwner: String?
   private(set) var avatar: Data?
   private(set) var selectedMarker: Marker?
   private(set) var selectedPhoto: Data?
@@ -40,6 +44,7 @@ final class AccountStore {
   private var libraryTask: Task<Void, Never>?
   private var detailTask: Task<Void, Never>?
   @ObservationIgnored var onPrivateDataInvalidated: (() -> Void)?
+  @ObservationIgnored var onOfflineFavoritesInvalidated: (() -> Void)?
   @ObservationIgnored var onMarkerDeleted: ((Int64) -> Void)?
 
   var baseURL: URL? { api.baseURL }
@@ -49,8 +54,15 @@ final class AccountStore {
     guard language != value else { return }
     language = value
     message = nil
-    reloadLibrary()
-    if let selectedMarker { select(selectedMarker) }
+    if user != nil {
+      reloadLibrary()
+      if let selectedMarker { select(selectedMarker) }
+    } else if let owner = offlineCachedOwner {
+      let token = epoch
+      let generation = identityGeneration
+      bookmarks = []
+      Task { await loadOfflineFavorites(owner: owner, token: token, generation: generation) }
+    }
   }
 
   init(api: any AccountServing = AccountAPI(), offlineCache: OfflinePlaceCache? = nil) {
@@ -101,8 +113,29 @@ final class AccountStore {
       if (error as? AccountFailure)?.status == 401 {
         expire()
       } else {
-        message = failureMessage(error)
+        let failureText = failureMessage(error)
+        message = failureText
+        if user == nil, let owner = api.persistedSessionOwner(), !owner.isEmpty {
+          await loadOfflineFavorites(
+            owner: owner, token: token, generation: generation, errorMessage: failureText)
+        }
       }
+    }
+  }
+
+  private func loadOfflineFavorites(
+    owner: String, token: UUID, generation: UUID, errorMessage: String? = nil
+  ) async {
+    guard let cache = offlineCache, let origin = api.baseURL else { return }
+    await cacheOpsTask?.value
+    let cached = await cache.loadFavorites(origin: origin, owner: owner, language: language)
+    guard token == epoch, generation == identityGeneration, user == nil else { return }
+    if let cached, !cached.isEmpty {
+      bookmarks = cached
+      offlineCachedOwner = owner
+      if let errorMessage { libraryMessage = errorMessage }
+    } else {
+      bookmarks = []
     }
   }
 
@@ -399,6 +432,7 @@ final class AccountStore {
     libraryLoading = true
     bookmarkStatusLoading = !hasLoadedBookmarks
     libraryMessage = nil
+    submissionsMessage = nil
     defer {
       if generation == libraryGeneration {
         libraryLoading = false
@@ -420,13 +454,19 @@ final class AccountStore {
         if let fetched {
           submissionsSupported = true
           submissions = fetched
+          submissionsMessage = nil
         } else {
           submissionsSupported = false
           submissions = []
+          submissionsMessage = nil
         }
       } catch {
         guard matches(owner, token), generation == libraryGeneration else { return }
-        if (error as? AccountFailure)?.status == 401 { handle(error, owner: owner) }
+        if (error as? AccountFailure)?.status == 401 {
+          handle(error, owner: owner)
+        } else {
+          submissionsMessage = failureMessage(error)
+        }
       }
       if user?.avatarUrl != nil {
         do {
@@ -709,8 +749,10 @@ final class AccountStore {
   }
 
   private func accept(_ value: AccountUser) {
-    if let old = user?.publicId, old != value.publicId {
-      // Switching directly between two accounts wipes all private disk caches immediately.
+    let previousOwner = user?.publicId ?? offlineCachedOwner
+    if let previousOwner, previousOwner != value.publicId {
+      // Switching between two accounts (or recovering online under a different owner than
+      // the offline cache) wipes all private disk caches immediately.
       invalidatePrivateData()
     } else if user == nil {
       // Cold-start restore (or fresh login after an explicit wipe): reset in-memory state
@@ -718,7 +760,9 @@ final class AccountStore {
       invalidatePrivateData(preservingOwnerOnDisk: value.publicId)
     }
     user = value
+    offlineCachedOwner = nil
     hasVerifiedIdentity = true
+    api.recordSessionOwner(value.publicId)
   }
 
   private func matches(_ owner: String, _ token: UUID) -> Bool {
@@ -732,6 +776,9 @@ final class AccountStore {
   }
 
   private func invalidatePrivateData(preservingOwnerOnDisk ownerToPreserve: String? = nil) {
+    if ownerToPreserve == nil && offlineCachedOwner != nil {
+      onOfflineFavoritesInvalidated?()
+    }
     onPrivateDataInvalidated?()
     epoch = UUID()
     identityGeneration = UUID()
@@ -744,6 +791,8 @@ final class AccountStore {
     libraryGeneration = UUID()
     libraryLoading = false
     libraryMessage = nil
+    submissionsMessage = nil
+    offlineCachedOwner = nil
     bookmarks = []
     created = []
     submissions = []
