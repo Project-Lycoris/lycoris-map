@@ -1,6 +1,7 @@
 package com.lycoris.maps.core.network
 
 import com.lycoris.maps.core.model.Marker
+import com.lycoris.maps.core.model.Submission
 import com.lycoris.maps.core.model.User
 import kotlinx.serialization.Serializable
 import okhttp3.MultipartBody
@@ -155,6 +156,12 @@ interface LycorisApi {
 
     @GET("api/markers/me/created")
     suspend fun createdPlaces(@Query("lang") language: String): Response<List<Marker>>
+
+    @GET("api/markers/me/submissions")
+    suspend fun mySubmissions(@Query("lang") language: String): Response<List<Submission>>
+
+    @DELETE("api/markers/{id}")
+    suspend fun deleteMarker(@Path("id") id: Long): Response<Unit>
 
     @POST("api/markers/{id}/favorite")
     suspend fun addFavorite(@Path("id") id: Long): Response<Unit>

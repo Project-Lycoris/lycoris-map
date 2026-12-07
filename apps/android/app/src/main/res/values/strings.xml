@@ -1,6 +1,212 @@
 <resources>
     <string name="app_name">Lycoris</string>
     <string name="map_attribution">© OpenStreetMap contributors</string>
+    <string name="map_attribution_tianditu">© Tianditu</string>
     <string name="map_loading">Loading map…</string>
     <string name="map_failure">Map could not load. Check your connection and try again.</string>
+
+    <!-- Navigation & sections -->
+    <string name="section_explore">Explore</string>
+    <string name="section_bookmarks">Bookmarks</string>
+    <string name="section_settings">Settings</string>
+    <string name="title_find_nearby">Find Nearby</string>
+    <string name="title_positions">Positions</string>
+    <string name="title_search_results">Search results</string>
+    <string name="title_nearby">Nearby</string>
+    <string name="title_place_details">Place details</string>
+    <string name="title_account">Account</string>
+    <string name="title_my_places">My places</string>
+    <string name="title_my_submissions">My submissions</string>
+    <string name="title_contribute">Contribute</string>
+
+    <!-- Search & Map controls -->
+    <string name="search_placeholder">Search Positions</string>
+    <string name="voice_search">Voice search</string>
+    <string name="voice_prompt">Say the place you’re looking for…</string>
+    <string name="tool_map_source">Map source</string>
+    <string name="tool_nearby">Nearby places</string>
+    <string name="tool_contribute">Contribute a place</string>
+    <string name="tool_locate">Locate me</string>
+    <string name="map_unavailable_notice">Map unavailable. Retry or choose another map source.</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_change_map">Change map</string>
+    <string name="action_close">Close</string>
+    <string name="action_dismiss_message">Dismiss message</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_done">Done</string>
+    <string name="action_remove">Remove</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_clear">Clear</string>
+    <string name="filter_open_now">Open now</string>
+
+    <!-- Location picking -->
+    <string name="picking_notice">Tap the map to choose a place.</string>
+    <string name="picking_use_center">Use map center</string>
+    <string name="picking_center_reticle">Map center target</string>
+
+    <!-- Categories -->
+    <string name="category_toilet_plural">Accessible Toilets</string>
+    <string name="category_nursing_plural">Nursing Rooms</string>
+    <string name="category_medical_plural">Medical Institutions</string>
+    <string name="category_toilet">Accessible toilet</string>
+    <string name="category_nursing">Nursing room</string>
+    <string name="category_medical">Medical institution</string>
+    <string name="category_other">Other</string>
+
+    <!-- Places & details -->
+    <string name="places_empty">No places found in this area.</string>
+    <string name="place_unavailable">This place is no longer available.</string>
+    <string name="nearby_center_hint">Searching near the map center</string>
+    <string name="bookmarks_sign_in_prompt">Sign in to bookmark places\nor contribute.</string>
+    <string name="action_log_in_short">Log in</string>
+    <string name="photo_previous">Previous photo</string>
+    <string name="photo_next">Next photo</string>
+    <string name="photo_unavailable">Photo unavailable</string>
+    <string name="photo_of">Photo of %1$s</string>
+    <string name="photo_tap_hint">Tap to view full screen</string>
+    <string name="status_pending_review">Pending review</string>
+    <string name="status_approved">Approved</string>
+    <string name="status_rejected">Not approved</string>
+    <string name="status_unknown_review">Unknown review status</string>
+    <string name="status_open_now">Open now</string>
+    <string name="status_closed_now">Closed now</string>
+    <string name="status_closing_soon">Closing soon</string>
+    <string name="action_share_place">Share place</string>
+    <string name="action_edit_place">Edit place</string>
+    <string name="action_navigate">Navigate</string>
+    <string name="action_bookmark_place">Bookmark place</string>
+    <string name="action_remove_bookmark">Remove bookmark</string>
+    <string name="action_delete_place">Delete place</string>
+    <string name="confirm_delete_place_title">Delete this place?</string>
+    <string name="confirm_delete_place_body">This removes the place from public listings and your places list.</string>
+    <string name="updated_at_label">Updated %1$s</string>
+    <string name="copy_coordinates">Copy coordinates</string>
+    <string name="coordinates_copied">Coordinates copied</string>
+
+    <!-- External navigation & browser -->
+    <string name="nav_choose_app">Choose a navigation app</string>
+    <string name="nav_no_app_title">No navigation app available</string>
+    <string name="nav_no_app_body">You can view the destination in a browser.</string>
+    <string name="nav_open_website">Open map website</string>
+    <string name="error_no_browser">No browser is available.</string>
+    <string name="error_no_share_app">No sharing app is available.</string>
+
+    <!-- Settings & About -->
+    <string name="setting_language">Choose Language</string>
+    <string name="setting_search_type">Search Type</string>
+    <string name="setting_range">Searching Range</string>
+    <string name="setting_range_dialog">Search range</string>
+    <string name="setting_distance">Distance</string>
+    <string name="setting_map_source">Map Source</string>
+    <string name="setting_about">About Lycoris Maps</string>
+    <string name="map_source_tencent_unconfigured">Tencent Maps is not configured yet.</string>
+    <string name="map_source_tianditu_unconfigured">Tianditu is not configured yet.</string>
+    <string name="map_source_google_unconfigured">Google Maps is not configured yet.</string>
+    <string name="map_source_google_unavailable">Google Play services are unavailable on this device.</string>
+    <string name="about_version">Version %1$s</string>
+    <string name="about_tagline">Across mountains and seas, together.</string>
+    <string name="about_description">A simple map for finding accessible toilets, nursing rooms, and medical institutions.</string>
+    <string name="about_github">View on GitHub</string>
+    <string name="about_link_failed">Could not open the link. Visit the address above in your browser.</string>
+    <string name="about_thanks">Thank you to all our contributors.</string>
+
+    <!-- Tencent Privacy -->
+    <string name="tencent_privacy_title">Use Tencent Maps</string>
+    <string name="tencent_privacy_body">Tencent Maps SDK processes device, network and map-viewing information to provide the map. Read its privacy policy before continuing, or keep using OSM.</string>
+    <string name="tencent_privacy_link">Tencent Location Services privacy policy</string>
+    <string name="tencent_privacy_accept">Agree and continue</string>
+    <string name="tencent_privacy_use_osm">Use OSM</string>
+
+    <!-- Account & Submissions -->
+    <string name="account_restoring">Restoring your session…</string>
+    <string name="account_not_signed_in">Not signed in</string>
+    <string name="account_avatar">Avatar</string>
+    <string name="account_photo_read_error">This image could not be read. Choose another image.</string>
+    <string name="account_password_reset_notice">Password reset. Sign in with your new password.</string>
+    <string name="account_username_or_email">Username or Email</string>
+    <string name="account_password">Password</string>
+    <string name="account_log_in">Log In</string>
+    <string name="account_try_again_in">Try again in %1$ds</string>
+    <string name="account_forgot_password">Forgot password?</string>
+    <string name="account_create_account">Create an Account</string>
+    <string name="account_username">Username</string>
+    <string name="account_display_name_optional">Display Name (optional)</string>
+    <string name="account_display_name">Display Name</string>
+    <string name="account_email">Email</string>
+    <string name="account_verification_code">Verification Code</string>
+    <string name="account_code_sent">A code has been sent. It expires in 10 minutes.</string>
+    <string name="account_resend_in">Resend in %1$ds</string>
+    <string name="account_sending">Sending…</string>
+    <string name="account_send_code">Send code</string>
+    <string name="account_register">Register</string>
+    <string name="account_already_have_account">Already have an account? Log In</string>
+    <string name="account_new_password">New Password</string>
+    <string name="account_confirm_password">Confirm Password</string>
+    <string name="account_confirm_new_password">Confirm New Password</string>
+    <string name="account_current_password">Current Password</string>
+    <string name="account_reset_password">Reset Password</string>
+    <string name="account_back_to_login">Back to login</string>
+    <string name="account_change_avatar">Change Avatar</string>
+    <string name="account_edit_profile">Edit Profile</string>
+    <string name="account_change_password">Change Password</string>
+    <string name="account_my_places">My Places</string>
+    <string name="account_my_submissions">My Submissions</string>
+    <string name="account_log_out">Log Out</string>
+    <string name="account_sign_out_local">Sign out on this device</string>
+    <string name="account_pronouns">Pronouns</string>
+    <string name="account_bio">Bio</string>
+    <string name="account_save">Save</string>
+    <string name="account_password_mismatch">The new passwords do not match.</string>
+    <string name="account_hide_password">Hide password</string>
+    <string name="account_show_password">Show password</string>
+    <string name="submissions_empty">No submissions yet.</string>
+    <string name="submission_kind_marker">New place</string>
+    <string name="submission_kind_edit">Content changes</string>
+    <string name="submission_kind_image">Photo submission</string>
+
+    <!-- Contributions -->
+    <string name="drafts_heading">Drafts · On this device</string>
+    <string name="draft_unfinished">Unfinished draft</string>
+    <string name="draft_unavailable">This draft is unavailable. Return and try again.</string>
+    <string name="contribution_change_location">Change location</string>
+    <string name="contribution_place_name">Place name</string>
+    <string name="contribution_venue_type">Venue type</string>
+    <string name="contribution_description">Description</string>
+    <string name="contribution_opening_hours">Opening hours (optional)</string>
+    <string name="contribution_from">From</string>
+    <string name="contribution_to">To</string>
+    <string name="contribution_clear_hours">Clear hours</string>
+    <string name="contribution_hours_overnight">Overnight hours (closes next day)</string>
+    <string name="contribution_hours_24h">Open 24 hours</string>
+    <string name="contribution_hours_incomplete">Select both opening and closing times, or clear hours.</string>
+    <string name="contribution_hours_note">Opening hours note</string>
+    <string name="contribution_remove_photo">Remove photo</string>
+    <string name="contribution_add_photos">Add photos</string>
+    <string name="contribution_replace_photo">Replace photo</string>
+    <string name="contribution_autosave_hint">Your draft is saved automatically. Submissions are reviewed.</string>
+    <string name="contribution_submit">Submit</string>
+    <string name="contribution_submitted">Submitted for review.</string>
+    <string name="contribution_uncertain_edit">The submission result is uncertain. Check My places before editing again; this request will not be resent automatically.</string>
+    <string name="contribution_submitting">Submitting. This will continue when the connection returns.</string>
+    <string name="contribution_remove_draft">Remove local draft</string>
+    <string name="contribution_discard_body">Remove this local draft? Submitted content will remain unchanged.</string>
+    <string name="contribution_make_primary">Make primary</string>
+    <string name="contribution_make_primary_cd">Make %1$s primary</string>
+
+    <!-- Permissions & Device -->
+    <string name="perm_settings_title">Permissions and Settings</string>
+    <string name="perm_open_settings">Open Settings</string>
+    <string name="perm_location_body">Allow location access for Lycoris in system settings to locate yourself and find nearby places.</string>
+    <string name="perm_location_service_body">Turn on device location so Lycoris can find your current position.</string>
+    <string name="perm_microphone_body">Allow microphone access in system settings, then tap voice search again to start.</string>
+    <string name="perm_settings_failed">System settings could not be opened. Open them manually.</string>
+    <string name="perm_location_denied">Location is not allowed. You can still move the map to find places.</string>
+    <string name="perm_mic_denied">Microphone access is not allowed. Text search is still available.</string>
+    <string name="perm_local_net_denied">Local network access was not allowed. Enable it in app permissions to connect to test services.</string>
+    <string name="perm_mic_unavailable">The microphone is unavailable. Check system permissions and the microphone switch.</string>
+    <string name="location_timed_out">Location timed out. Retry or move the map.</string>
+    <string name="location_disabled">Device location is turned off. Enable it or continue moving the map.</string>
+    <string name="location_unavailable">Location is currently unavailable. Retry or move the map.</string>
+    <string name="voice_unavailable">On-device speech input is unavailable on this device. Use text search.</string>
+    <string name="voice_perm_required">Microphone access is unavailable. Check permissions or use text search.</string>
 </resources>

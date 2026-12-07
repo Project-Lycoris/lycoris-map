@@ -45,6 +45,14 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="lycoris-map.com" android:path="/maps" />
                 <data android:scheme="https" android:host="lycoris-map.com" android:path="/maps/" />
+                <data android:scheme="https" android:host="lycoris-map.cn" android:path="/maps" />
+                <data android:scheme="https" android:host="lycoris-map.cn" android:path="/maps/" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="lycoris" android:host="maps" />
             </intent-filter>
         </activity>
     </application>

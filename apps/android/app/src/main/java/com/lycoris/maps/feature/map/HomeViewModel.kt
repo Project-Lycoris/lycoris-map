@@ -29,19 +29,29 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
-enum class SecondaryPage { SEARCH, NEARBY, DETAIL, ACCOUNT, CREATED, CONTRIBUTION }
+enum class SecondaryPage { SEARCH, NEARBY, DETAIL, ACCOUNT, CREATED, SUBMISSIONS, CONTRIBUTION }
 
 class HomeViewModel(application: Application, private val saved: SavedStateHandle) : AndroidViewModel(application) {
     val container = (application as LycorisApplication).container
     val preferences = container.preferences.state
     val accounts = container.accounts
-    val places = PlaceRepository(container.clients.publicApi, viewModelScope, accounts)
+    val places = PlaceRepository(
+        container.clients.publicApi,
+        viewModelScope,
+        accounts,
+        offlineCache = container.offlineCache,
+        origin = container.clients.origin.toString(),
+    )
     val search = places.searchResults(preferences.map { it.searchType }.distinctUntilChanged())
         .stateIn(viewModelScope, SharingStarted.Eagerly, PlaceListState())
     val section = saved.getStateFlow("section", MainSection.EXPLORE)
     val page = saved.getStateFlow<SecondaryPage?>("page", null)
     val query = saved.getStateFlow("query", "")
     val nearbyCategory = saved.getStateFlow("nearby", PlaceCategory.ACCESSIBLE_TOILET)
+    val selectedCategories: StateFlow<Set<PlaceCategory>> = saved.getStateFlow("filterCategories", emptyList<String>())
+        .map { raw -> raw.mapNotNull { wire -> PlaceCategory.entries.firstOrNull { it.wireValue == wire } }.toSet() }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+    val openNowOnly: StateFlow<Boolean> = saved.getStateFlow("filterOpenNow", false)
     private val notices = AppNotices()
     val notice: StateFlow<String?> = notices.state
     private val viewportPolicy = ViewportPolicy()
@@ -80,6 +90,7 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
                         saved.get<Long>("markerId")?.let { places.loadDetail(it, preferences.value.language) }
                     }
                     if (user != null && current == SecondaryPage.CREATED) viewModelScope.launch { accounts.refreshCreated(preferences.value.language) }
+                    if (user != null && current == SecondaryPage.SUBMISSIONS) viewModelScope.launch { accounts.refreshSubmissions(preferences.value.language) }
                 }
         }
         viewModelScope.launch {
@@ -96,6 +107,7 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
                 if (accounts.state.value.user != null) {
                     viewModelScope.launch { accounts.refreshFavorites(it) }
                     if (page.value == SecondaryPage.CREATED) viewModelScope.launch { accounts.refreshCreated(it) }
+                    if (page.value == SecondaryPage.SUBMISSIONS) viewModelScope.launch { accounts.refreshSubmissions(it) }
                 }
             }
         }
@@ -140,6 +152,14 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
     private fun leaveAccountForNavigation() {
         if (page.value == SecondaryPage.ACCOUNT) abandonPendingAccountAction()
     }
+    fun toggleCategory(category: PlaceCategory) {
+        val current = selectedCategories.value
+        val next = if (category in current) current - category else current + category
+        saved["filterCategories"] = next.map { it.wireValue }.sorted()
+    }
+    fun toggleOpenNow() { saved["filterOpenNow"] = !openNowOnly.value }
+    fun clearFilters() { saved["filterCategories"] = emptyList<String>(); saved["filterOpenNow"] = false }
+
     fun selectSection(value: MainSection) {
         beginNavigation()
         abandonPendingAccountAction(); saved["page"] = null; saved["pickingLocation"] = false
@@ -181,18 +201,41 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
         beginNavigation()
         leaveAccountForNavigation(); saved["allowInitialCenter"] = false
         if (accounts.state.value.user == null) { saved["pendingContribution"] = true; account() }
-        else { saved["page"] = null; saved["pickingLocation"] = true }
+        else { saved["repickDraftId"] = null; saved["page"] = null; saved["pickingLocation"] = true }
     }
-    fun cancelPicking() { beginNavigation(); saved["pickingLocation"] = false }
+    fun repickLocation(id: String) {
+        beginNavigation()
+        leaveAccountForNavigation(); saved["allowInitialCenter"] = false
+        saved["repickDraftId"] = id
+        saved["page"] = null
+        saved["pickingLocation"] = true
+    }
+    fun cancelPicking() {
+        beginNavigation()
+        val repickId = saved.get<String>("repickDraftId")
+        saved["repickDraftId"] = null
+        saved["pickingLocation"] = false
+        if (repickId != null) {
+            saved["draftId"] = repickId
+            saved["page"] = SecondaryPage.CONTRIBUTION
+        }
+    }
     fun pickLocation(latitude: Double, longitude: Double) {
         if (!pickingLocation.value || creatingDraft) return
         val navigation = beginNavigation()
+        val repickId = saved.get<String>("repickDraftId")
         creatingDraft = true
         action {
             try {
-                val draft = container.contributions.createDraft(latitude, longitude, preferences.value.language.tag)
+                val targetDraftId = if (repickId != null) {
+                    container.contributions.updateLocation(repickId, latitude, longitude)
+                    repickId
+                } else {
+                    container.contributions.createDraft(latitude, longitude, preferences.value.language.tag)
+                }
                 if (navigationGeneration == navigation && pickingLocation.value) {
-                    saved["draftId"] = draft
+                    saved["repickDraftId"] = null
+                    saved["draftId"] = targetDraftId
                     saved["pickingLocation"] = false
                     saved["page"] = SecondaryPage.CONTRIBUTION
                 }
@@ -236,6 +279,16 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
         if (section.value == MainSection.BOOKMARKS) viewModelScope.launch { accounts.refreshFavorites(preferences.value.language) }
     }
     fun myPlaces() { beginNavigation(); saved["page"] = SecondaryPage.CREATED; viewModelScope.launch { accounts.refreshCreated(preferences.value.language) } }
+    fun mySubmissions() { beginNavigation(); saved["page"] = SecondaryPage.SUBMISSIONS; viewModelScope.launch { accounts.refreshSubmissions(preferences.value.language) } }
+    fun deletePlace(id: Long) {
+        action {
+            accounts.deleteMarker(id)
+            places.prune(id)
+            if (page.value == SecondaryPage.DETAIL && saved.get<Long>("markerId") == id) {
+                closeSecondary()
+            }
+        }
+    }
     fun closeSecondary() {
         beginNavigation()
         val previous = if (page.value == SecondaryPage.ACCOUNT) saved.get<SecondaryPage>("returnPage") else null
@@ -255,6 +308,7 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
             )
             SecondaryPage.DETAIL -> saved.get<Long>("markerId")?.let { places.loadDetail(it, language) }
             SecondaryPage.CREATED -> if (accounts.state.value.user != null) viewModelScope.launch { accounts.refreshCreated(language) }
+            SecondaryPage.SUBMISSIONS -> if (accounts.state.value.user != null) viewModelScope.launch { accounts.refreshSubmissions(language) }
             else -> Unit
         }
     }

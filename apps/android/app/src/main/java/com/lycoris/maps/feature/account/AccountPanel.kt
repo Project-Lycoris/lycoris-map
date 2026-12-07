@@ -6,9 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import java.io.IOException
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -36,11 +34,13 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lycoris.maps.R
 import com.lycoris.maps.core.data.AccountRepository
 import com.lycoris.maps.core.data.SessionIdentity
 import com.lycoris.maps.core.data.isRegistrableUsername
 import com.lycoris.maps.core.designsystem.LycorisTextStyles
-import com.lycoris.maps.core.designsystem.LycorisColors
+import com.lycoris.maps.core.designsystem.localizedFor
+import com.lycoris.maps.core.designsystem.lycorisString
 import com.lycoris.maps.core.media.PhotoFailure
 import com.lycoris.maps.core.media.PhotoImporter
 import com.lycoris.maps.core.model.Language
@@ -48,10 +48,12 @@ import com.lycoris.maps.core.model.User
 import com.lycoris.maps.core.network.ApiClients
 import com.lycoris.maps.core.network.ApiFailure
 import com.lycoris.maps.feature.map.groupShape
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -66,6 +68,7 @@ fun AccountPanel(
     onSignedIn: () -> Unit,
     onClose: () -> Unit,
     onMyPlaces: () -> Unit,
+    onMySubmissions: () -> Unit = {},
 ) {
     val account by accounts.state.collectAsStateWithLifecycle()
     var passwordReset by remember { mutableStateOf(false) }
@@ -100,13 +103,15 @@ fun AccountPanel(
                 AccountNotice(accountFailureMessage(failure, language, effectivePage), language) { action.dismiss(); logoutAction.dismiss(); accounts.dismissFailure() }
             }
             action.photoFailure?.let {
-                AccountNotice(language.text("无法读取这张图片，请选择另一张图片。", "This image could not be read. Choose another image."), language) { action.dismiss() }
+                AccountNotice(lycorisString(R.string.account_photo_read_error, language), language) { action.dismiss() }
             }
             if (passwordReset && effectivePage == AccountPage.LOGIN) {
-                AccountNotice(language.text("密码已重置，请使用新密码登录。", "Password reset. Sign in with your new password."), language) { passwordReset = false }
+                AccountNotice(lycorisString(R.string.account_password_reset_notice, language), language) { passwordReset = false }
             }
             when (effectivePage) {
-                AccountPage.LOGIN -> LoginForm(language, busy,
+                AccountPage.LOGIN -> LoginForm(
+                    language = language,
+                    busy = busy,
                     onSubmit = { username, password -> submit {
                         passwordReset = false
                         val user = accounts.login(username, password)
@@ -114,8 +119,11 @@ fun AccountPanel(
                     } },
                     onRegister = { currentOnPage(AccountPage.REGISTER) },
                     onForgot = { currentOnPage(AccountPage.RESET) },
+                    lockedUntilMs = account.loginLockedUntilMs,
                 )
-                AccountPage.REGISTER -> RegisterForm(language, busy,
+                AccountPage.REGISTER -> RegisterForm(
+                    language = language,
+                    busy = busy,
                     onSubmit = { username, nickname, email, password, code -> submit {
                         val user = accounts.register(username, nickname, email, password, code)
                         if (accounts.identity()?.publicId == user.publicId) currentOnSignedIn()
@@ -124,7 +132,10 @@ fun AccountPanel(
                     failure = action.failure,
                     onSendCode = { email -> accounts.sendEmailCode(email, false, if (language == Language.ZH) "zh" else "en"); Unit },
                 )
-                AccountPage.RESET -> RecoveryForm(language, busy, action.failure,
+                AccountPage.RESET -> RecoveryForm(
+                    language = language,
+                    busy = busy,
+                    failure = action.failure,
                     onSendCode = { email -> accounts.sendEmailCode(email, true, if (language == Language.ZH) "zh" else "en"); Unit },
                     onSubmit = { email, code, password -> submit {
                         accounts.resetPassword(email, code, password)
@@ -134,10 +145,19 @@ fun AccountPanel(
                     onLogin = { currentOnPage(AccountPage.LOGIN) },
                 )
                 AccountPage.PROFILE -> account.user?.let { user ->
-                    ProfileContent(user, account.epoch, accounts, clients, language, busy, action,
+                    ProfileContent(
+                        user = user,
+                        epoch = account.epoch,
+                        accounts = accounts,
+                        clients = clients,
+                        language = language,
+                        busy = busy,
+                        action = action,
+                        submissionsSupported = account.submissionsSupported,
                         onEdit = { currentOnPage(AccountPage.EDIT_PROFILE) },
                         onPassword = { currentOnPage(AccountPage.PASSWORD) },
                         onMyPlaces = onMyPlaces,
+                        onMySubmissions = onMySubmissions,
                         onLogout = {
                             keyboard?.hide()
                             focus.clearFocus()
@@ -200,27 +220,55 @@ private class AccountAction(private val scope: CoroutineScope) {
 }
 
 @Composable
-internal fun LoginForm(language: Language, busy: Boolean, onSubmit: (String, String) -> Unit, onRegister: () -> Unit, onForgot: () -> Unit = {}) {
+internal fun LoginForm(
+    language: Language,
+    busy: Boolean,
+    onSubmit: (String, String) -> Unit,
+    onRegister: () -> Unit,
+    onForgot: () -> Unit = {},
+    lockedUntilMs: Long = 0L,
+) {
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    val ready = username.isNotBlank() && password.isNotEmpty() && !busy
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(lockedUntilMs) {
+        while (lockedUntilMs > System.currentTimeMillis()) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+        now = System.currentTimeMillis()
+    }
+    val remaining = ((lockedUntilMs - now + 999) / 1000).coerceAtLeast(0L)
+    val locked = remaining > 0L
+    val ready = username.isNotBlank() && password.isNotEmpty() && !busy && !locked
+    val buttonLabel = if (locked) lycorisString(R.string.account_try_again_in, language, remaining)
+    else lycorisString(R.string.account_log_in, language)
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        AccountField(username, { username = it }, language.text("账号或邮箱", "Username or Email"), enabled = !busy, keyboardType = KeyboardType.Email)
-        AccountField(password, { password = it }, language.text("密码", "Password"), enabled = !busy, password = true, language = language,
-            imeAction = ImeAction.Done, onDone = { if (ready) onSubmit(username, password) })
-        AccountButton(language.text("登录", "Log In"), busy, ready) { onSubmit(username, password) }
+        AccountField(username, { username = it }, lycorisString(R.string.account_username_or_email, language), enabled = !busy, keyboardType = KeyboardType.Email)
+        AccountField(
+            password, { password = it }, lycorisString(R.string.account_password, language),
+            enabled = !busy, password = true, language = language,
+            imeAction = ImeAction.Done, onDone = { if (ready) onSubmit(username, password) },
+        )
+        AccountButton(buttonLabel, busy, ready) { onSubmit(username, password) }
         TextButton(onClick = onForgot, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-            Text(language.text("忘记密码？", "Forgot password?"))
+            Text(lycorisString(R.string.account_forgot_password, language))
         }
         TextButton(onClick = onRegister, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-            Text(language.text("创建账号", "Create an Account"), textAlign = TextAlign.Center)
+            Text(lycorisString(R.string.account_create_account, language), textAlign = TextAlign.Center)
         }
     }
 }
 
 @Composable
-internal fun RegisterForm(language: Language, busy: Boolean, onSubmit: (String, String, String, String, String) -> Unit, onLogin: () -> Unit,
-    failure: ApiFailure? = null, onSendCode: suspend (String) -> Unit) {
+internal fun RegisterForm(
+    language: Language,
+    busy: Boolean,
+    onSubmit: (String, String, String, String, String) -> Unit,
+    onLogin: () -> Unit,
+    failure: ApiFailure? = null,
+    onSendCode: suspend (String) -> Unit,
+) {
     var username by remember { mutableStateOf("") }
     var nickname by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
@@ -230,23 +278,32 @@ internal fun RegisterForm(language: Language, busy: Boolean, onSubmit: (String, 
     val usernameRejected = !isRegistrableUsername(username)
     val ready = username.isNotBlank() && !usernameRejected && email.isNotBlank() && password.isNotEmpty() && code.length == 6 && !busy
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        AccountField(username, { username = it }, language.text("账号", "Username"), enabled = !busy,
-            isError = usernameRejected, supportingText = if (usernameRejected) language.usernameRule() else null)
-        AccountField(nickname, { nickname = it }, language.text("昵称（可选）", "Display Name (optional)"), enabled = !busy, capitalization = KeyboardCapitalization.Words)
-        AccountField(email, { email = it }, language.text("邮箱", "Email"), enabled = !busy, keyboardType = KeyboardType.Email)
-        AccountField(password, { password = it }, language.text("密码", "Password"), enabled = !busy, password = true, language = language,
-            imeAction = ImeAction.Next)
+        AccountField(
+            username, { username = it }, lycorisString(R.string.account_username, language), enabled = !busy,
+            isError = usernameRejected, supportingText = if (usernameRejected) language.usernameRule() else null,
+        )
+        AccountField(nickname, { nickname = it }, lycorisString(R.string.account_display_name_optional, language), enabled = !busy, capitalization = KeyboardCapitalization.Words)
+        AccountField(email, { email = it }, lycorisString(R.string.account_email, language), enabled = !busy, keyboardType = KeyboardType.Email)
+        AccountField(password, { password = it }, lycorisString(R.string.account_password, language), enabled = !busy, password = true, language = language, imeAction = ImeAction.Next)
         val codeBlocked = EmailCodeField(email, code, { code = it }, language, busy, failure, onSendCode)
-        AccountButton(language.text("注册", "Register"), busy, ready && !codeBlocked) { onSubmit(username, nickname, email, password, code) }
+        AccountButton(lycorisString(R.string.account_register, language), busy, ready && !codeBlocked) { onSubmit(username, nickname, email, password, code) }
         TextButton(onClick = onLogin, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-            Text(language.text("已有账号？登录", "Already have an account? Log In"), textAlign = TextAlign.Center)
+            Text(lycorisString(R.string.account_already_have_account, language), textAlign = TextAlign.Center)
         }
     }
 }
 
 @Composable
-private fun EmailCodeField(email: String, code: String, onCode: (String) -> Unit, language: Language,
-    busy: Boolean, failure: ApiFailure?, send: suspend (String) -> Unit): Boolean {
+private fun EmailCodeField(
+    email: String,
+    code: String,
+    onCode: (String) -> Unit,
+    language: Language,
+    busy: Boolean,
+    failure: ApiFailure?,
+    send: suspend (String) -> Unit,
+): Boolean {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val currentEmail by rememberUpdatedState(email)
     var sending by remember { mutableStateOf(false) }
@@ -263,49 +320,68 @@ private fun EmailCodeField(email: String, code: String, onCode: (String) -> Unit
         }
     }
     LaunchedEffect(failure) { if (failure != null) receiveFailure(failure) }
-    LaunchedEffect(Unit) { while (true) { now = System.currentTimeMillis(); kotlinx.coroutines.delay(1000) } }
+    LaunchedEffect(Unit) { while (true) { now = System.currentTimeMillis(); delay(1000) } }
     val remaining = ((maxOf(retryAt, lockedUntil) - now + 999) / 1000).coerceAtLeast(0)
-    AccountField(code, { onCode(it.filter { c -> c in '0'..'9' }.take(6)) }, language.text("验证码", "Verification Code"),
-        enabled = !busy && !sending && lockedUntil <= now, keyboardType = KeyboardType.Number)
-    OutlinedButton(onClick = {
-        if (!sending) {
-            sending = true; notice = null
-            val recipient = email
-            scope.launch {
-                try {
-                    send(recipient)
-                    if (currentEmail != recipient) return@launch
-                    onCode(""); retryAt = System.currentTimeMillis() + 60000
-                    notice = language.text("验证码已发送，10 分钟内有效。", "A code has been sent. It expires in 10 minutes.")
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (error: ApiFailure) { if (currentEmail == recipient) receiveFailure(error) }
-                finally { sending = false }
+    AccountField(
+        code, { onCode(it.filter { c -> c in '0'..'9' }.take(6)) }, lycorisString(R.string.account_verification_code, language),
+        enabled = !busy && !sending && lockedUntil <= now, keyboardType = KeyboardType.Number,
+    )
+    OutlinedButton(
+        onClick = {
+            if (!sending) {
+                sending = true; notice = null
+                val recipient = email
+                scope.launch {
+                    try {
+                        send(recipient)
+                        if (currentEmail != recipient) return@launch
+                        onCode(""); retryAt = System.currentTimeMillis() + 60000
+                        notice = context.localizedFor(language).getString(R.string.account_code_sent)
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (error: ApiFailure) { if (currentEmail == recipient) receiveFailure(error) }
+                    finally { sending = false }
+                }
             }
-        }
-    }, enabled = !busy && !sending && remaining == 0L && email.contains('@'),
-        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp), shape = RoundedCornerShape(22.dp)) {
-        Text(if (remaining > 0) language.text("${remaining} 秒后重发", "Resend in ${remaining}s")
-            else if (sending) language.text("正在发送…", "Sending…") else language.text("发送验证码", "Send code"))
+        },
+        enabled = !busy && !sending && remaining == 0L && email.contains('@'),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+        shape = RoundedCornerShape(22.dp),
+    ) {
+        Text(
+            if (remaining > 0) lycorisString(R.string.account_resend_in, language, remaining)
+            else if (sending) lycorisString(R.string.account_sending, language)
+            else lycorisString(R.string.account_send_code, language),
+        )
     }
     notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
     return sending || lockedUntil > now
 }
 
 @Composable
-private fun RecoveryForm(language: Language, busy: Boolean, failure: ApiFailure?, onSendCode: suspend (String) -> Unit,
-    onSubmit: (String, String, String) -> Unit, onLogin: () -> Unit) {
+private fun RecoveryForm(
+    language: Language,
+    busy: Boolean,
+    failure: ApiFailure?,
+    onSendCode: suspend (String) -> Unit,
+    onSubmit: (String, String, String) -> Unit,
+    onLogin: () -> Unit,
+) {
     var email by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
     LaunchedEffect(email) { code = "" }
-    AccountField(email, { email = it }, language.text("邮箱", "Email"), enabled = !busy, keyboardType = KeyboardType.Email)
-    AccountField(password, { password = it }, language.text("新密码", "New Password"), enabled = !busy, password = true, language = language)
-    AccountField(confirmation, { confirmation = it }, language.text("确认密码", "Confirm Password"), enabled = !busy, password = true, language = language)
+    AccountField(email, { email = it }, lycorisString(R.string.account_email, language), enabled = !busy, keyboardType = KeyboardType.Email)
+    AccountField(password, { password = it }, lycorisString(R.string.account_new_password, language), enabled = !busy, password = true, language = language)
+    AccountField(confirmation, { confirmation = it }, lycorisString(R.string.account_confirm_password, language), enabled = !busy, password = true, language = language)
     val codeBlocked = EmailCodeField(email, code, { code = it }, language, busy, failure, onSendCode)
-    AccountButton(language.text("重置密码", "Reset Password"), busy,
-        !busy && !codeBlocked && email.contains('@') && code.length == 6 && password.length >= 4 && password == confirmation) { onSubmit(email, code, password) }
-    TextButton(onClick = onLogin, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text(language.text("返回登录", "Back to login")) }
+    AccountButton(
+        lycorisString(R.string.account_reset_password, language), busy,
+        !busy && !codeBlocked && email.contains('@') && code.length == 6 && password.length >= 4 && password == confirmation,
+    ) { onSubmit(email, code, password) }
+    TextButton(onClick = onLogin, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+        Text(lycorisString(R.string.account_back_to_login, language))
+    }
 }
 
 @Composable
@@ -317,9 +393,11 @@ private fun ProfileContent(
     language: Language,
     busy: Boolean,
     action: AccountAction,
+    submissionsSupported: Boolean,
     onEdit: () -> Unit,
     onPassword: () -> Unit,
     onMyPlaces: () -> Unit,
+    onMySubmissions: () -> Unit,
     onLogout: () -> Unit,
     canClearLocalSession: Boolean = false,
     onClearLocalSession: () -> Unit = {},
@@ -345,7 +423,9 @@ private fun ProfileContent(
         AccountAvatar(user, epoch, clients, language, Modifier.size(72.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(user.displayName, style = MaterialTheme.typography.titleLarge)
-            user.email?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = LycorisColors.SecondaryText) }
+            user.email?.takeIf { it.isNotBlank() }?.let {
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
     TextButton(
@@ -357,30 +437,33 @@ private fun ProfileContent(
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
     ) {
         if (busy) CircularProgressIndicator(Modifier.padding(end = 10.dp).size(18.dp), strokeWidth = 2.dp)
-        Text(language.text("更改头像", "Change Avatar"), textAlign = TextAlign.Center)
+        Text(lycorisString(R.string.account_change_avatar, language), textAlign = TextAlign.Center)
+    }
+    val rows = buildList {
+        add(lycorisString(R.string.account_edit_profile, language) to onEdit)
+        add(lycorisString(R.string.account_change_password, language) to onPassword)
+        add(lycorisString(R.string.account_my_places, language) to onMyPlaces)
+        if (submissionsSupported) add(lycorisString(R.string.account_my_submissions, language) to onMySubmissions)
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf(
-            language.text("编辑个人资料", "Edit Profile") to onEdit,
-            language.text("更改密码", "Change Password") to onPassword,
-            language.text("我的点位", "My Places") to onMyPlaces,
-        ).forEachIndexed { index, (label, callback) ->
+        rows.forEachIndexed { index, (label, callback) ->
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 66.dp).clip(groupShape(index, 3)).background(LycorisColors.Card)
+                Modifier.fillMaxWidth().heightIn(min = 66.dp).clip(groupShape(index, rows.size))
+                    .background(MaterialTheme.colorScheme.secondaryContainer)
                     .clickable(enabled = !busy, role = Role.Button, onClick = callback).padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(label, Modifier.weight(1f), style = LycorisTextStyles.SettingsRow)
-                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.padding(start = 4.dp).size(20.dp), tint = LycorisColors.Plum)
+                Text(label, Modifier.weight(1f), style = LycorisTextStyles.SettingsRow, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.padding(start = 4.dp).size(20.dp), tint = MaterialTheme.colorScheme.primary)
             }
         }
     }
     OutlinedButton(onClick = onLogout, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(24.dp)) {
-        Text(language.text("退出登录", "Log Out"), textAlign = TextAlign.Center)
+        Text(lycorisString(R.string.account_log_out, language), textAlign = TextAlign.Center)
     }
     if (canClearLocalSession) {
         TextButton(onClick = onClearLocalSession, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-            Text(language.text("仅在此设备上清除登录状态", "Sign out on this device"), textAlign = TextAlign.Center)
+            Text(lycorisString(R.string.account_sign_out_local, language), textAlign = TextAlign.Center)
         }
     }
 }
@@ -391,11 +474,14 @@ private fun EditProfileForm(user: User, language: Language, busy: Boolean, onSav
     var pronouns by remember(user.publicId, user.pronouns) { mutableStateOf(user.pronouns.orEmpty()) }
     var signature by remember(user.publicId, user.signature) { mutableStateOf(user.signature.orEmpty()) }
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        AccountField(nickname, { nickname = it }, language.text("昵称", "Display Name"), enabled = !busy, capitalization = KeyboardCapitalization.Words)
-        AccountField(pronouns, { pronouns = it }, language.text("代词", "Pronouns"), enabled = !busy)
-        AccountField(signature, { signature = it }, language.text("个人简介", "Bio"), enabled = !busy, singleLine = false, capitalization = KeyboardCapitalization.Sentences,
-            imeAction = ImeAction.Done, onDone = { if (!busy) onSave(nickname, pronouns, signature) })
-        AccountButton(language.text("保存", "Save"), busy, !busy) { onSave(nickname, pronouns, signature) }
+        AccountField(nickname, { nickname = it }, lycorisString(R.string.account_display_name, language), enabled = !busy, capitalization = KeyboardCapitalization.Words)
+        AccountField(pronouns, { pronouns = it }, lycorisString(R.string.account_pronouns, language), enabled = !busy)
+        AccountField(
+            signature, { signature = it }, lycorisString(R.string.account_bio, language),
+            enabled = !busy, singleLine = false, capitalization = KeyboardCapitalization.Sentences,
+            imeAction = ImeAction.Done, onDone = { if (!busy) onSave(nickname, pronouns, signature) },
+        )
+        AccountButton(lycorisString(R.string.account_save, language), busy, !busy) { onSave(nickname, pronouns, signature) }
     }
 }
 
@@ -407,12 +493,15 @@ internal fun PasswordForm(language: Language, busy: Boolean, onSave: (String, St
     val mismatch = confirmation.isNotEmpty() && new != confirmation
     val ready = old.isNotEmpty() && new.isNotEmpty() && new == confirmation && !busy
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        AccountField(old, { old = it }, language.text("当前密码", "Current Password"), enabled = !busy, password = true, language = language)
-        AccountField(new, { new = it }, language.text("新密码", "New Password"), enabled = !busy, password = true, language = language)
-        AccountField(confirmation, { confirmation = it }, language.text("确认新密码", "Confirm New Password"), enabled = !busy, password = true, language = language, isError = mismatch,
-            imeAction = ImeAction.Done, onDone = { if (ready) onSave(old, new) })
-        if (mismatch) Text(language.text("两次输入的密码不一致。", "The new passwords do not match."), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
-        AccountButton(language.text("更改密码", "Change Password"), busy, ready) { onSave(old, new) }
+        AccountField(old, { old = it }, lycorisString(R.string.account_current_password, language), enabled = !busy, password = true, language = language)
+        AccountField(new, { new = it }, lycorisString(R.string.account_new_password, language), enabled = !busy, password = true, language = language)
+        AccountField(
+            confirmation, { confirmation = it }, lycorisString(R.string.account_confirm_new_password, language),
+            enabled = !busy, password = true, language = language, isError = mismatch,
+            imeAction = ImeAction.Done, onDone = { if (ready) onSave(old, new) },
+        )
+        if (mismatch) Text(lycorisString(R.string.account_password_mismatch, language), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+        AccountButton(lycorisString(R.string.account_change_password, language), busy, ready) { onSave(old, new) }
     }
 }
 
@@ -435,6 +524,8 @@ private fun AccountField(
 ) {
     var revealed by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
+    val hideDesc = lycorisString(R.string.account_hide_password, language)
+    val showDesc = lycorisString(R.string.account_show_password, language)
     OutlinedTextField(
         value = value,
         onValueChange = onValue,
@@ -459,8 +550,7 @@ private fun AccountField(
         keyboardActions = KeyboardActions(onNext = { focus.moveFocus(androidx.compose.ui.focus.FocusDirection.Next) }, onDone = { onDone() }),
         trailingIcon = if (password) ({
             IconButton(onClick = { revealed = !revealed }, enabled = enabled, modifier = Modifier.size(48.dp)) {
-                Icon(if (revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                    if (revealed) language.text("隐藏密码", "Hide password") else language.text("显示密码", "Show password"))
+                Icon(if (revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, if (revealed) hideDesc else showDesc)
             }
         }) else null,
     )
@@ -479,7 +569,7 @@ private fun AccountNotice(message: String, language: Language, onDismiss: () -> 
     Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.errorContainer) {
         Row(Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }, verticalAlignment = Alignment.CenterVertically) {
             Text(message, Modifier.weight(1f).padding(start = 16.dp, top = 12.dp, bottom = 12.dp), color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodyMedium)
-            IconButton(onDismiss, Modifier.size(48.dp)) { Icon(Icons.Rounded.Close, language.text("关闭提示", "Dismiss message")) }
+            IconButton(onDismiss, Modifier.size(48.dp)) { Icon(Icons.Rounded.Close, lycorisString(R.string.action_dismiss_message, language)) }
         }
     }
 }

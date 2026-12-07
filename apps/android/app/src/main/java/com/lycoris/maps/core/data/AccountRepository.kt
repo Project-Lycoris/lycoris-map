@@ -1,7 +1,9 @@
 package com.lycoris.maps.core.data
 
+import com.lycoris.maps.core.data.cache.OfflineReadCache
 import com.lycoris.maps.core.model.Language
 import com.lycoris.maps.core.model.Marker
+import com.lycoris.maps.core.model.Submission
 import com.lycoris.maps.core.model.User
 import com.lycoris.maps.core.model.validMarkers
 import com.lycoris.maps.core.network.ApiClients
@@ -33,6 +35,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -54,10 +57,14 @@ data class AccountState(
     val favoritesInitialized: Boolean = false,
     val favoritePlaces: List<Marker> = emptyList(),
     val createdPlaces: List<Marker> = emptyList(),
+    val submissions: List<Submission> = emptyList(),
+    val submissionsSupported: Boolean = true,
     val privateLanguage: Language? = null,
     val favoritesLoading: Boolean = false,
     val createdLoading: Boolean = false,
+    val submissionsLoading: Boolean = false,
     val pendingFavoriteIds: Set<Long> = emptySet(),
+    val loginLockedUntilMs: Long = 0L,
 )
 
 /** Session transitions and writes share a gate; reads are cancelled on an epoch change. */
@@ -66,9 +73,14 @@ class AccountRepository(
     private val apiForEpoch: (Long) -> LycorisApi,
     private val scope: CoroutineScope,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val offlineCache: OfflineReadCache? = null,
 ) {
-    constructor(clients: ApiClients, scope: CoroutineScope, io: CoroutineDispatcher = Dispatchers.IO) :
-        this(clients.cookies, clients::authenticatedApi, scope, io)
+    constructor(
+        clients: ApiClients,
+        scope: CoroutineScope,
+        io: CoroutineDispatcher = Dispatchers.IO,
+        offlineCache: OfflineReadCache? = null,
+    ) : this(clients.cookies, clients::authenticatedApi, scope, io, offlineCache)
 
     private val mutable = MutableStateFlow(AccountState(epoch = cookies.epoch()))
     val state: StateFlow<AccountState> = mutable.asStateFlow()
@@ -77,6 +89,7 @@ class AccountRepository(
     private var privateScope = newPrivateScope()
     private var favoritesRead = 0L
     private var createdRead = 0L
+    private var submissionsRead = 0L
     private val inaccessiblePlaces = mutableSetOf<Long>()
 
     private fun newPrivateScope(): CoroutineScope = CoroutineScope(
@@ -155,11 +168,15 @@ class AccountRepository(
             try {
                 val user = apiCall { apiForEpoch(epoch).block().validUser() }
                 publishUser(epoch, user)
+                mutable.update { it.copy(loginLockedUntilMs = 0L) }
                 user
             } catch (failure: ApiFailure) {
                 // Login's 401 means invalid credentials, not an additional session-expired event.
+                val lockUntil = if (failure is ApiFailure.Http && failure.serviceCode == 42933) {
+                    System.currentTimeMillis() + (failure.retryAfterSeconds ?: 60).coerceIn(1, 86400) * 1000L
+                } else state.value.loginLockedUntilMs
                 if (state.value.epoch == epoch) {
-                    transition(clearCookies = true, failure = failure)
+                    transition(clearCookies = true, failure = failure, loginLockedUntilMs = lockUntil)
                 }
                 throw failure
             } catch (cancelled: CancellationException) {
@@ -289,34 +306,60 @@ class AccountRepository(
     }
 
     suspend fun refreshFavorites(language: Language) {
-        val epoch = identity()?.epoch ?: return
+        val currentIdentity = identity() ?: return
+        val epoch = currentIdentity.epoch
         val revision = synchronized(sessionLock) {
             if (state.value.epoch != epoch) return
             prepareLanguage(language)
             ++favoritesRead
         }
+        val cacheGeneration = offlineCache?.privateGeneration() ?: 0L
         mutable.update { if (it.epoch == epoch) it.copy(
             favoritesLoading = true, favoritesInitialized = false, failure = null,
             favoritePlaces = if (it.privateLanguage == language) it.favoritePlaces else emptyList(),
             createdPlaces = if (it.privateLanguage == language) it.createdPlaces else emptyList(),
+            submissions = if (it.privateLanguage == language) it.submissions else emptyList(),
             privateLanguage = language,
         ) else it }
         try {
             withAuthenticatedRead { api, _ ->
                 val ids = api.favoriteIds().requireBody().filter { it > 0 }.toSet()
                 val places = api.favoritePlaces(language.tag).requireBody().validMarkers().filter { it.id in ids }
+                val visiblePlaces = places.filterNot { place -> place.id in inaccessiblePlaces }
                 synchronized(sessionLock) {
                     if (favoritesRead == revision) mutable.update { if (it.epoch == epoch && it.privateLanguage == language && it.pendingFavoriteIds.isEmpty()) it.copy(
-                        favoriteIds = ids - inaccessiblePlaces, favoritePlaces = places.filterNot { place -> place.id in inaccessiblePlaces }, favoritesInitialized = true,
+                        favoriteIds = ids - inaccessiblePlaces, favoritePlaces = visiblePlaces, favoritesInitialized = true,
                     ) else it }
+                }
+                if (state.value.epoch == epoch && state.value.user?.publicId == currentIdentity.publicId) {
+                    offlineCache?.saveFavorites(currentIdentity.origin, currentIdentity.publicId, language, visiblePlaces, cacheGeneration)
                 }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: ApiFailure) {
-            // Shared authenticated read publishes a typed error; existing same-language items remain.
-            synchronized(sessionLock) {
-                if (favoritesRead == revision) mutable.update { if (it.epoch == epoch) it.copy(favoritesInitialized = false) else it }
+        } catch (failure: ApiFailure) {
+            if (failure is ApiFailure.Network && offlineCache != null) {
+                val cached = offlineCache.loadFavorites(currentIdentity.origin, currentIdentity.publicId, language)
+                synchronized(sessionLock) {
+                    if (favoritesRead == revision && cached.isNotEmpty()) {
+                        mutable.update {
+                            if (it.epoch == epoch && it.privateLanguage == language && it.favoritePlaces.isEmpty()) {
+                                it.copy(
+                                    favoriteIds = cached.map { m -> m.id }.toSet(),
+                                    favoritePlaces = cached,
+                                    favoritesInitialized = true,
+                                )
+                            } else it
+                        }
+                    } else if (favoritesRead == revision) {
+                        mutable.update { if (it.epoch == epoch) it.copy(favoritesInitialized = false) else it }
+                    }
+                }
+            } else {
+                // Shared authenticated read publishes a typed error; existing same-language items remain.
+                synchronized(sessionLock) {
+                    if (favoritesRead == revision) mutable.update { if (it.epoch == epoch) it.copy(favoritesInitialized = false) else it }
+                }
             }
         } finally {
             synchronized(sessionLock) {
@@ -412,6 +455,62 @@ class AccountRepository(
         }
     }
 
+    suspend fun refreshSubmissions(language: Language) {
+        val epoch = identity()?.epoch ?: return
+        val revision = synchronized(sessionLock) {
+            if (state.value.epoch != epoch) return
+            prepareLanguage(language)
+            ++submissionsRead
+        }
+        mutable.update {
+            if (it.epoch == epoch) it.copy(
+                submissionsLoading = true,
+                submissions = if (it.privateLanguage == language) it.submissions else emptyList(),
+                privateLanguage = language,
+            ) else it
+        }
+        try {
+            withAuthenticatedRead { api, _ ->
+                val items = api.mySubmissions(language.tag).requireBody().distinctBy { it.stableKey }
+                synchronized(sessionLock) {
+                    if (submissionsRead == revision) {
+                        mutable.update {
+                            if (it.epoch == epoch && it.privateLanguage == language) {
+                                it.copy(submissions = items, submissionsSupported = true)
+                            } else it
+                        }
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: ApiFailure) {
+            if (failure is ApiFailure.Http && failure.status == 404) {
+                synchronized(sessionLock) {
+                    if (submissionsRead == revision) {
+                        mutable.update {
+                            if (it.epoch == epoch) it.copy(submissions = emptyList(), submissionsSupported = false, failure = null) else it
+                        }
+                    }
+                }
+            }
+        } finally {
+            synchronized(sessionLock) {
+                if (submissionsRead == revision) mutable.update { if (it.epoch == epoch) it.copy(submissionsLoading = false) else it }
+            }
+        }
+    }
+
+    suspend fun deleteMarker(id: Long) {
+        if (id <= 0L) throw ApiFailure.InvalidInput("marker")
+        withAuthenticatedMutation { api, identity ->
+            api.deleteMarker(id).requireSuccess()
+            prunePlace(id)
+            offlineCache?.removePublicMarker(identity.origin, id)
+            offlineCache?.removeFavorite(identity.origin, identity.publicId, id)
+        }
+    }
+
     fun dismissFailure() { mutable.update { it.copy(failure = null) } }
 
     fun prunePlace(id: Long) = synchronized(sessionLock) {
@@ -420,6 +519,7 @@ class AccountRepository(
             favoriteIds = it.favoriteIds - id,
             favoritePlaces = it.favoritePlaces.filterNot { marker -> marker.id == id },
             createdPlaces = it.createdPlaces.filterNot { marker -> marker.id == id },
+            submissions = it.submissions.filterNot { sub -> sub.markerId == id },
         ) }
     }
 
@@ -427,7 +527,19 @@ class AccountRepository(
         if (state.value.privateLanguage != language) {
             favoritesRead++
             createdRead++
-            mutable.update { it.copy(privateLanguage = language, favoritePlaces = emptyList(), createdPlaces = emptyList(), favoritesInitialized = false, favoritesLoading = false, createdLoading = false) }
+            submissionsRead++
+            mutable.update {
+                it.copy(
+                    privateLanguage = language,
+                    favoritePlaces = emptyList(),
+                    createdPlaces = emptyList(),
+                    submissions = emptyList(),
+                    favoritesInitialized = false,
+                    favoritesLoading = false,
+                    createdLoading = false,
+                    submissionsLoading = false,
+                )
+            }
         }
     }
 
@@ -463,12 +575,19 @@ class AccountRepository(
         failure: ApiFailure? = null,
         initialized: Boolean = true,
         busy: Boolean = false,
+        loginLockedUntilMs: Long = state.value.loginLockedUntilMs,
     ): Long = synchronized(sessionLock) {
         privateScope.cancel()
         privateScope = newPrivateScope()
         favoritesRead++
         createdRead++
+        submissionsRead++
         inaccessiblePlaces.clear()
+        offlineCache?.let { cache ->
+            val invalidated = cache.privateGeneration()
+            cache.advancePrivateGeneration()
+            scope.launch(io) { cache.clearPrivateUpTo(invalidated) }
+        }
         var transitionFailure: ApiFailure? = null
         try {
             cookies.advanceEpoch(clearCookies)
@@ -480,6 +599,7 @@ class AccountRepository(
                 initialized = transitionFailure != null || initialized,
                 busy = transitionFailure == null && busy,
                 epoch = cookies.epoch(), failure = transitionFailure ?: failure,
+                loginLockedUntilMs = loginLockedUntilMs,
             )
         }
         cookies.epoch()

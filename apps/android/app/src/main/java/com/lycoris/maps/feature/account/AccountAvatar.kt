@@ -23,8 +23,9 @@ import coil3.compose.AsyncImage
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
-import com.lycoris.maps.core.designsystem.LycorisColors
+import com.lycoris.maps.R
 import com.lycoris.maps.core.data.AccountState
+import com.lycoris.maps.core.designsystem.lycorisString
 import com.lycoris.maps.core.model.Language
 import com.lycoris.maps.core.model.User
 import com.lycoris.maps.core.network.ApiClients
@@ -34,9 +35,16 @@ import com.lycoris.maps.core.network.ImageVariant
 internal fun SearchAccountAvatar(account: AccountState, clients: ApiClients, language: Language) {
     val user = account.user
     if (user == null) {
-        Box(Modifier.size(36.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) {
-            Icon(Icons.Rounded.Person, contentDescription = language.text("未登录", "Not signed in"),
-                modifier = Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Box(
+            Modifier.size(36.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Rounded.Person,
+                contentDescription = lycorisString(R.string.account_not_signed_in, language),
+                modifier = Modifier.size(24.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     } else key(user.publicId, account.epoch, user.avatarUrl) {
         AccountAvatar(user, account.epoch, clients, language, Modifier.size(36.dp), compact = true)
@@ -57,18 +65,24 @@ internal fun AccountAvatar(user: User, epoch: Long, clients: ApiClients, languag
     DisposableEffect(loader) { onDispose { loader.shutdown() } }
     var loading by remember(resource, user.publicId, epoch) { mutableStateOf(resource != null) }
     var failed by remember(resource, user.publicId, epoch) { mutableStateOf(false) }
-    Box(modifier.clip(CircleShape).background(LycorisColors.Card), contentAlignment = Alignment.Center) {
-        if (resource == null || failed || loading) Text(initials(user.displayName),
-            style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.headlineSmall, color = LycorisColors.Primary)
+    val avatarDesc = lycorisString(R.string.account_avatar, language)
+    Box(modifier.clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer), contentAlignment = Alignment.Center) {
+        if (resource == null || failed || loading) Text(
+            initials(user.displayName),
+            style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.headlineSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
         if (resource != null && !failed) {
             val request = remember(resource, user.publicId, epoch) {
                 ImageRequest.Builder(context).data(resource.url.toString())
                     .memoryCachePolicy(CachePolicy.DISABLED).diskCachePolicy(CachePolicy.DISABLED)
                     .build()
             }
-            AsyncImage(request, imageLoader = loader, contentDescription = language.text("头像", "Avatar"),
+            AsyncImage(
+                request, imageLoader = loader, contentDescription = avatarDesc,
                 modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
-                onSuccess = { loading = false }, onError = { loading = false; failed = true })
+                onSuccess = { loading = false }, onError = { loading = false; failed = true },
+            )
         }
         if (loading) CircularProgressIndicator(Modifier.size(if (compact) 16.dp else 24.dp), strokeWidth = 2.dp)
     }

@@ -1,0 +1,211 @@
+<resources>
+    <string name="map_attribution">© OpenStreetMap contributors</string>
+    <string name="map_attribution_tianditu">© 天地图</string>
+    <string name="map_loading">正在加载地图…</string>
+    <string name="map_failure">地图暂时无法加载，请检查网络后重试。</string>
+
+    <!-- Navigation & sections -->
+    <string name="section_explore">探索</string>
+    <string name="section_bookmarks">收藏</string>
+    <string name="section_settings">设置</string>
+    <string name="title_find_nearby">查找附近</string>
+    <string name="title_positions">点位</string>
+    <string name="title_search_results">搜索结果</string>
+    <string name="title_nearby">附近点位</string>
+    <string name="title_place_details">点位详情</string>
+    <string name="title_account">账号</string>
+    <string name="title_my_places">我的点位</string>
+    <string name="title_my_submissions">我的提交</string>
+    <string name="title_contribute">贡献点位</string>
+
+    <!-- Search & Map controls -->
+    <string name="search_placeholder">搜索点位</string>
+    <string name="voice_search">语音搜索</string>
+    <string name="voice_prompt">请说出要搜索的点位…</string>
+    <string name="tool_map_source">地图来源</string>
+    <string name="tool_nearby">附近点位</string>
+    <string name="tool_contribute">贡献点位</string>
+    <string name="tool_locate">定位</string>
+    <string name="map_unavailable_notice">地图暂时无法加载，请重试或切换地图来源。</string>
+    <string name="action_retry">重试</string>
+    <string name="action_change_map">切换地图</string>
+    <string name="action_close">关闭</string>
+    <string name="action_dismiss_message">关闭提示</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_done">完成</string>
+    <string name="action_remove">移除</string>
+    <string name="action_delete">删除</string>
+    <string name="action_clear">清除</string>
+    <string name="filter_open_now">正在营业</string>
+
+    <!-- Location picking -->
+    <string name="picking_notice">正在标注模式，请在地图上点击位置。</string>
+    <string name="picking_use_center">使用地图中心</string>
+    <string name="picking_center_reticle">地图中心选点准星</string>
+
+    <!-- Categories -->
+    <string name="category_toilet_plural">无障碍卫生间</string>
+    <string name="category_nursing_plural">母婴室</string>
+    <string name="category_medical_plural">医疗机构</string>
+    <string name="category_toilet">无障碍卫生间</string>
+    <string name="category_nursing">母婴室</string>
+    <string name="category_medical">医疗机构</string>
+    <string name="category_other">其他</string>
+
+    <!-- Places & details -->
+    <string name="places_empty">这个范围内暂时没有点位。</string>
+    <string name="place_unavailable">这个点位已不可用。</string>
+    <string name="nearby_center_hint">以地图中心查找附近</string>
+    <string name="bookmarks_sign_in_prompt">登录后收藏点位\n或参与贡献。</string>
+    <string name="action_log_in_short">登录</string>
+    <string name="photo_previous">上一张</string>
+    <string name="photo_next">下一张</string>
+    <string name="photo_unavailable">图片暂时无法加载</string>
+    <string name="photo_of">%1$s的图片</string>
+    <string name="photo_tap_hint">轻点查看大图</string>
+    <string name="status_pending_review">待审核</string>
+    <string name="status_approved">已通过</string>
+    <string name="status_rejected">未通过</string>
+    <string name="status_unknown_review">审核状态未知</string>
+    <string name="status_open_now">营业中</string>
+    <string name="status_closed_now">已结束营业</string>
+    <string name="status_closing_soon">即将结束营业</string>
+    <string name="action_share_place">分享点位</string>
+    <string name="action_edit_place">编辑点位</string>
+    <string name="action_navigate">导航</string>
+    <string name="action_bookmark_place">收藏点位</string>
+    <string name="action_remove_bookmark">取消收藏</string>
+    <string name="action_delete_place">删除点位</string>
+    <string name="confirm_delete_place_title">确定删除此点位？</string>
+    <string name="confirm_delete_place_body">此操作会将该点位从公开列表和“我的点位”中移除。</string>
+    <string name="updated_at_label">更新于 %1$s</string>
+    <string name="copy_coordinates">复制坐标</string>
+    <string name="coordinates_copied">已复制坐标</string>
+
+    <!-- External navigation & browser -->
+    <string name="nav_choose_app">选择导航应用</string>
+    <string name="nav_no_app_title">没有可用的导航应用</string>
+    <string name="nav_no_app_body">可以在浏览器中查看目的地。</string>
+    <string name="nav_open_website">打开地图网站</string>
+    <string name="error_no_browser">没有可用的浏览器。</string>
+    <string name="error_no_share_app">没有可用的分享应用。</string>
+
+    <!-- Settings & About -->
+    <string name="setting_language">语言</string>
+    <string name="setting_search_type">搜索类型</string>
+    <string name="setting_range">搜索范围</string>
+    <string name="setting_range_dialog">搜索范围</string>
+    <string name="setting_distance">距离</string>
+    <string name="setting_map_source">地图来源</string>
+    <string name="setting_about">关于 Lycoris Maps</string>
+    <string name="map_source_tencent_unconfigured">腾讯地图暂未配置。</string>
+    <string name="map_source_tianditu_unconfigured">天地图暂未配置。</string>
+    <string name="map_source_google_unconfigured">Google Maps 暂未配置。</string>
+    <string name="map_source_google_unavailable">此设备的 Google Play 服务不可用。</string>
+    <string name="about_version">版本 %1$s</string>
+    <string name="about_tagline">一起跨越山与海</string>
+    <string name="about_description">一款简洁的地图，帮你找到无障碍卫生间、母婴室和医疗机构。</string>
+    <string name="about_github">访问 GitHub 仓库</string>
+    <string name="about_link_failed">无法打开链接，请在浏览器中访问上述地址。</string>
+    <string name="about_thanks">感谢所有贡献者。</string>
+
+    <!-- Tencent Privacy -->
+    <string name="tencent_privacy_title">使用腾讯地图</string>
+    <string name="tencent_privacy_body">腾讯地图 SDK 会处理设备、网络及地图浏览信息以提供底图。请阅读隐私政策后选择是否使用；你也可以继续使用 OSM。</string>
+    <string name="tencent_privacy_link">腾讯位置服务隐私政策</string>
+    <string name="tencent_privacy_accept">同意并继续</string>
+    <string name="tencent_privacy_use_osm">使用 OSM</string>
+
+    <!-- Account & Submissions -->
+    <string name="account_restoring">正在恢复登录状态…</string>
+    <string name="account_not_signed_in">未登录</string>
+    <string name="account_avatar">头像</string>
+    <string name="account_photo_read_error">无法读取这张图片，请选择另一张图片。</string>
+    <string name="account_password_reset_notice">密码已重置，请使用新密码登录。</string>
+    <string name="account_username_or_email">账号或邮箱</string>
+    <string name="account_password">密码</string>
+    <string name="account_log_in">登录</string>
+    <string name="account_try_again_in">%1$d 秒后再试</string>
+    <string name="account_forgot_password">忘记密码？</string>
+    <string name="account_create_account">创建账号</string>
+    <string name="account_username">账号</string>
+    <string name="account_display_name_optional">昵称（可选）</string>
+    <string name="account_display_name">昵称</string>
+    <string name="account_email">邮箱</string>
+    <string name="account_verification_code">验证码</string>
+    <string name="account_code_sent">验证码已发送，10 分钟内有效。</string>
+    <string name="account_resend_in">%1$d 秒后重发</string>
+    <string name="account_sending">正在发送…</string>
+    <string name="account_send_code">发送验证码</string>
+    <string name="account_register">注册</string>
+    <string name="account_already_have_account">已有账号？登录</string>
+    <string name="account_new_password">新密码</string>
+    <string name="account_confirm_password">确认密码</string>
+    <string name="account_confirm_new_password">确认新密码</string>
+    <string name="account_current_password">当前密码</string>
+    <string name="account_reset_password">重置密码</string>
+    <string name="account_back_to_login">返回登录</string>
+    <string name="account_change_avatar">更改头像</string>
+    <string name="account_edit_profile">编辑个人资料</string>
+    <string name="account_change_password">更改密码</string>
+    <string name="account_my_places">我的点位</string>
+    <string name="account_my_submissions">我的提交</string>
+    <string name="account_log_out">退出登录</string>
+    <string name="account_sign_out_local">仅在此设备上清除登录状态</string>
+    <string name="account_pronouns">代词</string>
+    <string name="account_bio">个人简介</string>
+    <string name="account_save">保存</string>
+    <string name="account_password_mismatch">两次输入的密码不一致。</string>
+    <string name="account_hide_password">隐藏密码</string>
+    <string name="account_show_password">显示密码</string>
+    <string name="submissions_empty">还没有提交记录。</string>
+    <string name="submission_kind_marker">新增点位</string>
+    <string name="submission_kind_edit">内容修改</string>
+    <string name="submission_kind_image">图片提交</string>
+
+    <!-- Contributions -->
+    <string name="drafts_heading">草稿箱 · 仅保存在本机</string>
+    <string name="draft_unfinished">未完成的草稿</string>
+    <string name="draft_unavailable">草稿不可用，请返回重试。</string>
+    <string name="contribution_change_location">重选位置</string>
+    <string name="contribution_place_name">点位名称</string>
+    <string name="contribution_venue_type">场所类型</string>
+    <string name="contribution_description">描述</string>
+    <string name="contribution_opening_hours">开放时间（可选）</string>
+    <string name="contribution_from">开始</string>
+    <string name="contribution_to">结束</string>
+    <string name="contribution_clear_hours">清除时间</string>
+    <string name="contribution_hours_overnight">跨日营业（次日结束）</string>
+    <string name="contribution_hours_24h">全天 24 小时开放</string>
+    <string name="contribution_hours_incomplete">请同时选择开始和结束时间，或清除开放时间。</string>
+    <string name="contribution_hours_note">营业时间备注</string>
+    <string name="contribution_remove_photo">移除图片</string>
+    <string name="contribution_add_photos">添加图片</string>
+    <string name="contribution_replace_photo">更换图片</string>
+    <string name="contribution_autosave_hint">草稿自动保存。提交后需要审核。</string>
+    <string name="contribution_submit">提交</string>
+    <string name="contribution_submitted">已提交，等待审核。</string>
+    <string name="contribution_uncertain_edit">提交结果尚不确定，请先查看我的点位确认；为避免重复，不会自动重发。</string>
+    <string name="contribution_submitting">正在提交，网络恢复后会继续。</string>
+    <string name="contribution_remove_draft">移除本机草稿</string>
+    <string name="contribution_discard_body">移除这份本机草稿？已经提交的内容不受影响。</string>
+    <string name="contribution_make_primary">设为首选</string>
+    <string name="contribution_make_primary_cd">将%1$s设为首选</string>
+
+    <!-- Permissions & Device -->
+    <string name="perm_settings_title">权限与设置</string>
+    <string name="perm_open_settings">打开设置</string>
+    <string name="perm_location_body">在系统设置中允许 Lycoris 使用位置，便可定位并查找附近点位。</string>
+    <string name="perm_location_service_body">开启设备定位后，Lycoris 才能获取当前位置。</string>
+    <string name="perm_microphone_body">在系统设置中允许麦克风后，再点一次语音搜索即可开始。</string>
+    <string name="perm_settings_failed">无法打开系统设置，请手动打开。</string>
+    <string name="perm_location_denied">未授权定位。你仍然可以移动地图查找点位。</string>
+    <string name="perm_mic_denied">未授权麦克风。你可以继续使用文字搜索。</string>
+    <string name="perm_local_net_denied">未允许本地网络访问，暂时无法连接测试服务。可在应用的系统权限设置中开启。</string>
+    <string name="perm_mic_unavailable">麦克风暂不可用，请检查系统权限与麦克风开关。</string>
+    <string name="location_timed_out">定位超时，请重试或移动地图。</string>
+    <string name="location_disabled">设备定位已关闭。请开启定位，或继续移动地图。</string>
+    <string name="location_unavailable">暂时无法获取位置，请重试或移动地图。</string>
+    <string name="voice_unavailable">此设备暂不支持离线语音输入，请使用文字搜索。</string>
+    <string name="voice_perm_required">麦克风权限不可用，请检查权限或使用文字搜索。</string>
+</resources>

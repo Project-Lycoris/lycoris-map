@@ -12,6 +12,7 @@ import android.util.Log
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -65,6 +66,7 @@ fun PlaceLayers(
     onSelect: (Long) -> Unit,
     location: DeviceLocation? = null,
     heading: HeadingState? = null,
+    pickingLocation: Boolean = false,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current.density
@@ -88,6 +90,7 @@ fun PlaceLayers(
     val renderer = remember(map, density, clusterTypeface) {
         map?.let { PlaceRenderer(state, it, density, clusterTypeface) { id -> selected(id) } }
     }
+    SideEffect { renderer?.pickingLocation = pickingLocation }
 
     DisposableEffect(renderer) {
         renderer?.listen()
@@ -155,6 +158,7 @@ private class PlaceRenderer(
     private val onSelect: (Long) -> Unit,
 ) {
     private var disposed = false
+    var pickingLocation = false
     private var style: Style? = null
     private var artwork: PlaceBitmaps? = null
     private var symbols = emptyList<PlaceSymbol>()
@@ -165,7 +169,7 @@ private class PlaceRenderer(
     private val imageNames = LinkedHashSet<String>()
 
     private val click = MapLibreMap.OnMapClickListener { point ->
-        if (disposed || !state.ready || state.map !== map || style !== map.style) return@OnMapClickListener false
+        if (pickingLocation || disposed || !state.ready || state.map !== map || style !== map.style) return@OnMapClickListener false
         val pixel = map.projection.toScreenLocation(point)
         val reach = 24f * density
         val found = try {

@@ -46,7 +46,10 @@ fun Response<*>.requireSuccess() {
     val code = runCatching { objectValue?.get("code")?.jsonPrimitive?.intOrNull }.getOrNull()
     val message = runCatching { objectValue?.get("message")?.jsonPrimitive?.content }
         .getOrNull()?.take(300)?.filter { !it.isISOControl() || it == '\n' }
-    throw ApiFailure.Http(code(), code, requestId, message, headers()["Retry-After"]?.toIntOrNull())
+    val bodyRetryAfter = runCatching {
+        objectValue?.get("data")?.jsonObject?.get("retryAfterSeconds")?.jsonPrimitive?.intOrNull
+    }.getOrNull()
+    throw ApiFailure.Http(code(), code, requestId, message, headers()["Retry-After"]?.toIntOrNull() ?: bodyRetryAfter)
 }
 
 fun <T : Any> Response<T>.requireBody(): T {

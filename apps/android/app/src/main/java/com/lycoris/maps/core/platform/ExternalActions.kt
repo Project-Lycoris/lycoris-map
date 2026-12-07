@@ -47,8 +47,9 @@ class NavigationLauncher(context: Context, private val tencentDeveloperKey: Stri
         // Re-query at the moment of use: a previously discovered app might have been uninstalled.
         val targets = resolveTargets(destination)
         if (targets.isEmpty()) return ExternalActionResult.NoNavigationApp(urls.webFallback(destination))
-        val chooser = createNavigationChooser(targets.map { it.intent }, title)
-        return if (launch(context, chooser)) ExternalActionResult.Opened
+        // Launch directly when only one navigation app is installed; show the chooser otherwise.
+        val intent = if (targets.size == 1) targets.single().intent else createNavigationChooser(targets.map { it.intent }, title)
+        return if (launch(context, intent)) ExternalActionResult.Opened
         else ExternalActionResult.NoNavigationApp(urls.webFallback(destination))
     }
 
@@ -123,7 +124,6 @@ internal fun createNavigationChooser(intents: List<Intent>, title: String): Inte
         // EXTRA_INITIAL_INTENTS is capped at two additional apps on Android 10+. Alternate intents
         // are resolved as peers; explicit components and package deduplication avoid duplicate rows.
         if (intents.size > 1) putExtra(Intent.EXTRA_ALTERNATE_INTENTS, intents.drop(1).toTypedArray())
-        disallowSingleChoiceAutoLaunch()
     }
 }
 

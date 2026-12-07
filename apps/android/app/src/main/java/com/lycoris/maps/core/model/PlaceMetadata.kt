@@ -49,5 +49,7 @@ fun Marker.hoursLabel(chinese: Boolean): String? {
     if (!openingHoursNote.isNullOrBlank()) return if (chinese) "开放时间见备注" else "See opening hours note"
     val start = time(openTimeStart) ?: return null
     val end = time(openTimeEnd) ?: return null
-    return if (start == end) { if (chinese) "全天开放" else "Open 24 hours" } else "$openTimeStart–$openTimeEnd"
+    if (start == end) return if (chinese) "全天开放" else "Open 24 hours"
+    if (end < start) return if (chinese) "$openTimeStart–$openTimeEnd（次日）" else "$openTimeStart–$openTimeEnd (next day)"
+    return "$openTimeStart–$openTimeEnd"
 }
