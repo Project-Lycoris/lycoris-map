@@ -83,6 +83,7 @@ export function ReviewQueue() {
             all.filter(
                 (item): item is Extract<ReviewItem, { kind: 'edit' }> =>
                     item.kind === 'edit' &&
+                    !isEditProposalPermanentlyStale(item.edit) &&
                     (item.edit.baseMarkerVersion != null ||
                         item.edit.baseContentCurrent != null),
             ),
@@ -474,7 +475,14 @@ export function ReviewQueue() {
         undo.schedule({ items: [item], decision: 'approve' })
     }
     const reject = (item: ReviewItem, reason: string, expectedVersion?: number) => {
-        if (item.kind === 'marker' && conflictedMarkerKeys.has(item.key)) return
+        if (item.kind === 'marker') {
+            const targetVersion = expectedVersion ?? item.marker.version
+            if (
+                conflictedMarkerKeys.has(item.key) ||
+                (conflictedMarkerVersions.get(item.marker.id) ?? -Infinity) >= targetVersion
+            )
+                return
+        }
         const versioned =
             item.kind === 'marker' && expectedVersion !== undefined
                 ? { ...item, marker: { ...item.marker, version: expectedVersion } }
@@ -925,6 +933,11 @@ export function ReviewQueue() {
                         verifying={selectedItem ? verifyingKeys.has(selectedItem.key) : false}
                         versionConflicted={
                             selectedItem ? conflictedMarkerKeys.has(selectedItem.key) : false
+                        }
+                        conflictedMarkerVersion={
+                            selectedItem?.kind === 'marker'
+                                ? conflictedMarkerVersions.get(selectedItem.marker.id)
+                                : undefined
                         }
                     />
                 </div>

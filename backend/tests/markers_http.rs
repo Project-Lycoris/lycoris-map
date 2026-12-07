@@ -1017,8 +1017,24 @@ async fn admin_pending_all_reject_and_translation_invalidation() {
         0
     );
 
-    // 显式状态保留编辑路由 `/content`：带 expectedVersion 时行锁下校验版本（旧版本返回 409 不覆盖），
+    // 显式状态保留编辑路由 `/content`：强制要求 expectedVersion（缺失返回 400、旧版本返回 409 不覆盖），
     // 且编辑已驳回点位时必须保留 REJECTED 状态与拒绝理由。
+    let missing_ver_edit = patch(
+        &env,
+        &format!("/api/admin/markers/{pending_id}/content"),
+        json!({
+            "language": "zh",
+            "title": "缺失版本号应被拒",
+        }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(
+        missing_ver_edit.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        missing_ver_edit.text()
+    );
     let stale_edit = patch(
         &env,
         &format!("/api/admin/markers/{pending_id}/content"),
@@ -1059,7 +1075,38 @@ async fn admin_pending_all_reject_and_translation_invalidation() {
     assert_eq!(rejected_edited_json["reviewStatus"], "REJECTED");
     assert_eq!(rejected_edited_json["version"], json!(2));
 
-    // 版本校验 v2 审核路由：旧 expectedVersion 必须返回 409，匹配版本返回 200。
+    // 版本校验 v2 审核路由：缺省或 null expectedVersion 必须返回 400，旧版本返回 409，匹配版本返回 200。
+    let missing_v2_approve = post_empty(
+        &env,
+        &format!("/api/admin/v2/markers/{pending_id}/approve"),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(missing_v2_approve.status, StatusCode::BAD_REQUEST);
+    let missing_v2_reject = post(
+        &env,
+        &format!("/api/admin/v2/markers/{pending_id}/reject"),
+        json!({ "reason": "缺版本" }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(missing_v2_reject.status, StatusCode::BAD_REQUEST);
+    let missing_v2_batch = post(
+        &env,
+        "/api/admin/v2/moderation/batch",
+        json!({ "items": [{ "kind": "marker", "id": pending_id, "decision": "approve" }] }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(missing_v2_batch.status, StatusCode::BAD_REQUEST);
+    let null_v2_batch = post(
+        &env,
+        "/api/admin/v2/moderation/batch",
+        json!({ "items": [{ "kind": "marker", "id": pending_id, "decision": "reject", "expectedVersion": null }] }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(null_v2_batch.status, StatusCode::BAD_REQUEST);
     let stale_v2_approve = post(
         &env,
         &format!("/api/admin/v2/markers/{pending_id}/approve"),

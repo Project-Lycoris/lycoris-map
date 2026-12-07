@@ -43,6 +43,7 @@ export function ReviewDetail({
     editRequest = 0,
     verifying = false,
     versionConflicted = false,
+    conflictedMarkerVersion,
 }: {
     item: ReviewItem | null
     onApprove: (item: ReviewItem) => void
@@ -57,6 +58,7 @@ export function ReviewDetail({
     editRequest?: number
     verifying?: boolean
     versionConflicted?: boolean
+    conflictedMarkerVersion?: number | undefined
 }) {
     if (!item) return <aside className="review-detail review-detail-empty" aria-label="Details" />
     return (
@@ -71,6 +73,7 @@ export function ReviewDetail({
             editRequest={editRequest}
             verifying={verifying}
             versionConflicted={versionConflicted}
+            conflictedMarkerVersion={conflictedMarkerVersion}
         />
     )
 }
@@ -85,6 +88,7 @@ function DetailBody({
     editRequest,
     verifying,
     versionConflicted,
+    conflictedMarkerVersion,
 }: {
     item: ReviewItem
     onApprove: (item: ReviewItem) => void
@@ -99,6 +103,7 @@ function DetailBody({
     editRequest: number
     verifying: boolean
     versionConflicted: boolean
+    conflictedMarkerVersion: number | undefined
 }) {
     const ui = useAdminUi(),
         work = useAdminWork()
@@ -130,11 +135,17 @@ function DetailBody({
     const consumedReject = useRef(rejectRequest)
     const consumedEdit = useRef(editRequest)
     useEffect(() => {
-        if (rejectRequest !== consumedReject.current) setRejecting(true)
+        if (rejectRequest !== consumedReject.current) {
+            setEditing(false)
+            setRejecting(true)
+        }
         consumedReject.current = rejectRequest
     }, [rejectRequest])
     useEffect(() => {
-        if (editRequest !== consumedEdit.current && item.kind !== 'image') setEditing(true)
+        if (editRequest !== consumedEdit.current && item.kind !== 'image') {
+            setRejecting(false)
+            setEditing(true)
+        }
         consumedEdit.current = editRequest
     }, [editRequest, item.kind])
     useEffect(() => {
@@ -186,7 +197,10 @@ function DetailBody({
                 </DesignButton>
                 <DesignButton
                     ref={rejectTrigger}
-                    onClick={() => setRejecting(true)}
+                    onClick={() => {
+                        setEditing(false)
+                        setRejecting(true)
+                    }}
                     disabled={versionConflicted}
                     aria-keyshortcuts="r"
                     aria-label={ui.message('Reject')}
@@ -195,7 +209,10 @@ function DetailBody({
                 </DesignButton>
                 {item.kind !== 'image' && (
                     <DesignButton
-                        onClick={() => setEditing(true)}
+                        onClick={() => {
+                            setRejecting(false)
+                            setEditing(true)
+                        }}
                         disabled={approveDisabled}
                         aria-keyshortcuts="e"
                         aria-label={ui.message('Modify and approve')}
@@ -208,6 +225,7 @@ function DetailBody({
                 <RejectPanel
                     item={item}
                     stale={stale}
+                    conflictedMarkerVersion={conflictedMarkerVersion}
                     close={closeReject}
                     submit={(reason, expectedVersion) => {
                         setRejecting(false)
@@ -444,11 +462,13 @@ const STALE_REASON = QUICK_REASONS[5]
 export function RejectPanel({
     item,
     stale = false,
+    conflictedMarkerVersion,
     close,
     submit,
 }: {
     item: ReviewItem
     stale?: boolean
+    conflictedMarkerVersion?: number | undefined
     close: () => void
     submit: (reason: string, expectedVersion?: number) => void
 }) {
@@ -459,6 +479,13 @@ export function RejectPanel({
         [quick, setQuick] = useState(stale ? STALE_REASON : ''),
         [text, setText] = useState(''),
         first = useRef<HTMLButtonElement>(null)
+    const baseConflicted =
+        baseVersion !== undefined &&
+        conflictedMarkerVersion !== undefined &&
+        baseVersion <= conflictedMarkerVersion
+    useEffect(() => {
+        if (baseConflicted) close()
+    }, [baseConflicted, close])
     useEffect(() => {
         first.current?.focus()
     }, [])
@@ -495,7 +522,7 @@ export function RejectPanel({
                     event.target instanceof HTMLTextAreaElement
                 ) {
                     event.preventDefault()
-                    if (reasonLength <= 500) submit(reason, baseVersion)
+                    if (reasonLength <= 500 && !baseConflicted) submit(reason, baseVersion)
                 }
             }}
         >
@@ -526,7 +553,7 @@ export function RejectPanel({
             </p>
             <div className="admin-actions">
                 <DesignButton
-                    disabled={reasonLength > 500}
+                    disabled={reasonLength > 500 || baseConflicted}
                     onClick={() => submit(reason, baseVersion)}
                 >
                     {ui.message('Confirm reject')}

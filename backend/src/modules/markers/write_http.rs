@@ -70,15 +70,19 @@ pub fn router() -> Router<AppState> {
             patch(admin_update).delete(admin_delete),
         )
         // 显式保留审核状态与版本校验的管理路由：0013 实例无此路由会返回 404，防止混部滚动升级期间
-        // 忽略 expectedVersion、放过已驳回点位的提案审批，或误把 REJECTED/PENDING 自动发布。
-        .route("/api/admin/markers/{id}/content", patch(admin_update))
-        .route("/api/admin/v2/markers/{id}/approve", post(admin_approve))
-        .route("/api/admin/v2/markers/{id}/reject", post(admin_reject))
+        // 忽略 expectedVersion、放过已驳回点位的提案审批，或误把 REJECTED/PENDING 自动发布；
+        // 且所有 v2 / content 路由强制要求提供 expectedVersion（缺省或 null 返回 400）。
+        .route(
+            "/api/admin/markers/{id}/content",
+            patch(admin_update_content),
+        )
+        .route("/api/admin/v2/markers/{id}/approve", post(admin_approve_v2))
+        .route("/api/admin/v2/markers/{id}/reject", post(admin_reject_v2))
         .route(
             "/api/admin/v2/markers/edit-proposals/{id}/approve",
             post(admin_approve_proposal),
         )
-        .route("/api/admin/v2/moderation/batch", post(admin_batch))
+        .route("/api/admin/v2/moderation/batch", post(admin_batch_v2))
         .route(
             "/api/admin/markers/edit-proposals/{id}/approve",
             post(admin_approve_proposal),
@@ -594,7 +598,24 @@ async fn admin_batch(
     admin: AdminUser,
     body: MarkerJsonBody<BatchRequest>,
 ) -> Response {
-    let request = body.0;
+    admin_batch_inner(state, admin, body.0, false).await
+}
+
+/// POST /api/admin/v2/moderation/batch：强制要求所有点位审核项提供 expectedVersion。
+async fn admin_batch_v2(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    body: MarkerJsonBody<BatchRequest>,
+) -> Response {
+    admin_batch_inner(state, admin, body.0, true).await
+}
+
+async fn admin_batch_inner(
+    state: AppState,
+    admin: AdminUser,
+    request: BatchRequest,
+    require_marker_version: bool,
+) -> Response {
     if request.items.is_empty() || request.items.len() > 50 {
         return web::text(StatusCode::BAD_REQUEST, "批量条数必须为 1–50");
     }
@@ -605,6 +626,12 @@ async fn admin_batch(
         }
         if !matches!(item.decision.as_str(), "approve" | "reject") {
             return web::text(StatusCode::BAD_REQUEST, "decision 不合法");
+        }
+        if require_marker_version && item.kind == "marker" && item.expected_version.is_none() {
+            return web::text(
+                StatusCode::BAD_REQUEST,
+                "v2 批量点位审核必须提供 expectedVersion",
+            );
         }
         if !seen.insert((item.kind.clone(), item.id)) {
             return web::text(StatusCode::BAD_REQUEST, "批量项重复");
@@ -749,12 +776,44 @@ async fn admin_approve(
     Query(query): Query<LangQuery>,
     body: OptionalMarkerJsonBody<ApproveBody>,
 ) -> Response {
+    admin_approve_inner(state, admin, id, headers, query, body, false).await
+}
+
+/// POST /api/admin/v2/markers/{id}/approve：强制要求 expectedVersion。
+#[allow(clippy::too_many_arguments)]
+async fn admin_approve_v2(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Query(query): Query<LangQuery>,
+    body: OptionalMarkerJsonBody<ApproveBody>,
+) -> Response {
+    admin_approve_inner(state, admin, id, headers, query, body, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn admin_approve_inner(
+    state: AppState,
+    admin: AdminUser,
+    id: i64,
+    headers: HeaderMap,
+    query: LangQuery,
+    body: OptionalMarkerJsonBody<ApproveBody>,
+    require_version: bool,
+) -> Response {
     let actor = actor_of(&admin.0);
     let request_language = localization::from_headers(&headers);
     let (changes, expected_version) = match body.0 {
         Some(body) => (body.changes, body.expected_version),
         None => (None, None),
     };
+    if require_version && expected_version.is_none() {
+        return web::text(
+            StatusCode::BAD_REQUEST,
+            "v2 审核接口必须提供 expectedVersion",
+        );
+    }
     match state
         .markers_write
         .approve_marker_with_options(&actor, id, changes, request_language, expected_version)
@@ -777,10 +836,40 @@ async fn admin_reject(
     Query(query): Query<LangQuery>,
     body: OptionalMarkerJsonBody<RejectBody>,
 ) -> Response {
+    admin_reject_inner(state, admin, id, headers, query, body, false).await
+}
+
+/// POST /api/admin/v2/markers/{id}/reject：强制要求 expectedVersion。
+async fn admin_reject_v2(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Query(query): Query<LangQuery>,
+    body: OptionalMarkerJsonBody<RejectBody>,
+) -> Response {
+    admin_reject_inner(state, admin, id, headers, query, body, true).await
+}
+
+async fn admin_reject_inner(
+    state: AppState,
+    admin: AdminUser,
+    id: i64,
+    headers: HeaderMap,
+    query: LangQuery,
+    body: OptionalMarkerJsonBody<RejectBody>,
+    require_version: bool,
+) -> Response {
     let (reason, expected_version) = match body.0 {
         Some(body) => (body.reason, body.expected_version),
         None => (None, None),
     };
+    if require_version && expected_version.is_none() {
+        return web::text(
+            StatusCode::BAD_REQUEST,
+            "v2 审核接口必须提供 expectedVersion",
+        );
+    }
     match state
         .markers_write
         .reject_marker_with_options(&actor_of(&admin.0), id, reason.as_deref(), expected_version)
@@ -803,7 +892,7 @@ struct AdminUpdateBody {
     expected_version: Option<i64>,
 }
 
-/// PATCH /api/admin/markers/{id} 与 /content：管理员直接编辑，不生成提案，支持可选 expectedVersion。
+/// PATCH /api/admin/markers/{id}：管理员直接编辑，不生成提案，支持可选 expectedVersion。
 async fn admin_update(
     State(state): State<AppState>,
     admin: AdminUser,
@@ -812,6 +901,36 @@ async fn admin_update(
     Query(query): Query<LangQuery>,
     MarkerJsonBody(body): MarkerJsonBody<AdminUpdateBody>,
 ) -> Response {
+    admin_update_inner(state, admin, id, headers, query, body, false).await
+}
+
+/// PATCH /api/admin/markers/{id}/content：显式保留审核状态且强制要求 expectedVersion。
+async fn admin_update_content(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Query(query): Query<LangQuery>,
+    MarkerJsonBody(body): MarkerJsonBody<AdminUpdateBody>,
+) -> Response {
+    admin_update_inner(state, admin, id, headers, query, body, true).await
+}
+
+async fn admin_update_inner(
+    state: AppState,
+    admin: AdminUser,
+    id: i64,
+    headers: HeaderMap,
+    query: LangQuery,
+    body: AdminUpdateBody,
+    require_version: bool,
+) -> Response {
+    if require_version && body.expected_version.is_none() {
+        return web::text(
+            StatusCode::BAD_REQUEST,
+            "内容编辑接口必须提供 expectedVersion",
+        );
+    }
     let actor = actor_of(&admin.0);
     let request_language = localization::from_headers(&headers);
     match state

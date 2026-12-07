@@ -81,29 +81,97 @@ function batchBody(entry: QueueEntry, items: ReviewItem[]) {
 }
 
 /**
- * `request` cannot use `keepalive` (its deadline adapter aborts the body read),
- * so page-hide flushes go through a deliberately small fetch that keeps the
- * same-origin Origin header, cookies, JSON headers and contract paths.
+ * Conservative cap under the Fetch Standard's 65,536-byte cumulative in-flight
+ * keepalive body budget, leaving headroom for concurrent requests.
  */
-export function sendKeepalive(requests: QueueEntry[], language: Language) {
+export const KEEPALIVE_BYTE_BUDGET = 60_000
+
+const textEncoder = new TextEncoder()
+function utf8Bytes(value: string): number {
+    return textEncoder.encode(value).byteLength
+}
+
+function pendingKeepaliveBytes(requests: QueueEntry[]): number {
+    let total = 0
     for (const entry of requests) {
         if (entry.items.length === 1 && !entry.batch) {
             const body = singleBody(entry)
+            if (body) total += utf8Bytes(JSON.stringify(body))
+        } else {
+            for (let offset = 0; offset < entry.items.length; offset += 50) {
+                const body = batchBody(entry, entry.items.slice(offset, offset + 50))
+                total += utf8Bytes(JSON.stringify(body))
+            }
+        }
+    }
+    return total
+}
+
+/**
+ * `request` cannot use `keepalive` (its deadline adapter aborts the body read),
+ * so page-hide flushes go through a deliberately small fetch that keeps the
+ * same-origin Origin header, cookies, JSON headers and contract paths.
+ *
+ * Respects both the 50-item API cap and Fetch's 64 KiB cumulative in-flight
+ * keepalive byte budget; returns any entries/items that could not fit so the
+ * caller retains them instead of silently dropping decisions.
+ */
+export function sendKeepalive(requests: QueueEntry[], language: Language): QueueEntry[] {
+    let remainingBytes = KEEPALIVE_BYTE_BUDGET
+    const unflushed: QueueEntry[] = []
+    for (const entry of requests) {
+        if (entry.items.length === 1 && !entry.batch) {
+            const body = singleBody(entry)
+            const serialized = body ? JSON.stringify(body) : ''
+            const size = serialized ? utf8Bytes(serialized) : 0
+            if (size > remainingBytes) {
+                unflushed.push({ ...entry, status: 'pending' })
+                continue
+            }
+            remainingBytes -= size
             void fetch(singlePath(entry, language), {
                 method: 'POST',
                 credentials: 'include',
                 keepalive: true,
                 headers: {
                     Accept: 'application/json, text/plain, */*',
-                    ...(body ? { 'Content-Type': 'application/json' } : {}),
+                    ...(serialized ? { 'Content-Type': 'application/json' } : {}),
                 },
-                ...(body ? { body: JSON.stringify(body) } : {}),
+                ...(serialized ? { body: serialized } : {}),
             }).catch(() => undefined)
         } else {
-            // Navigation must obey the same 50-item API limit as normal saves.
-            for (let offset = 0; offset < entry.items.length; offset += 50) {
-                const body = batchBody(entry, entry.items.slice(offset, offset + 50))
-                void fetch(api.batchModerationPath(body.items), {
+            // Pack items into chunks that satisfy both <= 50 items and the remaining
+            // cumulative keepalive byte budget.
+            let cursor = 0
+            while (cursor < entry.items.length) {
+                const firstChunk = entry.items.slice(cursor, cursor + 1)
+                const firstBody = batchBody(entry, firstChunk)
+                const firstJson = JSON.stringify(firstBody)
+                const firstBytes = utf8Bytes(firstJson)
+                if (firstBytes > remainingBytes) break
+
+                let lo = 1
+                let hi = Math.min(50, entry.items.length - cursor)
+                let bestBody = firstBody
+                let bestJson = firstJson
+                let bestBytes = firstBytes
+                while (lo < hi) {
+                    const mid = Math.ceil((lo + hi) / 2)
+                    const candidateBody = batchBody(entry, entry.items.slice(cursor, cursor + mid))
+                    const candidateJson = JSON.stringify(candidateBody)
+                    const candidateBytes = utf8Bytes(candidateJson)
+                    if (candidateBytes <= remainingBytes) {
+                        lo = mid
+                        bestBody = candidateBody
+                        bestJson = candidateJson
+                        bestBytes = candidateBytes
+                    } else {
+                        hi = mid - 1
+                    }
+                }
+                remainingBytes -= bestBytes
+                cursor += lo
+                void fetch(api.batchModerationPath(bestBody.items), {
                     method: 'POST',
                     credentials: 'include',
                     keepalive: true,
@@ -111,11 +179,19 @@ export function sendKeepalive(requests: QueueEntry[], language: Language) {
                         Accept: 'application/json, text/plain, */*',
                         'Content-Type': 'application/json',
                     },
-                    body: JSON.stringify(body),
+                    body: bestJson,
                 }).catch(() => undefined)
+            }
+            if (cursor < entry.items.length) {
+                unflushed.push({
+                    ...entry,
+                    status: 'pending',
+                    items: entry.items.slice(cursor),
+                })
             }
         }
     }
+    return unflushed
 }
 
 export function useUndoQueue({
@@ -184,29 +260,38 @@ export function useUndoQueue({
                 onRestore(entry.items)
             }
             if (entry.items.length === 1 && !entry.batch) {
-                const item = entry.items[0]!
+                dispatchedCounts.current.set(entry.id, 0)
+                let dispatchedItem: ReviewItem | null = null
                 try {
                     await runRef.current(
-                        (signal) =>
-                            api.moderate(
-                                plural[item.kind],
-                                item.id,
+                        (signal) => {
+                            const currentItem = entry.items[0]
+                            if (!currentItem) return Promise.resolve()
+                            dispatchedItem = currentItem
+                            dispatchedCounts.current.set(entry.id, 1)
+                            return api.moderate(
+                                plural[currentItem.kind],
+                                currentItem.id,
                                 entry.decision,
                                 languageRef.current,
                                 signal,
                                 {
                                     reason: entry.reason,
-                                    ...(item.kind === 'marker'
-                                        ? { expectedVersion: item.marker.version }
+                                    ...(currentItem.kind === 'marker'
+                                        ? { expectedVersion: currentItem.marker.version }
                                         : {}),
                                 },
-                            ),
+                            )
+                        },
                         undefined,
                     )
                     drop(entry.id)
-                    void onCommit(entry.items)
+                    if (dispatchedItem) void onCommit([dispatchedItem])
                 } catch (error) {
-                    await fail(error)
+                    if (entry.items.length) await fail(error)
+                    else drop(entry.id)
+                } finally {
+                    dispatchedCounts.current.delete(entry.id)
                 }
                 return
             }
@@ -219,14 +304,19 @@ export function useUndoQueue({
                 try {
                     let offset = 0
                     while (offset < entry.items.length) {
-                        const chunk = entry.items.slice(offset, offset + 50)
-                        offset += chunk.length
-                        dispatchedCounts.current.set(entry.id, offset)
+                        let chunk: ReviewItem[] = []
                         let results: api.BatchResult[]
                         try {
                             const response = await runRef.current(
-                                (signal) =>
-                                    api.batchModerate(
+                                (signal) => {
+                                    // Select the chunk and advance dispatchedCounts only after the
+                                    // session lock is acquired and account ownership is verified,
+                                    // so conflicts arriving while queued can still prune this chunk.
+                                    chunk = entry.items.slice(offset, offset + 50)
+                                    offset += chunk.length
+                                    dispatchedCounts.current.set(entry.id, offset)
+                                    if (!chunk.length) return Promise.resolve({ results: [] })
+                                    return api.batchModerate(
                                         chunk.map((item) => ({
                                             kind: item.kind,
                                             id: item.id,
@@ -239,17 +329,25 @@ export function useUndoQueue({
                                                 : {}),
                                         })),
                                         signal,
-                                    ),
+                                    )
+                                },
                                 undefined,
                             )
                             results = response.results
                         } catch (error) {
+                            if (!chunk.length) {
+                                chunk = entry.items.slice(offset)
+                                offset = entry.items.length
+                                dispatchedCounts.current.set(entry.id, offset)
+                            }
+                            if (!chunk.length) break
                             if (error instanceof ApiError && error.status === 409)
                                 conflictItems.push(...chunk)
                             failures.push(moderationError(error))
                             failedItems.push(...chunk)
                             continue
                         }
+                        if (!chunk.length) break
                         const failedKeys = new Set<string>()
                         const conflictKeys = new Set<string>()
                         for (const result of results) {
@@ -396,9 +494,19 @@ export function useUndoQueue({
                 for (const entry of pending) void executeRef.current(entry)
                 return
             }
-            for (const entry of pending) entry.status = 'sending'
-            entries.current = entries.current.filter((entry) => !pending.includes(entry))
-            sendKeepalive(pending, languageRef.current)
+            const unflushed = sendKeepalive(pending, languageRef.current)
+            const pendingSet = new Set(pending)
+            entries.current = [
+                ...entries.current.filter((entry) => !pendingSet.has(entry)),
+                ...unflushed,
+            ]
+            for (const entry of unflushed) {
+                const delay = Math.max(0, entry.deadline - Date.now())
+                timers.current.set(
+                    entry.id,
+                    window.setTimeout(() => void executeRef.current(entry), delay),
+                )
+            }
             bump()
         },
         // Stable on purpose: the cleanup below must run only on unmount, not whenever
@@ -408,9 +516,22 @@ export function useUndoQueue({
 
     useEffect(() => {
         const hide = () => flush(true)
+        const beforeUnload = (event: BeforeUnloadEvent) => {
+            const pending = entries.current.filter((entry) => entry.status === 'pending')
+            if (
+                pending.length &&
+                isCurrentRef.current() &&
+                pendingKeepaliveBytes(pending) > KEEPALIVE_BYTE_BUDGET
+            ) {
+                event.preventDefault()
+                event.returnValue = ''
+            }
+        }
         window.addEventListener('pagehide', hide)
+        window.addEventListener('beforeunload', beforeUnload)
         return () => {
             window.removeEventListener('pagehide', hide)
+            window.removeEventListener('beforeunload', beforeUnload)
             flush(false)
         }
     }, [flush])

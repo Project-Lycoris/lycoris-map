@@ -21,7 +21,7 @@ import type { Marker } from '@/shared/api/markers'
 import { syntheticPlace } from '@/features/dev/placeFixtures'
 import * as api from './api'
 import { markerItem, type ReviewItem } from './reviewModel'
-import { useUndoQueue } from './undoQueue'
+import { KEEPALIVE_BYTE_BUDGET, useUndoQueue } from './undoQueue'
 import * as privatePlaces from '@/shared/api/privatePlaces'
 import AdminPage from './AdminPage'
 
@@ -1867,6 +1867,188 @@ it('prunes unsent chunks of an already-sending 51-item batch when item 51 confli
     expect(sentBatches).toHaveLength(1)
     expect(restored.map((item) => item.id)).toEqual([51])
     expect(queueApi.entries[0]?.summary?.skippedUnverified).toBe(1)
+})
+
+it('prunes items from chunk 1 as well as chunk 2 when cancelConflicted arrives while waiting for the session lock', async () => {
+    const fiftyOne: ReviewItem[] = Array.from({ length: 51 }, (_, index) =>
+        markerItem(
+            pendingMarker({
+                id: index + 1,
+                title: `Locked item ${index + 1}`,
+                version: 7,
+            }),
+        ),
+    )
+    const sentIds: number[] = []
+    vi.mocked(api.batchModerate).mockImplementation(async (items) => {
+        sentIds.push(...items.map((item) => item.id))
+        return {
+            results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+        }
+    })
+    let releaseLock!: () => void
+    const lock = new Promise<void>((resolve) => {
+        releaseLock = resolve
+    })
+    const restored: ReviewItem[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: async (fn) => {
+                await lock
+                return fn(new AbortController().signal)
+            },
+            isCurrent: () => true,
+            language: 'zh',
+            onRestore: (items) => restored.push(...items),
+            onCommit: () => undefined,
+        })
+        return null
+    }
+    render(<Host />)
+
+    await act(async () => {
+        queueApi.schedule({ items: fiftyOne, batch: true, decision: 'approve' })
+        queueApi.flush(false)
+        await Promise.resolve()
+    })
+    expect(sentIds).toEqual([])
+
+    // Cancel item 1 (chunk 1) and item 51 (chunk 2) before the session lock releases.
+    await act(async () => {
+        queueApi.cancelConflicted((item) => item.id === 1 || item.id === 51)
+        releaseLock()
+        await Promise.resolve()
+    })
+    await waitFor(() => expect(queueApi.entries[0]?.status).toBe('done'))
+
+    expect(sentIds).not.toContain(1)
+    expect(sentIds).not.toContain(51)
+    expect(sentIds).toHaveLength(49)
+    expect(restored.map((item) => item.id)).toEqual([1, 51])
+})
+
+it('stays under Fetch keepalive byte budget on pagehide for oversized 50-item Chinese rejections and retains overflow items', async () => {
+    const fifty: ReviewItem[] = Array.from({ length: 50 }, (_, index) =>
+        markerItem(
+            pendingMarker({
+                id: index + 1,
+                title: `Oversized reject ${index + 1}`,
+                version: 7,
+            }),
+        ),
+    )
+    const longChineseReason = '不'.repeat(414)
+    const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetcher)
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            onRestore: () => undefined,
+            onCommit: () => undefined,
+        })
+        return null
+    }
+    render(<Host />)
+
+    await act(async () => {
+        queueApi.schedule({
+            items: fifty,
+            batch: true,
+            decision: 'reject',
+            reason: longChineseReason,
+        })
+    })
+
+    // beforeunload warns when pending keepalive payload exceeds the 60 KB safety budget.
+    const unload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(unload)
+    expect(unload.defaultPrevented).toBe(true)
+
+    // pagehide flushes only what fits within KEEPALIVE_BYTE_BUDGET and retains overflow items.
+    await act(async () => {
+        window.dispatchEvent(new Event('pagehide'))
+    })
+    const encoder = new TextEncoder()
+    const byteSizes = fetcher.mock.calls.map(([, init]) => encoder.encode(String(init.body)).byteLength)
+    const totalKeepaliveBytes = byteSizes.reduce((sum, n) => sum + n, 0)
+    const flushedCount = fetcher.mock.calls
+        .map(([, init]) => JSON.parse(String(init.body)).items.length as number)
+        .reduce((sum, n) => sum + n, 0)
+    expect(flushedCount).toBeGreaterThan(0)
+    expect(flushedCount).toBeLessThan(50)
+    expect(totalKeepaliveBytes).toBeLessThanOrEqual(KEEPALIVE_BYTE_BUDGET)
+    expect(queueApi.entries).toHaveLength(1)
+    expect(queueApi.entries[0]!.status).toBe('pending')
+    expect(queueApi.entries[0]!.items).toHaveLength(50 - flushedCount)
+})
+
+it('dismisses an open v7 Reject panel when Modify and approve opens and blocks stale v7 rejection after 409', async () => {
+    vi.mocked(api.readPendingMarkers)
+        .mockResolvedValueOnce([pendingMarker({ id: 1, title: 'Dual panel v7', version: 7 })])
+        .mockResolvedValue([pendingMarker({ id: 1, title: 'Dual panel v8', version: 8 })])
+    vi.mocked(api.moderate).mockRejectedValueOnce(new ApiError(409, 'stale'))
+    mount()
+    await screen.findByRole('heading', { name: 'Dual panel v7' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    expect(screen.getByRole('region', { name: 'Reject reason' })).toBeInTheDocument()
+
+    // Opening Modify and approve dismisses the v7 Reject panel so it cannot keep a stale v7 capture.
+    fireEvent.click(screen.getByRole('button', { name: 'Modify and approve' }))
+    expect(screen.queryByRole('region', { name: 'Reject reason' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve with changes' }))
+    await screen.findByText('The item changed. Review the refreshed list.')
+    await screen.findByRole('heading', { name: 'Dual panel v8' })
+
+    // Reopening Reject now captures v8 cleanly.
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    vi.useFakeTimers()
+    try {
+        fireEvent.click(screen.getByRole('button', { name: 'Confirm reject' }))
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(5000)
+        })
+    } finally {
+        vi.useRealTimers()
+    }
+    expect(api.moderate).toHaveBeenLastCalledWith(
+        'markers',
+        1,
+        'reject',
+        'zh',
+        expect.any(AbortSignal),
+        { reason: '', expectedVersion: 8 },
+    )
+})
+
+it('does not trigger background detail reads for unselected permanently stale edits', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        pendingMarker({ id: 1, title: 'Selected marker' }),
+    ])
+    vi.mocked(api.readEdits).mockResolvedValue([
+        editProposal({
+            id: 80,
+            markerId: 801,
+            markerTitle: 'Perm stale 1',
+            baseMarkerVersion: null,
+            baseContentCurrent: false,
+        }),
+        editProposal({
+            id: 81,
+            markerId: 802,
+            markerTitle: 'Perm stale 2',
+            baseMarkerVersion: null,
+        }),
+    ])
+    mount('/admin?item=marker-1')
+    await screen.findByRole('heading', { name: 'Selected marker' })
+    expect(screen.getAllByText('Out of date')).toHaveLength(2)
+    expect(privatePlaces.readAccountPlace).not.toHaveBeenCalled()
 })
 
 it('disables an already-open Modify and approve form if a refresh reports the underlying marker REJECTED', async () => {
