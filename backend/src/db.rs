@@ -42,7 +42,8 @@ pub fn is_timeout_sqlstate(error: &sqlx::Error) -> bool {
     )
 }
 
-/// 服务连接池：保留池上限/获取/生命周期/空闲参数，并对每条新连接设置服务语句与锁超时。
+/// 服务连接池：保留池上限/获取/生命周期/空闲参数，并对每条新连接设置服务语句与锁超时，
+/// 同时自动将非 `public` schema 下的 `postgis` / `pg_trgm` 扩展命名空间纳入会话 `search_path`。
 pub async fn connect_serve_pool(config: &Config) -> Result<PgPool, sqlx::Error> {
     let options = PgConnectOptions::from_str(&config.database_url)?;
     let statement_timeout = milliseconds(config.db_statement_timeout);
@@ -52,24 +53,26 @@ pub async fn connect_serve_pool(config: &Config) -> Result<PgPool, sqlx::Error> 
             let statement_timeout = statement_timeout.clone();
             let lock_timeout = lock_timeout.clone();
             Box::pin(async move {
-                apply_connection_timeouts(connection, &statement_timeout, &lock_timeout).await
+                apply_connection_timeouts(connection, &statement_timeout, &lock_timeout).await?;
+                ensure_extension_schemas_on_search_path(connection).await
             })
         })
         .connect_with(options)
         .await
 }
 
-/// 维护连接池：不设置服务语句超时；仍为迁移/接管锁设置独立等待上限。
+/// 维护连接池：不设置服务语句超时；仍为迁移/接管锁设置独立等待上限，
+/// 并自动将非 `public` schema 下的 `postgis` / `pg_trgm` 扩展命名空间纳入会话 `search_path`。
 pub async fn connect_maintenance_pool(config: &Config) -> Result<PgPool, sqlx::Error> {
     let options = PgConnectOptions::from_str(&config.database_url)?;
     base_pool_options(config)
         .after_connect(|connection, _metadata| {
             Box::pin(async move {
-                sqlx::query("SELECT set_config('lock_timeout', $1, false)")
+                sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, false)")
                     .bind(format!("{MAINTENANCE_LOCK_TIMEOUT_MS}ms"))
                     .execute(&mut *connection)
                     .await?;
-                Ok(())
+                ensure_extension_schemas_on_search_path(connection).await
             })
         })
         .connect_with(options)
@@ -91,10 +94,50 @@ async fn apply_connection_timeouts(
     lock_timeout: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "SELECT set_config('statement_timeout', $1, false), set_config('lock_timeout', $2, false)",
+        "SELECT pg_catalog.set_config('statement_timeout', $1, false), pg_catalog.set_config('lock_timeout', $2, false)",
     )
     .bind(statement_timeout)
     .bind(lock_timeout)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+/// 若 `postgis` 或 `pg_trgm` 扩展安装在非默认 `search_path` 的 schema（例如托管库的 `extensions`），
+/// 在物理连接建立时将其安全追加到会话 `search_path`，避免视口/近距空间查询或迁移无法解析扩展类型、函数与操作符类。
+async fn ensure_extension_schemas_on_search_path(
+    connection: &mut PgConnection,
+) -> Result<(), sqlx::Error> {
+    let missing_schemas: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT n.nspname::text
+         FROM pg_catalog.pg_extension e
+         JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+         WHERE e.extname IN ('pg_trgm', 'postgis')
+           AND NOT (n.nspname::text = ANY(pg_catalog.current_schemas(false)))
+         ORDER BY n.nspname::text",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+    if missing_schemas.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "SELECT pg_catalog.set_config(
+            'search_path',
+            CASE
+                WHEN pg_catalog.btrim(pg_catalog.current_setting('search_path')) = '' THEN
+                    (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(s), ', ' ORDER BY ord)
+                     FROM pg_catalog.unnest($1::text[]) WITH ORDINALITY AS t(s, ord))
+                ELSE
+                    pg_catalog.current_setting('search_path')
+                    || ', '
+                    || (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(s), ', ' ORDER BY ord)
+                        FROM pg_catalog.unnest($1::text[]) WITH ORDINALITY AS t(s, ord))
+            END,
+            false
+        )",
+    )
+    .bind(&missing_schemas)
     .execute(&mut *connection)
     .await?;
     Ok(())

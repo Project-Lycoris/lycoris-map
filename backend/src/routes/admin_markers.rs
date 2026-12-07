@@ -19,7 +19,9 @@ use crate::error::ErrorShape;
 use crate::modules::markers::http::json_marker;
 use crate::modules::markers::localization;
 use crate::modules::markers::model::Viewer;
-use crate::modules::markers::write_http::{OptionalMarkerJsonBody, RejectBody};
+use crate::modules::markers::write_http::{
+    OptionalMarkerJsonBody, RejectBody, verify_expected_actor,
+};
 use crate::multipart::media_error_response;
 use crate::web;
 
@@ -56,6 +58,9 @@ pub async fn approve_image_proposal(
     headers: HeaderMap,
     Query(params): Query<LangOnly>,
 ) -> Response {
+    if let Some(response) = verify_expected_actor(&headers, &admin) {
+        return response;
+    }
     let lang = localization::for_read(params.lang.as_deref(), &headers);
     let admin = admin.0;
     let public_id = admin.user.public_id.to_string();
@@ -77,8 +82,12 @@ pub async fn reject_image_proposal(
     State(state): State<AppState>,
     admin: AdminUser,
     Path(id): Path<i64>,
+    headers: HeaderMap,
     body: OptionalMarkerJsonBody<RejectBody>,
 ) -> Response {
+    if let Some(response) = verify_expected_actor(&headers, &admin) {
+        return response;
+    }
     let reason = body.0.and_then(|body| body.reason);
     let admin = admin.0;
     let public_id = admin.user.public_id.to_string();

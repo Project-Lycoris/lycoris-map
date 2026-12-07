@@ -79,6 +79,52 @@ export function kindLabel(kind: ReviewKind): string {
           : 'Photo submission'
 }
 
+export type CurrentMarkerBaseline = {
+    version: number
+    reviewStatus?: string | undefined
+}
+
+export function isEditProposalPermanentlyStale(edit: EditProposal): boolean {
+    return (
+        edit.baseMarkerVersion === null ||
+        (edit.baseMarkerVersion === undefined && edit.baseContentCurrent === false)
+    )
+}
+
+export function editVerdictMismatch(
+    edit: EditProposal,
+    currentMarker: CurrentMarkerBaseline | null | undefined,
+): 'list' | 'detail' | null {
+    if (!currentMarker) return null
+    if (edit.baseContentCurrent == null || edit.currentMarkerVersion == null) return null
+    if (currentMarker.version === edit.currentMarkerVersion) return null
+    return currentMarker.version > edit.currentMarkerVersion ? 'list' : 'detail'
+}
+
+export function isEditProposalStale(
+    edit: EditProposal,
+    currentMarker: CurrentMarkerBaseline | null | undefined,
+): boolean {
+    if (currentMarker?.reviewStatus === 'REJECTED') return true
+    if (edit.baseContentCurrent === false) return true
+    if (edit.baseContentCurrent === true) {
+        if (
+            currentMarker != null &&
+            edit.currentMarkerVersion != null &&
+            currentMarker.version !== edit.currentMarkerVersion &&
+            currentMarker.version !== edit.baseMarkerVersion
+        ) {
+            return true
+        }
+        return false
+    }
+    return (
+        edit.baseMarkerVersion != null &&
+        currentMarker != null &&
+        currentMarker.version !== edit.baseMarkerVersion
+    )
+}
+
 export function proposalDraft(item: ReviewItem): MarkerText | null {
     if (item.kind === 'marker') return null
     if (item.kind === 'image') return null

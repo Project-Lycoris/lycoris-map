@@ -15,10 +15,15 @@ use crate::modules::markers::localization::{
     translation_is_current,
 };
 use crate::modules::markers::model::{MarkerDto, MarkerRow, TranslationRow, Viewer, can_view};
+use crate::modules::markers::moderation::escape_like;
 use crate::modules::markers::repository::MarkerRepository;
 
 /// 坐标容差（度）。
 const COORDINATE_EPSILON: f64 = 0.00015;
+/// 公开搜索单次返回上限。
+const SEARCH_RESULT_LIMIT: usize = 200;
+/// 空间近距查重默认半径（米）及上限。
+const MAX_DUPLICATE_RADIUS_METERS: i32 = 500;
 
 /// 点位读取服务。
 #[derive(Clone)]
@@ -39,7 +44,7 @@ impl MarkerService {
         self.localize_rows(rows, lang).await
     }
 
-    /// `GET /api/markers/search`。空白 `q` 返回空数组。
+    /// `GET /api/markers/search`。空白 `q` 返回空数组；LIKE 通配符按字面量转义，结果上限 200 条。
     pub async fn search(
         &self,
         q: Option<&str>,
@@ -50,38 +55,64 @@ impl MarkerService {
             return Ok(Vec::new());
         }
 
+        // 只转义 LIKE 通配符，保留原大小写交由 PostgreSQL `lower($1)` 按与索引相同的排序规则折叠。
+        let pattern = format!("%{}%", escape_like(query));
         let mut ordered: Vec<MarkerRow> = Vec::new();
         let mut seen: HashSet<i64> = HashSet::new();
 
-        for row in self.repo.search_source(query).await.map_err(db_error)? {
+        for row in self.repo.search_source(&pattern).await.map_err(db_error)? {
             insert_unique(&mut ordered, &mut seen, row);
         }
 
-        let translations = self
-            .repo
-            .search_translations(query)
-            .await
-            .map_err(db_error)?;
-        if !translations.is_empty() {
-            let mut ids: Vec<i64> = Vec::new();
-            for translation in &translations {
-                if !ids.contains(&translation.marker_id) {
+        // 按 t.id keyset 翻页直到凑满上限或候选耗尽，避免前 200 条过期译文遮蔽后续有效译文；
+        // 首页游标为 None，完整覆盖显式导入的 id <= 0 译文。
+        const TRANSLATION_PAGE_SIZE: usize = 200;
+        let mut after_id: Option<i64> = None;
+        while ordered.len() < SEARCH_RESULT_LIMIT {
+            let batch = self
+                .repo
+                .search_translations(&pattern, after_id)
+                .await
+                .map_err(db_error)?;
+            if batch.is_empty() {
+                break;
+            }
+            let batch_len = batch.len();
+            after_id = batch.last().map(|row| row.id).or(after_id);
+
+            let mut seen_translation_ids: HashSet<i64> = HashSet::with_capacity(batch_len);
+            let mut ids: Vec<i64> = Vec::with_capacity(batch_len);
+            for translation in &batch {
+                if !seen.contains(&translation.marker_id)
+                    && seen_translation_ids.insert(translation.marker_id)
+                {
                     ids.push(translation.marker_id);
                 }
             }
-            let markers = self.repo.find_public_by_ids(&ids).await.map_err(db_error)?;
-            let by_id: HashMap<i64, MarkerRow> =
-                markers.into_iter().map(|row| (row.id, row)).collect();
-            for translation in &translations {
-                if let Some(row) = by_id.get(&translation.marker_id)
-                    && translation_is_current(row, translation)
-                {
-                    insert_unique(&mut ordered, &mut seen, row.clone());
+            if !ids.is_empty() {
+                let markers = self.repo.find_public_by_ids(&ids).await.map_err(db_error)?;
+                let by_id: HashMap<i64, MarkerRow> =
+                    markers.into_iter().map(|row| (row.id, row)).collect();
+                for candidate in batch {
+                    let translation = candidate.into_translation();
+                    if let Some(row) = by_id.get(&translation.marker_id)
+                        && translation_is_current(row, &translation)
+                    {
+                        insert_unique(&mut ordered, &mut seen, row.clone());
+                        if ordered.len() >= SEARCH_RESULT_LIMIT {
+                            break;
+                        }
+                    }
                 }
+            }
+            if batch_len < TRANSLATION_PAGE_SIZE {
+                break;
             }
         }
 
-        if let Some((lat, lng)) = parse_lat_lng(query) {
+        if ordered.len() < SEARCH_RESULT_LIMIT
+            && let Some((lat, lng)) = parse_lat_lng(query)
+        {
             for row in self
                 .repo
                 .search_coordinates(lat, lng, COORDINATE_EPSILON)
@@ -92,7 +123,41 @@ impl MarkerService {
             }
         }
 
+        ordered.truncate(SEARCH_RESULT_LIMIT);
         self.localize_rows(ordered, lang).await
+    }
+
+    /// `GET /api/markers/nearby-duplicates`：提交前空间近距重复点位提示。
+    pub async fn nearby_duplicates(
+        &self,
+        lat: f64,
+        lng: f64,
+        radius: i32,
+        categories_raw: Option<&str>,
+        caller_public_id: Option<&str>,
+        lang: &'static str,
+    ) -> Result<Vec<MarkerDto>, ApiError> {
+        if !lat.is_finite()
+            || !lng.is_finite()
+            || !(-90.0..=90.0).contains(&lat)
+            || !(-180.0..=180.0).contains(&lng)
+        {
+            return Err(ApiError::BadRequest("lat/lng 不合法".to_string()));
+        }
+        let safe_radius = radius.clamp(1, MAX_DUPLICATE_RADIUS_METERS);
+        let categories = parse_categories_filter(categories_raw)?;
+        let rows = self
+            .repo
+            .find_nearby_duplicates(
+                lat,
+                lng,
+                safe_radius as f64,
+                categories.as_deref(),
+                caller_public_id,
+            )
+            .await
+            .map_err(db_error)?;
+        self.localize_rows(rows, lang).await
     }
 
     /// `GET /api/markers/nearby`。
@@ -163,24 +228,7 @@ impl MarkerService {
             return Err(ApiError::BadRequest("边界超出合法经纬度范围".to_string()));
         }
 
-        let categories = match categories_raw {
-            Some(raw) if !raw.trim().is_empty() => {
-                let mut normalized = Vec::new();
-                for part in raw.split(',') {
-                    let part = part.trim();
-                    if part.is_empty() {
-                        continue;
-                    }
-                    normalized.push(normalize_category_query(part)?);
-                }
-                if normalized.is_empty() {
-                    None
-                } else {
-                    Some(normalized)
-                }
-            }
-            _ => None,
-        };
+        let categories = parse_categories_filter(categories_raw)?;
         let category_part = category_cache_part(categories.as_deref());
 
         let cache_key = self.cache.current_generation().await.map(|generation| {
@@ -397,6 +445,31 @@ fn parse_lat_lng(query: &str) -> Option<(f64, f64)> {
         return None;
     }
     Some((lat, lng))
+}
+
+fn parse_categories_filter(raw: Option<&str>) -> Result<Option<Vec<String>>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut normalized = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let value = normalize_category_query(part)?;
+        if !normalized.contains(&value) {
+            normalized.push(value);
+        }
+    }
+    if normalized.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(normalized))
+    }
 }
 
 fn category_cache_part(categories: Option<&[String]>) -> String {

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router'
 import { DesignButton } from '@/shared/ui/design-primitives'
+import { ApiError } from '@/shared/api/ApiError'
+import type { Marker } from '@/shared/api/markers'
 import { markerTextSchema, type MarkerText } from '@/shared/api/markerWrites'
 import { FacilityTags } from '@/features/places/FacilityTags'
 import { VenueTag } from '@/features/places/VenueTag'
@@ -47,8 +49,29 @@ export function AllPlaces() {
     const [search, setSearch] = useState(() => params.get('q') ?? params.get('markerId') ?? '')
     const [removed, setRemoved] = useState<Set<number>>(() => new Set())
     const [rejecting, setRejecting] = useState(false)
-    const [editing, setEditing] = useState(false)
+    const [editSession, setEditSession] = useState<{
+        id: number
+        markerId: number
+        baseVersion: number
+    } | null>(null)
+    const editSessionSeq = useRef(0)
+    const editSessionRef = useRef<{
+        id: number
+        markerId: number
+        baseVersion: number
+    } | null>(null)
+    editSessionRef.current = editSession
     const [toggling, setToggling] = useState(false)
+    const [savingMarkers, setSavingMarkers] = useState<Map<number, number>>(() => new Map())
+    const changeSavingCount = useCallback((markerId: number, delta: 1 | -1) => {
+        setSavingMarkers((previous) => {
+            const next = new Map(previous)
+            const count = (next.get(markerId) ?? 0) + delta
+            if (count > 0) next.set(markerId, count)
+            else next.delete(markerId)
+            return next
+        })
+    }, [])
 
     const q = (params.get('q') ?? '').trim()
     const page = Math.max(0, Number(params.get('page') ?? '0') || 0)
@@ -84,7 +107,7 @@ export function AllPlaces() {
         if (jumped.current) return
         jumped.current = true
         const markerId = params.get('markerId')
-        if (markerId && !params.get('q')) setParam({ q: markerId })
+        if (markerId && !params.get('q')) setParam({ q: markerId, page: '' })
     }, [params, setParam])
 
     const query = useQuery({
@@ -119,9 +142,31 @@ export function AllPlaces() {
     const missing = query.isError && api.isMissingRoute(query.error)
     const items = useMemo(() => query.data?.items ?? [], [query.data])
     const visible = useMemo(() => items.filter((item) => !removed.has(item.id)), [items, removed])
-    const selectedId = Number(params.get('markerId') ?? '') || null
+    const rawMarkerId = params.get('markerId')
+    const parsedMarkerId =
+        rawMarkerId != null && /^(?:0|-?[1-9]\d*)$/.test(rawMarkerId) ? Number(rawMarkerId) : NaN
+    const selectedId = Number.isSafeInteger(parsedMarkerId) ? parsedMarkerId : null
     const selected = visible.find((item) => item.id === selectedId) ?? null
     const totalPages = Math.max(1, query.data?.totalPages ?? 1)
+    const [conflictedVersions, setConflictedVersions] = useState<Map<number, number>>(
+        () => new Map(),
+    )
+    const conflictedVersionsRef = useRef<Map<number, number>>(new Map())
+    const recordConflictedVersionSync = useCallback((markerId: number, version: number) => {
+        const existing = conflictedVersionsRef.current.get(markerId)
+        if (existing === undefined || version > existing) {
+            conflictedVersionsRef.current.set(markerId, version)
+        }
+    }, [])
+    const selectedIdRef = useRef<number | null>(selectedId)
+    selectedIdRef.current = selectedId
+    const selectedVersionRef = useRef<number | null>(selected?.version ?? null)
+    selectedVersionRef.current = selected?.version ?? null
+    const cancelConflictedRef = useRef<
+        ((predicate: (item: ReviewItem, decision: 'approve' | 'reject') => boolean) => void) | null
+    >(null)
+    const selectedVersionConflicted =
+        selected != null && (conflictedVersions.get(selected.id) ?? -Infinity) >= selected.version
 
     const restore = useCallback((list: ReviewItem[]) => {
         setRemoved((previous) => {
@@ -138,22 +183,80 @@ export function AllPlaces() {
         },
         [client, work.prefix, work.session.scope, restore],
     )
+    const handleConflict = useCallback(
+        (list: ReviewItem[], shouldRefresh: boolean, sourceEditSessionId?: number) => {
+            const batchMaxVersions = new Map<number, number>()
+            for (const item of list) {
+                if (item.kind !== 'marker') continue
+                const existing = batchMaxVersions.get(item.marker.id)
+                if (existing === undefined || item.marker.version > existing)
+                    batchMaxVersions.set(item.marker.id, item.marker.version)
+            }
+            for (const [markerId, version] of batchMaxVersions) {
+                recordConflictedVersionSync(markerId, version)
+            }
+            setConflictedVersions((previous) => {
+                let changed = false
+                const next = new Map(previous)
+                for (const [markerId, version] of batchMaxVersions) {
+                    const existing = next.get(markerId)
+                    if (existing === undefined || version > existing) {
+                        next.set(markerId, version)
+                        changed = true
+                    }
+                }
+                return changed ? next : previous
+            })
+            if (batchMaxVersions.size) {
+                cancelConflictedRef.current?.((queued) => {
+                    if (queued.kind !== 'marker') return false
+                    const maxVersion = batchMaxVersions.get(queued.marker.id)
+                    return maxVersion !== undefined && queued.marker.version <= maxVersion
+                })
+                const activeEdit = editSessionRef.current
+                if (
+                    activeEdit !== null &&
+                    batchMaxVersions.has(activeEdit.markerId) &&
+                    activeEdit.baseVersion <=
+                        (batchMaxVersions.get(activeEdit.markerId) ?? -Infinity) &&
+                    (sourceEditSessionId === undefined || sourceEditSessionId === activeEdit.id)
+                ) {
+                    setEditSession(null)
+                }
+                if (
+                    selectedIdRef.current !== null &&
+                    batchMaxVersions.has(selectedIdRef.current) &&
+                    (selectedVersionRef.current === null ||
+                        selectedVersionRef.current <=
+                            (batchMaxVersions.get(selectedIdRef.current) ?? -Infinity))
+                ) {
+                    setRejecting(false)
+                }
+            }
+            if (!shouldRefresh) return
+            return refreshModeration(client, work.prefix, work.session.scope)
+        },
+        [client, recordConflictedVersionSync, work.prefix, work.session.scope],
+    )
     // This view is keyed by account, so the owner is fixed for its lifetime.
     const owner = useRef(work.session.scope).current
     const undo = useUndoQueue({
         run: work.run,
         isCurrent: () => !!owner && !!work.session.store?.isCurrent(owner),
         language: 'zh',
+        actorPublicId: owner?.publicId,
         onRestore: restore,
         onCommit: commit,
+        onConflict: handleConflict,
     })
+    cancelConflictedRef.current = undo.cancelConflicted
 
-    const toggleActive = async (marker: api.AdminMarker) => {
+    const toggleActive = async (marker: api.AdminMarker, action: 'disable' | 'restore') => {
         if (toggling) return
         setToggling(true)
         try {
             await work.run((signal) =>
-                marker.deactivated
+                action === 'restore'
                     ? api.restoreMarker(marker.id, signal)
                     : api.deactivateMarker(marker.id, signal),
             )
@@ -163,14 +266,24 @@ export function AllPlaces() {
         }
     }
 
-    const decide = (marker: api.AdminMarker, decision: 'approve' | 'reject', reason?: string) => {
+    const decide = (
+        marker: api.AdminMarker,
+        decision: 'approve' | 'reject',
+        reason?: string,
+        expectedVersion?: number,
+    ) => {
+        const version = expectedVersion ?? marker.version
+        if ((conflictedVersions.get(marker.id) ?? -Infinity) >= version) return
+        const versioned =
+            expectedVersion !== undefined ? { ...marker, version: expectedVersion } : marker
         setRemoved((previous) => new Set([...previous, marker.id]))
-        undo.schedule({ items: [markerItem(marker)], decision, reason })
+        undo.schedule({ items: [markerItem(versioned)], decision, reason })
         setRejecting(false)
+        setEditSession(null)
     }
 
     useEffect(() => {
-        setEditing(false)
+        setEditSession(null)
         setRejecting(false)
     }, [selectedId])
 
@@ -327,15 +440,84 @@ export function AllPlaces() {
                             key={selected.id}
                             marker={selected}
                             rejecting={rejecting}
-                            editing={editing}
+                            editSession={editSession}
+                            savingEdit={(savingMarkers.get(selected.id) ?? 0) > 0}
                             busy={work.busy || toggling}
-                            onReject={() => setRejecting(true)}
+                            versionConflicted={selectedVersionConflicted}
+                            conflictedMarkerVersion={conflictedVersions.get(selected.id)}
+                            isVersionConflicted={(version) =>
+                                (conflictedVersionsRef.current.get(selected.id) ?? -Infinity) >=
+                                version
+                            }
+                            onVersionConflictSync={(version) =>
+                                recordConflictedVersionSync(selected.id, version)
+                            }
+                            onSaveStart={(markerId) => changeSavingCount(markerId, 1)}
+                            onSaveEnd={(markerId) => changeSavingCount(markerId, -1)}
+                            onReject={() => {
+                                if (!selectedVersionConflicted) {
+                                    setEditSession(null)
+                                    setRejecting(true)
+                                }
+                            }}
                             onCancelReject={() => setRejecting(false)}
-                            onRejectConfirm={(reason) => decide(selected, 'reject', reason)}
+                            onRejectConfirm={(reason, expectedVersion) =>
+                                decide(selected, 'reject', reason, expectedVersion)
+                            }
                             onApprove={() => decide(selected, 'approve')}
-                            onEdit={() => setEditing(true)}
-                            onCloseEdit={() => setEditing(false)}
-                            onSaved={commit}
+                            onEdit={() => {
+                                if (!selectedVersionConflicted && !selected.deactivated) {
+                                    setRejecting(false)
+                                    setEditSession((current) =>
+                                        current && current.markerId === selected.id
+                                            ? current
+                                            : {
+                                                  id: ++editSessionSeq.current,
+                                                  markerId: selected.id,
+                                                  baseVersion: selected.version,
+                                              },
+                                    )
+                                }
+                            }}
+                            onCloseEdit={(markerId, sessionId) => {
+                                if (
+                                    selectedIdRef.current === markerId &&
+                                    editSessionRef.current?.id === sessionId
+                                ) {
+                                    setEditSession(null)
+                                }
+                            }}
+                            onSaved={(markerId, updated) => {
+                                if (updated && updated.id === markerId) {
+                                    client.setQueriesData<api.AdminMarkerPage>(
+                                        { queryKey: [...work.prefix, 'all-search'] },
+                                        (page) => {
+                                            if (!page) return page
+                                            let changed = false
+                                            const nextItems = page.items.map((item) => {
+                                                if (
+                                                    item.id === markerId &&
+                                                    updated.version >= item.version
+                                                ) {
+                                                    changed = true
+                                                    return {
+                                                        ...item,
+                                                        ...updated,
+                                                        reviewNote: item.reviewNote,
+                                                    }
+                                                }
+                                                return item
+                                            })
+                                            return changed ? { ...page, items: nextItems } : page
+                                        },
+                                    )
+                                }
+                                if (selectedIdRef.current === markerId) setRejecting(false)
+                                void commit()
+                            }}
+                            onEditConflict={(marker, sessionId) => {
+                                void handleConflict([markerItem(marker)], true, sessionId)
+                            }}
                             onToggleActive={toggleActive}
                         />
                     ) : (
@@ -380,8 +562,15 @@ function MarkerStatus({ marker }: { marker: api.AdminMarker }) {
 function AllPlaceDetail({
     marker,
     rejecting,
-    editing,
+    editSession,
+    savingEdit,
     busy,
+    versionConflicted,
+    conflictedMarkerVersion,
+    isVersionConflicted,
+    onVersionConflictSync,
+    onSaveStart,
+    onSaveEnd,
     onReject,
     onCancelReject,
     onRejectConfirm,
@@ -389,24 +578,41 @@ function AllPlaceDetail({
     onEdit,
     onCloseEdit,
     onSaved,
+    onEditConflict,
     onToggleActive,
 }: {
     marker: api.AdminMarker
     rejecting: boolean
-    editing: boolean
+    editSession: { id: number; markerId: number; baseVersion: number } | null
+    savingEdit: boolean
     busy: boolean
+    versionConflicted: boolean
+    conflictedMarkerVersion: number | undefined
+    isVersionConflicted: (version: number) => boolean
+    onVersionConflictSync: (version: number) => void
+    onSaveStart: (markerId: number) => void
+    onSaveEnd: (markerId: number) => void
     onReject: () => void
     onCancelReject: () => void
-    onRejectConfirm: (reason: string) => void
+    onRejectConfirm: (reason: string, expectedVersion?: number) => void
     onApprove: () => void
     onEdit: () => void
-    onCloseEdit: () => void
-    onSaved: () => void
-    onToggleActive: (marker: api.AdminMarker) => Promise<unknown>
+    onCloseEdit: (markerId: number, sessionId: number) => void
+    onSaved: (markerId: number, updated?: Marker) => void
+    onEditConflict: (marker: api.AdminMarker, sessionId: number) => void
+    onToggleActive: (marker: api.AdminMarker, action: 'disable' | 'restore') => Promise<unknown>
 }) {
     const ui = useAdminUi()
-    const [confirming, setConfirming] = useState(false)
+    const [confirmAction, setConfirmAction] = useState<'disable' | 'restore' | null>(null)
     const [error, setError] = useState('')
+    const editSessionIdRef = useRef<number | null>(editSession?.id ?? null)
+    editSessionIdRef.current = editSession?.id ?? null
+    useEffect(() => {
+        setConfirmAction(null)
+    }, [marker.deactivated])
+    const confirmValid =
+        (confirmAction === 'disable' && marker.deactivated === false) ||
+        (confirmAction === 'restore' && marker.deactivated === true)
     const image = publicImageUrl(marker.markImage)
     return (
         <aside className="review-detail" aria-label={ui.message('Details')}>
@@ -469,18 +675,43 @@ function AllPlaceDetail({
                 <ModerationTimeline markerId={marker.id} />
             </div>
             <footer className="review-detail-actions">
-                {marker.reviewStatus === 'PENDING' && !marker.deactivated && (
-                    <>
-                        <DesignButton onClick={onApprove}>{ui.message('Approve')}</DesignButton>
-                        <DesignButton onClick={onReject}>{ui.message('Reject')}</DesignButton>
-                    </>
+                {!marker.deactivated && marker.reviewStatus !== 'APPROVED' && (
+                    <DesignButton
+                        onClick={() => {
+                            setError('')
+                            onApprove()
+                        }}
+                        disabled={versionConflicted || savingEdit}
+                    >
+                        {ui.message('Approve')}
+                    </DesignButton>
                 )}
-                <DesignButton onClick={onEdit} disabled={!!marker.deactivated}>
+                {!marker.deactivated && marker.reviewStatus === 'PENDING' && (
+                    <DesignButton
+                        onClick={() => {
+                            setError('')
+                            onReject()
+                        }}
+                        disabled={versionConflicted}
+                    >
+                        {ui.message('Reject')}
+                    </DesignButton>
+                )}
+                <DesignButton
+                    onClick={() => {
+                        setError('')
+                        onEdit()
+                    }}
+                    disabled={!!marker.deactivated || versionConflicted}
+                >
                     {ui.message('Edit')}
                 </DesignButton>
                 <DesignButton
                     disabled={busy || marker.deactivated === undefined}
-                    onClick={() => setConfirming(true)}
+                    onClick={() => {
+                        setError('')
+                        setConfirmAction(marker.deactivated ? 'restore' : 'disable')
+                    }}
                 >
                     {ui.message(
                         marker.deactivated === undefined
@@ -491,15 +722,35 @@ function AllPlaceDetail({
                     )}
                 </DesignButton>
             </footer>
-            {rejecting && (
+            {rejecting && !versionConflicted && (
                 <RejectPanel
                     item={markerItem(marker)}
+                    conflictedMarkerVersion={conflictedMarkerVersion}
                     close={onCancelReject}
                     submit={onRejectConfirm}
                 />
             )}
-            {editing && <AllPlaceEditor marker={marker} close={onCloseEdit} saved={onSaved} />}
-            {confirming && (
+            {editSession !== null && editSession.markerId === marker.id && !marker.deactivated && (
+                <AllPlaceEditor
+                    key={editSession.id}
+                    marker={marker}
+                    conflictedMarkerVersion={conflictedMarkerVersion}
+                    isVersionConflicted={isVersionConflicted}
+                    onConflictSync={onVersionConflictSync}
+                    onSaveStart={() => onSaveStart(marker.id)}
+                    onSaveEnd={() => onSaveEnd(marker.id)}
+                    close={() => onCloseEdit(marker.id, editSession.id)}
+                    saved={(updated) => onSaved(marker.id, updated)}
+                    onConflict={(message, baseVersion) => {
+                        if (editSessionIdRef.current === editSession.id) {
+                            setConfirmAction(null)
+                            setError(message)
+                        }
+                        onEditConflict({ ...marker, version: baseVersion }, editSession.id)
+                    }}
+                />
+            )}
+            {confirmValid && confirmAction && (
                 <section
                     className="review-reject"
                     role="alertdialog"
@@ -507,11 +758,11 @@ function AllPlaceDetail({
                     aria-labelledby="disable-title"
                 >
                     <h3 id="disable-title">
-                        {ui.message(marker.deactivated ? 'Restore' : 'Disable')}
+                        {ui.message(confirmAction === 'restore' ? 'Restore' : 'Disable')}
                     </h3>
                     <p>
                         {ui.message(
-                            marker.deactivated
+                            confirmAction === 'restore'
                                 ? 'Restore this place with its previous visibility and review status?'
                                 : 'This hides the place from the map. All data is kept and can be restored.',
                         )}
@@ -520,15 +771,16 @@ function AllPlaceDetail({
                         <DesignButton
                             disabled={busy}
                             onClick={() => {
-                                setConfirming(false)
-                                onToggleActive(marker).catch((reason: unknown) =>
+                                const intended = confirmAction
+                                setConfirmAction(null)
+                                onToggleActive(marker, intended).catch((reason: unknown) =>
                                     setError(moderationError(reason)),
                                 )
                             }}
                         >
                             {ui.message('Confirm')}
                         </DesignButton>
-                        <DesignButton onClick={() => setConfirming(false)}>
+                        <DesignButton onClick={() => setConfirmAction(null)}>
                             {ui.message('Cancel')}
                         </DesignButton>
                     </div>
@@ -541,27 +793,54 @@ function AllPlaceDetail({
 
 export function AllPlaceEditor({
     marker,
+    conflictedMarkerVersion,
+    isVersionConflicted,
+    onConflictSync,
+    onSaveStart,
+    onSaveEnd,
     close,
     saved,
+    onConflict,
 }: {
     marker: api.AdminMarker
+    conflictedMarkerVersion?: number | undefined
+    isVersionConflicted?: ((version: number) => boolean) | undefined
+    onConflictSync?: ((baseVersion: number) => void) | undefined
+    onSaveStart?: (() => void) | undefined
+    onSaveEnd?: (() => void) | undefined
     close: () => void
-    saved?: () => void
+    saved?: (updated?: Marker) => void
+    onConflict?: (message: string, baseVersion: number) => void
 }) {
     const ui = useAdminUi(),
         work = useAdminWork(),
+        [baseVersion] = useState<number>(() => marker.version),
         [draft, setDraft] = useState<MarkerText>(() => draftFromMarker(marker)),
         [pending, setPending] = useState<MarkerText | null>(null),
         [error, setError] = useState(''),
         [saving, setSaving] = useState(false)
+    const isVersionConflictedRef = useRef(isVersionConflicted)
+    isVersionConflictedRef.current = isVersionConflicted
+    const onConflictSyncRef = useRef(onConflictSync)
+    onConflictSyncRef.current = onConflictSync
+    const onSaveStartRef = useRef(onSaveStart)
+    onSaveStartRef.current = onSaveStart
+    const onSaveEndRef = useRef(onSaveEnd)
+    onSaveEndRef.current = onSaveEnd
+    const baseConflicted =
+        conflictedMarkerVersion !== undefined && baseVersion <= conflictedMarkerVersion
+    useEffect(() => {
+        if (baseConflicted) setPending(null)
+    }, [baseConflicted])
     return (
-        <section className="review-editor" aria-label={ui.message('Edit approved content')}>
+        <section className="review-editor" aria-label={ui.message('Edit place content')}>
             <h3>
-                {ui.message('Edit approved content')} · #{marker.id}
+                {ui.message('Edit place content')} · #{marker.id}
             </h3>
             <form
                 onSubmit={(event) => {
                     event.preventDefault()
+                    if (baseConflicted) return
                     const result = markerTextSchema.safeParse(draft)
                     if (!result.success) {
                         setError('Check the title and both opening times.')
@@ -573,12 +852,19 @@ export function AllPlaceEditor({
             >
                 <MarkerFields draft={draft} setDraft={setDraft} disabled={saving} />
                 <div className="admin-actions">
-                    <DesignButton type="submit">{ui.message('Save')}</DesignButton>
+                    <DesignButton type="submit" disabled={saving || baseConflicted}>
+                        {ui.message('Save')}
+                    </DesignButton>
                     <DesignButton onClick={close}>{ui.message('Cancel')}</DesignButton>
                 </div>
-                {error && <p role="alert">{ui.message(error)}</p>}
+                {baseConflicted && (
+                    <p role="alert">
+                        {ui.message('The item changed. Review the refreshed list.')}
+                    </p>
+                )}
+                {!baseConflicted && error && <p role="alert">{ui.message(error)}</p>}
             </form>
-            {pending && (
+            {pending && !baseConflicted && (
                 <section
                     className="review-inline-confirm"
                     role="alertdialog"
@@ -586,22 +872,65 @@ export function AllPlaceEditor({
                     aria-labelledby="edit-confirm-title"
                 >
                     <h4 id="edit-confirm-title">
-                        {ui.message('Edit approved content')} · {pending.title}
+                        {ui.message('Edit place content')} · {pending.title}
                     </h4>
-                    <p>{ui.message('This saves the changes as approved content.')}</p>
+                    <p>{ui.message('This saves changes while keeping the current review status.')}</p>
                     <div className="admin-actions">
                         <DesignButton
-                            disabled={saving}
+                            disabled={saving || baseConflicted}
                             onClick={() => {
+                                if (baseConflicted || isVersionConflictedRef.current?.(baseVersion))
+                                    return
                                 setSaving(true)
-                                work.run((signal) => api.editMarker(marker.id, pending, signal))
-                                    .then(() => {
+                                onSaveStartRef.current?.()
+                                let abortedByConflict = false
+                                work.run((signal) => {
+                                    // Recheck the synchronous conflict ref after acquiring the
+                                    // session lock so a queued Confirm cannot send a stale PATCH
+                                    // after an earlier edit session already received 409.
+                                    if (isVersionConflictedRef.current?.(baseVersion)) {
+                                        abortedByConflict = true
+                                        return Promise.resolve(null)
+                                    }
+                                    return api
+                                        .editMarker(marker.id, pending, signal, {
+                                            expectedVersion: baseVersion,
+                                        })
+                                        .catch((reason: unknown) => {
+                                            if (reason instanceof ApiError && reason.status === 409) {
+                                                onConflictSyncRef.current?.(baseVersion)
+                                            }
+                                            throw reason
+                                        })
+                                })
+                                    .then((result) => {
                                         setPending(null)
-                                        saved?.()
+                                        if (abortedByConflict || result === null) return
+                                        saved?.(result)
                                         close()
                                     })
-                                    .catch((reason: unknown) => setError(moderationError(reason)))
-                                    .finally(() => setSaving(false))
+                                    .catch((reason: unknown) => {
+                                        setPending(null)
+                                        if (reason instanceof ApiError && reason.status === 409) {
+                                            const message = moderationError(reason)
+                                            if (onConflict) onConflict(message, baseVersion)
+                                            else setError(message)
+                                            return
+                                        }
+                                        if (
+                                            reason instanceof ApiError &&
+                                            api.isMissingRoute(reason) &&
+                                            !reason.body
+                                        ) {
+                                            setError('Server update required')
+                                            return
+                                        }
+                                        setError(moderationError(reason))
+                                    })
+                                    .finally(() => {
+                                        setSaving(false)
+                                        onSaveEndRef.current?.()
+                                    })
                             }}
                         >
                             {ui.message('Confirm')}

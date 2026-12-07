@@ -130,3 +130,27 @@ it('keeps sharing unchanged alongside the navigation chooser', async () => {
     expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/maps?markerId=1&lang=en`)
     expect(screen.getByRole('button', { name: 'Navigate' })).toBeInTheDocument()
 })
+
+it('disables sharing for non-positive imported IDs so broken cross-platform share links are not emitted', () => {
+    measuredLayout()
+    const writeText = vi.fn(async () => {})
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const { rerender } = render(
+        <UiLanguage language="en">
+            <PlaceActions place={syntheticPlace({ id: 0, title: 'Zero place' })} language="en" />
+        </UiLanguage>,
+    )
+    expect(screen.getByRole('button', { name: 'Share' })).toBeDisabled()
+    expect(writeText).not.toHaveBeenCalled()
+
+    rerender(
+        <UiLanguage language="en">
+            <PlaceActions
+                place={syntheticPlace({ id: -7, title: 'Negative place' })}
+                language="en"
+            />
+        </UiLanguage>,
+    )
+    expect(screen.getByRole('button', { name: 'Share' })).toBeDisabled()
+    expect(writeText).not.toHaveBeenCalled()
+})

@@ -62,8 +62,8 @@ const MARKER_KEYS: [&str; 29] = [
     "updatedAt",
 ];
 
-/// `pending-edits` 的字段（含新增提交者统计）。
-const EDIT_PROPOSAL_KEYS: [&str; 23] = [
+/// `pending-edits` 的字段（含提交者统计与快照口径基线状态）。
+const EDIT_PROPOSAL_KEYS: [&str; 25] = [
     "id",
     "markerId",
     "markerTitle",
@@ -85,6 +85,8 @@ const EDIT_PROPOSAL_KEYS: [&str; 23] = [
     "proposerIsOwner",
     "status",
     "baseMarkerVersion",
+    "currentMarkerVersion",
+    "baseContentCurrent",
     "createdAt",
     "proposerSubmissionStats",
 ];
@@ -1013,6 +1015,169 @@ async fn admin_pending_all_reject_and_translation_invalidation() {
             .unwrap()
             .len(),
         0
+    );
+
+    // 显式状态保留编辑路由 `/content`：强制要求 expectedVersion（缺失返回 400、旧版本返回 409 不覆盖），
+    // 且编辑已驳回点位时必须保留 REJECTED 状态与拒绝理由。
+    let missing_ver_edit = patch(
+        &env,
+        &format!("/api/admin/markers/{pending_id}/content"),
+        json!({
+            "language": "zh",
+            "title": "缺失版本号应被拒",
+        }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(
+        missing_ver_edit.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        missing_ver_edit.text()
+    );
+    let stale_edit = patch(
+        &env,
+        &format!("/api/admin/markers/{pending_id}/content"),
+        json!({
+            "language": "zh",
+            "title": "旧版本不应覆盖",
+            "expectedVersion": 0,
+        }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(
+        stale_edit.status,
+        StatusCode::CONFLICT,
+        "{}",
+        stale_edit.text()
+    );
+    let rejected_edited = patch(
+        &env,
+        &format!("/api/admin/markers/{pending_id}/content"),
+        json!({
+            "language": "zh",
+            "title": "驳回后勘误标题",
+            "expectedVersion": 1,
+        }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(
+        rejected_edited.status,
+        StatusCode::OK,
+        "{}",
+        rejected_edited.text()
+    );
+    let rejected_edited_json = rejected_edited.json();
+    assert_marker_shape(&rejected_edited_json);
+    assert_eq!(rejected_edited_json["title"], "驳回后勘误标题");
+    assert_eq!(rejected_edited_json["reviewStatus"], "REJECTED");
+    assert_eq!(rejected_edited_json["version"], json!(2));
+
+    // 版本校验 v2 审核路由：缺省或 null expectedVersion 必须返回 400，旧版本返回 409，匹配版本返回 200。
+    let missing_v2_approve = post_empty(
+        &env,
+        &format!("/api/admin/v2/markers/{pending_id}/approve"),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(missing_v2_approve.status, StatusCode::BAD_REQUEST);
+    let missing_v2_reject = post(
+        &env,
+        &format!("/api/admin/v2/markers/{pending_id}/reject"),
+        json!({ "reason": "缺版本" }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(missing_v2_reject.status, StatusCode::BAD_REQUEST);
+    let missing_v2_batch = post(
+        &env,
+        "/api/admin/v2/moderation/batch",
+        json!({ "items": [{ "kind": "marker", "id": pending_id, "decision": "approve" }] }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(missing_v2_batch.status, StatusCode::BAD_REQUEST);
+    let null_v2_batch = post(
+        &env,
+        "/api/admin/v2/moderation/batch",
+        json!({ "items": [{ "kind": "marker", "id": pending_id, "decision": "reject", "expectedVersion": null }] }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(null_v2_batch.status, StatusCode::BAD_REQUEST);
+    let stale_v2_approve = post(
+        &env,
+        &format!("/api/admin/v2/markers/{pending_id}/approve"),
+        json!({ "expectedVersion": 1 }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(
+        stale_v2_approve.status,
+        StatusCode::CONFLICT,
+        "{}",
+        stale_v2_approve.text()
+    );
+    let stale_v2_batch = post(
+        &env,
+        "/api/admin/v2/moderation/batch",
+        json!({ "items": [{ "kind": "marker", "id": pending_id, "decision": "approve", "expectedVersion": 1 }] }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(
+        stale_v2_batch.status,
+        StatusCode::OK,
+        "{}",
+        stale_v2_batch.text()
+    );
+    assert_eq!(stale_v2_batch.json()["results"][0]["status"], json!(409));
+    let ok_v2_reject = post(
+        &env,
+        &format!("/api/admin/v2/markers/{pending_id}/reject"),
+        json!({ "expectedVersion": 2, "reason": "保持驳回" }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(
+        ok_v2_reject.status,
+        StatusCode::OK,
+        "{}",
+        ok_v2_reject.text()
+    );
+    // 跨标签页账号切换防护：携带另一管理员 X-Lycoris-Actor 的卸载请求必须返回 409 拒绝执行，
+    // 携带当前管理员 publicId 的请求正常执行。
+    let mismatched_actor = send(
+        &env,
+        Method::POST,
+        &format!("/api/admin/v2/markers/{pending_id}/approve"),
+        Some(json!({ "expectedVersion": 2 })),
+        Some(admin.as_str()),
+        &[("x-lycoris-actor", "00000000-0000-0000-0000-000000000001")],
+    )
+    .await;
+    assert_eq!(
+        mismatched_actor.status,
+        StatusCode::CONFLICT,
+        "{}",
+        mismatched_actor.text()
+    );
+    let mismatched_batch = send(
+        &env,
+        Method::POST,
+        "/api/admin/v2/moderation/batch",
+        Some(json!({ "items": [{ "kind": "marker", "id": pending_id, "decision": "approve", "expectedVersion": 2 }] })),
+        Some(admin.as_str()),
+        &[("x-lycoris-actor", "00000000-0000-0000-0000-000000000001")],
+    )
+    .await;
+    assert_eq!(
+        mismatched_batch.status,
+        StatusCode::CONFLICT,
+        "{}",
+        mismatched_batch.text()
     );
 
     // 管理员写译文：原文不变；`?lang=en` 读到译文，`?lang=zh` 读原文。

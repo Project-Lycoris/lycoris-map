@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n    id, version, lat, lng, category, title, description, source_language,\n    is_public, username, user_public_id, client_request_id, is_active,\n    open_time_start, open_time_end, review_status, last_edited_by,\n    last_edited_by_public_id, last_edited_by_owner, mark_image, venue_type, categories, opening_hours_note, deactivated, created_at, updated_at\nFROM map_markers m\nWHERE m.is_public = true\n  AND m.review_status = 'APPROVED'\n  AND m.deactivated = false\n  AND m.lat BETWEEN $1 AND $2\n  AND m.lng BETWEEN $3 AND $4\nORDER BY m.id ASC\n",
+  "query": "SELECT\n    id, version, lat, lng, category, title, description, source_language,\n    is_public, username, user_public_id, client_request_id, is_active,\n    open_time_start, open_time_end, review_status, last_edited_by,\n    last_edited_by_public_id, last_edited_by_owner, mark_image, venue_type,\n    categories, opening_hours_note, deactivated, created_at, updated_at\nFROM map_markers\nWHERE ($1::text IS NULL OR (\n        title ILIKE $1 ESCAPE '\\'\n        OR coalesce(description, '') ILIKE $1 ESCAPE '\\'\n        OR username ILIKE $1 ESCAPE '\\'\n        OR ($2::bigint IS NOT NULL AND id = $2)\n    ))\n  AND ($3::text IS NULL OR review_status = $3)\n  AND ($4::text IS NULL OR $4 = ANY(categories))\n  AND ($5::boolean IS NULL OR deactivated = $5)\nORDER BY\n    CASE WHEN $2::bigint IS NOT NULL AND id = $2 THEN 0 ELSE 1 END ASC,\n    CASE WHEN $6 = 'updated_desc' THEN updated_at END DESC NULLS LAST,\n    CASE WHEN $6 = 'created_desc' THEN created_at END DESC NULLS LAST,\n    CASE WHEN $6 = 'created_asc' THEN created_at END ASC NULLS LAST,\n    id DESC\nLIMIT $7 OFFSET $8\n",
   "describe": {
     "columns": [
       {
@@ -292,10 +292,14 @@
     ],
     "parameters": {
       "Left": [
-        "Float8",
-        "Float8",
-        "Float8",
-        "Float8"
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Int8",
+        "Int8"
       ]
     },
     "nullable": [
@@ -327,5 +331,5 @@
       false
     ]
   },
-  "hash": "43513c9a5920115a9012d33195879a948165a7cf926f7d50dfe10c8f3a08b517"
+  "hash": "20e24bd6c471dfa000215234b8de22eb3375c40222ea9c7da5a4703f201b9897"
 }

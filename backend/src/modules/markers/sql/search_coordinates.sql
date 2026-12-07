@@ -10,3 +10,4 @@ WHERE is_public = true
   AND abs(lat - $1) <= $3
   AND abs(lng - $2) <= $3
 ORDER BY id ASC
+LIMIT 200

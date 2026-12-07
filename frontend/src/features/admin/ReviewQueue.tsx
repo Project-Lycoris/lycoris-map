@@ -3,6 +3,7 @@ import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router'
 import { CategoryBadge, DesignButton } from '@/shared/ui/design-primitives'
 import { categoryBadges, categoryLabels, publicImageUrl } from '@/features/places/model'
+import { ApiError } from '@/shared/api/ApiError'
 import { readAccountPlace } from '@/shared/api/privatePlaces'
 import type { MarkerText } from '@/shared/api/markerWrites'
 import { useAdminUi } from './ui'
@@ -12,7 +13,10 @@ import { ReviewDetail } from './ReviewDetail'
 import { fullTime, relativeTime } from './time'
 import {
     editItem,
+    editVerdictMismatch,
     imageItem,
+    isEditProposalPermanentlyStale,
+    isEditProposalStale,
     itemMatches,
     kindLabel,
     markerItem,
@@ -44,7 +48,7 @@ export function ReviewQueue() {
         [sort, setSort] = useState<SortOrder>('oldest'),
         [selected, setSelected] = useState<string | null>(() => params.get('item')),
         [removed, setRemoved] = useState<Set<string>>(() => new Set()),
-        [checked, setChecked] = useState<Set<string>>(() => new Set()),
+        [checked, setChecked] = useState<Map<string, ReviewItem>>(() => new Map()),
         [batchReject, setBatchReject] = useState(false),
         [batchReason, setBatchReason] = useState(''),
         [rejectRequest, setRejectRequest] = useState(0),
@@ -52,6 +56,7 @@ export function ReviewQueue() {
         [overlayOpen, setOverlayOpen] = useState(false),
         [help, setHelp] = useState(false)
 
+    const listSuccessGeneration = useRef(0)
     const query = useQuery({
         queryKey: [...work.prefix, 'review', ui.language],
         gcTime: 0,
@@ -63,6 +68,7 @@ export function ReviewQueue() {
                     api.readEdits(s),
                     api.readImages(s),
                 ])
+                listSuccessGeneration.current += 1
                 return [
                     ...markers.map(markerItem),
                     ...edits.map(editItem),
@@ -76,9 +82,14 @@ export function ReviewQueue() {
         () =>
             all.filter(
                 (item): item is Extract<ReviewItem, { kind: 'edit' }> =>
-                    item.kind === 'edit' && item.edit.baseMarkerVersion != null,
+                    item.kind === 'edit' &&
+                    !isEditProposalPermanentlyStale(item.edit) &&
+                    (item.edit.baseMarkerVersion != null ||
+                        item.edit.baseContentCurrent != null ||
+                        item.key === selected ||
+                        checked.has(item.key)),
             ),
-        [all],
+        [all, selected, checked],
     )
     const baselineQueries = useQueries({
         queries: editBaselines.map((item) => ({
@@ -89,20 +100,178 @@ export function ReviewQueue() {
                 work.run((s) => readAccountPlace(String(item.markerId), 'zh', s), signal),
         })),
     })
+    const [refetchedListVersions, setRefetchedListVersions] = useState<Map<string, number>>(
+        () => new Map(),
+    )
+    const [failedListVersions, setFailedListVersions] = useState<Map<string, number>>(
+        () => new Map(),
+    )
+    const [refetchedDetailVersions, setRefetchedDetailVersions] = useState<Map<string, number>>(
+        () => new Map(),
+    )
+    const [failedDetailVersions, setFailedDetailVersions] = useState<Map<string, number>>(
+        () => new Map(),
+    )
+    const [conflictedMarkerVersions, setConflictedMarkerVersions] = useState<Map<number, number>>(
+        () => new Map(),
+    )
+    const [conflictedEditVersions, setConflictedEditVersions] = useState<Map<string, number>>(
+        () => new Map(),
+    )
+    const [conflictedLegacyEditsAt, setConflictedLegacyEditsAt] = useState<Map<string, number>>(
+        () => new Map(),
+    )
+    const cancelConflictedRef = useRef<
+        ((predicate: (item: ReviewItem, decision: 'approve' | 'reject') => boolean) => void) | null
+    >(null)
+    const refetchingListVersions = useRef<Map<string, number>>(new Map())
+    const refetchingDetailVersions = useRef<Map<string, number>>(new Map())
     const staleKeys = new Set<string>()
+    const verifyingKeys = new Set<string>()
     const blockedApproveKeys = new Set<string>()
+    const conflictedMarkerKeys = new Set<string>()
+    const pendingListRefetches: [string, number][] = []
+    const pendingDetailRefetches: [string, number, number][] = []
+    for (const item of all) {
+        if (item.kind === 'marker') {
+            const rejectedVersion = conflictedMarkerVersions.get(item.marker.id)
+            if (rejectedVersion !== undefined && item.marker.version <= rejectedVersion) {
+                conflictedMarkerKeys.add(item.key)
+                blockedApproveKeys.add(item.key)
+            }
+        } else if (item.kind === 'edit') {
+            if (isEditProposalPermanentlyStale(item.edit)) {
+                staleKeys.add(item.key)
+                blockedApproveKeys.add(item.key)
+            } else if (item.edit.currentMarkerVersion == null) {
+                const rejectedGen = conflictedLegacyEditsAt.get(item.key)
+                if (rejectedGen !== undefined && listSuccessGeneration.current <= rejectedGen) {
+                    verifyingKeys.add(item.key)
+                    blockedApproveKeys.add(item.key)
+                }
+            }
+        }
+    }
     editBaselines.forEach((item, index) => {
-        const baseline = baselineQueries[index]
-        if (!baseline || baseline.isPending || baseline.isError) {
+        if (isEditProposalPermanentlyStale(item.edit)) {
+            staleKeys.add(item.key)
             blockedApproveKeys.add(item.key)
             return
         }
-        const version = baseline.data?.version
-        if (version != null && version !== item.edit.baseMarkerVersion) {
+        const baseline = baselineQueries[index]
+        const rejectedEditVersion = conflictedEditVersions.get(item.key)
+        const observedEditVersion = item.edit.currentMarkerVersion ?? baseline?.data?.version
+        if (
+            rejectedEditVersion !== undefined &&
+            (observedEditVersion === undefined || observedEditVersion <= rejectedEditVersion)
+        ) {
+            verifyingKeys.add(item.key)
+            blockedApproveKeys.add(item.key)
+            return
+        }
+        if (!baseline || baseline.isPending || baseline.isError) {
+            verifyingKeys.add(item.key)
+            blockedApproveKeys.add(item.key)
+            return
+        }
+        const mismatch = editVerdictMismatch(item.edit, baseline.data)
+        if (mismatch === 'list') {
+            const seenVersion = baseline.data!.version
+            verifyingKeys.add(item.key)
+            blockedApproveKeys.add(item.key)
+            if (
+                failedListVersions.get(item.key) !== seenVersion &&
+                refetchedListVersions.get(item.key) !== seenVersion &&
+                refetchingListVersions.current.get(item.key) !== seenVersion
+            ) {
+                pendingListRefetches.push([item.key, seenVersion])
+            }
+            return
+        } else if (mismatch === 'detail') {
+            const listVersion = item.edit.currentMarkerVersion!
+            verifyingKeys.add(item.key)
+            blockedApproveKeys.add(item.key)
+            if (
+                failedDetailVersions.get(item.key) !== listVersion &&
+                refetchedDetailVersions.get(item.key) !== listVersion &&
+                refetchingDetailVersions.current.get(item.key) !== listVersion
+            ) {
+                pendingDetailRefetches.push([item.key, listVersion, index])
+            }
+            return
+        }
+        if (isEditProposalStale(item.edit, baseline.data)) {
             staleKeys.add(item.key)
             blockedApproveKeys.add(item.key)
         }
     })
+    const listRefetchSignature = pendingListRefetches.map(([k, v]) => `${k}:${v}`).join(',')
+    useEffect(() => {
+        if (!pendingListRefetches.length) return
+        const batch = [...pendingListRefetches]
+        for (const [key, version] of batch) refetchingListVersions.current.set(key, version)
+        void query.refetch().then((result) => {
+            if (result.isError) {
+                for (const [key] of batch) refetchingListVersions.current.delete(key)
+                setFailedListVersions((previous) => {
+                    const next = new Map(previous)
+                    for (const [key, version] of batch) next.set(key, version)
+                    return next
+                })
+                return
+            }
+            setRefetchedListVersions((previous) => {
+                const next = new Map(previous)
+                for (const [key, version] of batch) next.set(key, version)
+                return next
+            })
+        })
+        // Trigger once per distinct (item, observedDetailVersion) disagreement signature.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [listRefetchSignature])
+    const detailRefetchSignature = pendingDetailRefetches.map(([k, v]) => `${k}:${v}`).join(',')
+    useEffect(() => {
+        if (!pendingDetailRefetches.length) return
+        const batch = [...pendingDetailRefetches]
+        for (const [key, version] of batch) refetchingDetailVersions.current.set(key, version)
+        for (const [key, version, index] of batch) {
+            const baseline = baselineQueries[index]
+            if (!baseline) continue
+            void baseline.refetch().then((result) => {
+                if (result.isError) {
+                    refetchingDetailVersions.current.delete(key)
+                    setFailedDetailVersions((previous) => {
+                        const next = new Map(previous)
+                        next.set(key, version)
+                        return next
+                    })
+                    return
+                }
+                setRefetchedDetailVersions((previous) => {
+                    const next = new Map(previous)
+                    next.set(key, version)
+                    return next
+                })
+            })
+        }
+        // Trigger once per distinct (item, observedListVersion) disagreement signature.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [detailRefetchSignature])
+
+    const resetVerdictTrackers = useCallback(() => {
+        refetchingListVersions.current.clear()
+        refetchingDetailVersions.current.clear()
+        setRefetchedListVersions(new Map())
+        setFailedListVersions(new Map())
+        setRefetchedDetailVersions(new Map())
+        setFailedDetailVersions(new Map())
+    }, [])
+
+    const handleRefresh = () => {
+        resetVerdictTrackers()
+        void query.refetch()
+        void client.invalidateQueries({ queryKey: [...work.prefix, 'current'] })
+    }
     const queue = useMemo(() => all.filter((item) => !removed.has(item.key)), [all, removed])
     const counts = useMemo(() => {
         const searched = queue.filter((item) => itemMatches(item, search))
@@ -121,25 +290,147 @@ export function ReviewQueue() {
         return sort === 'oldest' ? searched : searched.reverse()
     }, [queue, search, filter, sort])
 
-    const restore = useCallback((items: ReviewItem[]) => {
-        setRemoved((previous) => {
-            const next = new Set(previous)
-            for (const item of items) next.delete(item.key)
-            return next
-        })
-        setSelected((previous) => items[0]?.key ?? previous)
-    }, [])
-    const commit = useCallback(
-        (items: ReviewItem[]) => {
-            setChecked((previous) => {
-                if (!items.some((item) => previous.has(item.key))) return previous
+    const searchRef = useRef(search)
+    searchRef.current = search
+    const filterRef = useRef(filter)
+    filterRef.current = filter
+    const filteredRef = useRef(filtered)
+    filteredRef.current = filtered
+    const selectedRef = useRef(selected)
+    selectedRef.current = selected
+
+    const restore = useCallback(
+        (items: ReviewItem[], options?: { select?: boolean }) => {
+            setRemoved((previous) => {
                 const next = new Set(previous)
                 for (const item of items) next.delete(item.key)
                 return next
             })
-            void refreshModeration(client, work.prefix, work.session.scope)
+            setSelected((previous) => {
+                // Only take over selection on explicit user undo, or on desktop when nothing is
+                // selected (on narrow screens `null` means the reviewer is viewing the list pane).
+                if (!options?.select) {
+                    if (previous !== null) return previous
+                    const wide =
+                        typeof window.matchMedia === 'function'
+                            ? window.matchMedia('(min-width: 1024px)').matches
+                            : window.innerWidth >= 1024
+                    if (!wide) return previous
+                }
+                const firstVisible = items.find(
+                    (item) =>
+                        itemMatches(item, searchRef.current) &&
+                        (filterRef.current === 'all' || item.kind === filterRef.current),
+                )
+                return firstVisible ? firstVisible.key : previous
+            })
+        },
+        [],
+    )
+    const commit = useCallback(
+        (items: ReviewItem[]) => {
+            setChecked((previous) => {
+                if (!items.some((item) => previous.has(item.key))) return previous
+                const next = new Map(previous)
+                for (const item of items) next.delete(item.key)
+                return next
+            })
+            return refreshModeration(client, work.prefix, work.session.scope)
         },
         [client, work.prefix, work.session.scope],
+    )
+    const handleConflict = useCallback(
+        (items: ReviewItem[], shouldRefresh: boolean) => {
+            const batchMarkerMaxVersions = new Map<number, number>()
+            const batchEditMaxVersions = new Map<string, number | null>()
+            for (const item of items) {
+                if (item.kind === 'marker') {
+                    const existing = batchMarkerMaxVersions.get(item.marker.id)
+                    if (existing === undefined || item.marker.version > existing)
+                        batchMarkerMaxVersions.set(item.marker.id, item.marker.version)
+                } else if (item.kind === 'edit') {
+                    const seenVersion = item.edit.currentMarkerVersion ?? null
+                    const existing = batchEditMaxVersions.get(item.key)
+                    if (existing === undefined) {
+                        batchEditMaxVersions.set(item.key, seenVersion)
+                    } else if (seenVersion === null || (existing !== null && seenVersion > existing)) {
+                        batchEditMaxVersions.set(item.key, seenVersion)
+                    }
+                }
+            }
+            setConflictedMarkerVersions((previous) => {
+                let changed = false
+                const next = new Map(previous)
+                for (const [markerId, version] of batchMarkerMaxVersions) {
+                    const existing = next.get(markerId)
+                    if (existing === undefined || version > existing) {
+                        next.set(markerId, version)
+                        changed = true
+                    }
+                }
+                return changed ? next : previous
+            })
+            setConflictedEditVersions((previous) => {
+                let changed = false
+                const next = new Map(previous)
+                for (const item of items) {
+                    if (item.kind !== 'edit') continue
+                    if (item.edit.currentMarkerVersion == null) continue
+                    const seenVersion = item.edit.currentMarkerVersion
+                    const existing = next.get(item.key)
+                    if (existing === undefined || seenVersion > existing) {
+                        next.set(item.key, seenVersion)
+                        changed = true
+                    }
+                }
+                return changed ? next : previous
+            })
+            setConflictedLegacyEditsAt((previous) => {
+                let changed = false
+                const next = new Map(previous)
+                const currentGen = listSuccessGeneration.current
+                for (const item of items) {
+                    if (item.kind !== 'edit') continue
+                    if (item.edit.currentMarkerVersion != null) continue
+                    if (item.edit.baseMarkerVersion === null) continue
+                    const existing = next.get(item.key)
+                    if (existing === undefined || currentGen > existing) {
+                        next.set(item.key, currentGen)
+                        changed = true
+                    }
+                }
+                return changed ? next : previous
+            })
+            cancelConflictedRef.current?.((queued, decision) => {
+                if (queued.kind === 'marker') {
+                    const maxVersion = batchMarkerMaxVersions.get(queued.marker.id)
+                    return maxVersion !== undefined && queued.marker.version <= maxVersion
+                }
+                if (queued.kind === 'edit') {
+                    // Rejecting a stale pending edit proposal is always valid on the backend;
+                    // only queued edit approvals depend on the proposal baseline.
+                    if (decision !== 'approve') return false
+                    if (!batchEditMaxVersions.has(queued.key)) return false
+                    const maxVersion = batchEditMaxVersions.get(queued.key)
+                    return (
+                        maxVersion == null ||
+                        queued.edit.currentMarkerVersion == null ||
+                        queued.edit.currentMarkerVersion <= maxVersion
+                    )
+                }
+                return false
+            })
+            setChecked((previous) => {
+                if (!items.some((item) => previous.has(item.key))) return previous
+                const next = new Map(previous)
+                for (const item of items) next.delete(item.key)
+                return next
+            })
+            resetVerdictTrackers()
+            if (!shouldRefresh) return
+            return refreshModeration(client, work.prefix, work.session.scope)
+        },
+        [client, resetVerdictTrackers, work.prefix, work.session.scope],
     )
     // This view is keyed by account, so the owner is fixed for its lifetime.
     const owner = useRef(work.session.scope).current
@@ -149,9 +440,12 @@ export function ReviewQueue() {
         // Pending submissions are authored in Chinese; keep the existing
         // moderation `lang` semantics independent of the dashboard locale.
         language: 'zh',
+        actorPublicId: owner?.publicId,
         onRestore: restore,
         onCommit: commit,
+        onConflict: handleConflict,
     })
+    cancelConflictedRef.current = undo.cancelConflicted
 
     useEffect(() => {
         if (selected && filtered.some((item) => item.key === selected)) return
@@ -178,8 +472,13 @@ export function ReviewQueue() {
     useEffect(() => {
         setChecked((previous) => {
             const keys = new Set(queue.map((item) => item.key))
-            const next = new Set([...previous].filter((key) => keys.has(key)))
-            return next.size === previous.size ? previous : next
+            let changed = false
+            const next = new Map<string, ReviewItem>()
+            for (const [key, captured] of previous) {
+                if (keys.has(key)) next.set(key, captured)
+                else changed = true
+            }
+            return changed ? next : previous
         })
     }, [queue])
 
@@ -187,19 +486,26 @@ export function ReviewQueue() {
 
     const selectedItem = filtered.find((item) => item.key === selected) ?? null
 
-    const removeAndSelectNext = (items: ReviewItem[]) => {
+    const removeAndSelectNext = (
+        items: ReviewItem[],
+        options?: { onlyIfSelected?: string },
+    ) => {
         const keys = new Set(items.map((item) => item.key))
-        const index = filtered.findIndex((item) => item.key === selected)
-        const remaining = filtered.filter((item) => !keys.has(item.key))
+        const currentFiltered = filteredRef.current
+        const currentSelected = selectedRef.current
+        const index = currentFiltered.findIndex((item) => item.key === currentSelected)
+        const remaining = currentFiltered.filter((item) => !keys.has(item.key))
         const next = remaining[Math.min(Math.max(index, 0), Math.max(remaining.length - 1, 0))]
         setRemoved((previous) => new Set([...previous, ...keys]))
         setChecked((previous) => {
             if (!items.some((item) => previous.has(item.key))) return previous
-            const nextChecked = new Set(previous)
+            const nextChecked = new Map(previous)
             for (const key of keys) nextChecked.delete(key)
             return nextChecked
         })
-        setSelected(next?.key ?? null)
+        if (options?.onlyIfSelected === undefined || currentSelected === options.onlyIfSelected) {
+            setSelected(next?.key ?? null)
+        }
     }
 
     const approve = (item: ReviewItem) => {
@@ -207,48 +513,123 @@ export function ReviewQueue() {
         removeAndSelectNext([item])
         undo.schedule({ items: [item], decision: 'approve' })
     }
-    const reject = (item: ReviewItem, reason: string) => {
-        removeAndSelectNext([item])
-        undo.schedule({ items: [item], decision: 'reject', reason })
+    const reject = (item: ReviewItem, reason: string, expectedVersion?: number) => {
+        if (item.kind === 'marker') {
+            const targetVersion = expectedVersion ?? item.marker.version
+            if (
+                conflictedMarkerKeys.has(item.key) ||
+                (conflictedMarkerVersions.get(item.marker.id) ?? -Infinity) >= targetVersion
+            )
+                return
+        }
+        const versioned =
+            item.kind === 'marker' && expectedVersion !== undefined
+                ? { ...item, marker: { ...item.marker, version: expectedVersion } }
+                : item
+        removeAndSelectNext([versioned])
+        undo.schedule({ items: [versioned], decision: 'reject', reason })
     }
-    const approveWithChanges = async (item: ReviewItem, changes: MarkerText) => {
-        await work.run((signal) =>
-            api.moderate(
-                item.kind === 'marker' ? 'markers' : 'edits',
-                item.id,
-                'approve',
-                'zh',
-                signal,
-                { changes },
-            ),
-        )
-        removeAndSelectNext([item])
+    const approveWithChanges = async (
+        item: ReviewItem,
+        changes: MarkerText,
+        expectedVersion?: number,
+    ) => {
+        try {
+            await work.run((signal) =>
+                api.moderate(
+                    item.kind === 'marker' ? 'markers' : 'edits',
+                    item.id,
+                    'approve',
+                    'zh',
+                    signal,
+                    {
+                        changes,
+                        ...(item.kind === 'marker'
+                            ? { expectedVersion: expectedVersion ?? item.marker.version }
+                            : {}),
+                    },
+                ),
+            )
+        } catch (error) {
+            if (error instanceof ApiError && error.status === 409) {
+                const conflictedItem =
+                    item.kind === 'marker' && expectedVersion !== undefined
+                        ? { ...item, marker: { ...item.marker, version: expectedVersion } }
+                        : item
+                await handleConflict([conflictedItem], true)
+            }
+            throw error
+        }
+        removeAndSelectNext([item], { onlyIfSelected: item.key })
         commit([item])
     }
-    const selectedItems = filtered.filter((item) => checked.has(item.key))
+    // Include every checked item still in the queue (matching the banner's `checked.size`),
+    // even if the reviewer switched filters or search after checking earlier items.
+    const selectedItems = useMemo(() => {
+        const items = queue
+            .map((item) => checked.get(item.key))
+            .filter((item): item is ReviewItem => item !== undefined)
+        items.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id - b.id)
+        return sort === 'oldest' ? items : items.reverse()
+    }, [queue, checked, sort])
+    const isCapturedMarkerConflicted = (item: ReviewItem) =>
+        item.kind === 'marker' &&
+        (conflictedMarkerVersions.get(item.marker.id) ?? -Infinity) >= item.marker.version
     const bulk = (decision: 'approve' | 'reject', reason?: string) => {
         if (!selectedItems.length) return
         const items =
             decision === 'approve'
-                ? selectedItems.filter((item) => !blockedApproveKeys.has(item.key))
-                : selectedItems
-        const skipped = selectedItems.length - items.length
+                ? selectedItems.filter(
+                      (item) =>
+                          !blockedApproveKeys.has(item.key) && !isCapturedMarkerConflicted(item),
+                  )
+                : selectedItems.filter(
+                      (item) =>
+                          !conflictedMarkerKeys.has(item.key) && !isCapturedMarkerConflicted(item),
+                  )
+        const skipped =
+            decision === 'approve'
+                ? selectedItems.filter((item) => staleKeys.has(item.key)).length
+                : 0
+        const skippedUnverified =
+            decision === 'approve'
+                ? selectedItems.filter(
+                      (item) =>
+                          !staleKeys.has(item.key) &&
+                          (blockedApproveKeys.has(item.key) || isCapturedMarkerConflicted(item)),
+                  ).length
+                : selectedItems.length - items.length
         if (items.length) {
             removeAndSelectNext(items)
-            undo.schedule({ items, decision, reason, skipped, batch: true })
-        } else if (skipped) {
-            undo.report({ ok: 0, failed: 0, failures: [], skipped })
+            undo.schedule({ items, decision, reason, skipped, skippedUnverified, batch: true })
+        } else if (skipped || skippedUnverified) {
+            undo.report({ ok: 0, failed: 0, failures: [], skipped, skippedUnverified })
         }
-        setChecked(new Set())
+        setChecked(new Map())
         setBatchReject(false)
         setBatchReason('')
     }
 
-    const toggleChecked = (key: string) =>
+    const toggleChecked = (item: ReviewItem) =>
         setChecked((previous) => {
-            const next = new Set(previous)
-            if (next.has(key)) next.delete(key)
-            else next.add(key)
+            const next = new Map(previous)
+            if (next.has(item.key)) next.delete(item.key)
+            else next.set(item.key, item)
+            return next
+        })
+    const toggleSelectAllFiltered = () =>
+        setChecked((previous) => {
+            if (allFilteredChecked) {
+                const next = new Map(previous)
+                for (const item of filtered) next.delete(item.key)
+                return next
+            }
+            const next = new Map(previous)
+            for (const item of filtered) {
+                // Keep already-captured snapshots so a background refresh cannot
+                // silently advance the expectedVersion of an item the reviewer already checked.
+                if (!next.has(item.key)) next.set(item.key, item)
+            }
             return next
         })
     const select = (key: string) => setSelected(key)
@@ -314,7 +695,8 @@ export function ReviewQueue() {
             }
             if (key === 'r' || key === 'R') {
                 event.preventDefault()
-                setRejectRequest((value) => value + 1)
+                if (!conflictedMarkerKeys.has(selectedItem.key))
+                    setRejectRequest((value) => value + 1)
                 return
             }
             if (key === 'e' || key === 'E') {
@@ -326,7 +708,7 @@ export function ReviewQueue() {
             }
             if (key === 'x' || key === 'X') {
                 event.preventDefault()
-                toggleChecked(selectedItem.key)
+                toggleChecked(selectedItem)
             }
         }
         window.addEventListener('keydown', keydown)
@@ -388,7 +770,7 @@ export function ReviewQueue() {
                             <option value="newest">{ui.message('Newest first')}</option>
                         </select>
                     </label>
-                    <DesignButton disabled={query.isFetching} onClick={() => void query.refetch()}>
+                    <DesignButton disabled={query.isFetching} onClick={handleRefresh}>
                         {ui.message('Refresh')}
                     </DesignButton>
                 </div>
@@ -415,20 +797,14 @@ export function ReviewQueue() {
                     <DesignButton onClick={() => setBatchReject((value) => !value)}>
                         {ui.message('Reject')}
                     </DesignButton>
-                    <DesignButton onClick={() => setChecked(new Set())}>
+                    <DesignButton onClick={() => setChecked(new Map())}>
                         {ui.message('Clear selection')}
                     </DesignButton>
                     <label className="review-select-all">
                         <input
                             type="checkbox"
                             checked={allFilteredChecked}
-                            onChange={() =>
-                                setChecked(
-                                    allFilteredChecked
-                                        ? new Set()
-                                        : new Set(filtered.map((item) => item.key)),
-                                )
-                            }
+                            onChange={toggleSelectAllFiltered}
                         />
                         {ui.message('Select all filtered')} ({filtered.length})
                     </label>
@@ -478,13 +854,7 @@ export function ReviewQueue() {
                             type="checkbox"
                             checked={allFilteredChecked}
                             disabled={!filtered.length}
-                            onChange={() =>
-                                setChecked(
-                                    allFilteredChecked
-                                        ? new Set()
-                                        : new Set(filtered.map((item) => item.key)),
-                                )
-                            }
+                            onChange={toggleSelectAllFiltered}
                         />
                         {ui.message('Select all filtered')} ({filtered.length})
                     </label>
@@ -521,7 +891,7 @@ export function ReviewQueue() {
                                         type="checkbox"
                                         aria-label={`${ui.message('Select')} ${title}`}
                                         checked={checked.has(item.key)}
-                                        onChange={() => toggleChecked(item.key)}
+                                        onChange={() => toggleChecked(item)}
                                     />
                                     <button
                                         type="button"
@@ -605,6 +975,15 @@ export function ReviewQueue() {
                         onOverlayChange={handleOverlayChange}
                         rejectRequest={rejectRequest}
                         editRequest={editRequest}
+                        verifying={selectedItem ? verifyingKeys.has(selectedItem.key) : false}
+                        versionConflicted={
+                            selectedItem ? conflictedMarkerKeys.has(selectedItem.key) : false
+                        }
+                        conflictedMarkerVersion={
+                            selectedItem?.kind === 'marker'
+                                ? conflictedMarkerVersions.get(selectedItem.marker.id)
+                                : undefined
+                        }
                     />
                 </div>
             </div>

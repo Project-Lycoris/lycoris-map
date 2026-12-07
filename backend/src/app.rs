@@ -67,6 +67,12 @@ pub struct AppState {
     pub password_change_rate_limiter: RegisterRateLimiter,
     /// 邮箱验证码找回密码的提交，按客户端来源计数。
     pub reset_password_rate_limiter: RegisterRateLimiter,
+    /// UGC 点位创建限流（按登录账号，管理员豁免）。
+    pub marker_create_rate_limiter: RegisterRateLimiter,
+    /// UGC 编辑提案限流（按登录账号，管理员豁免）。
+    pub marker_edit_rate_limiter: RegisterRateLimiter,
+    /// UGC 图片提交/续传建单限流（按登录账号，管理员豁免）。
+    pub marker_image_rate_limiter: RegisterRateLimiter,
     /// 图片存储核心（头像/点位图片共用）。
     pub images: ImageStore,
     /// 媒体业务编排（头像、受控 `/uploads` 读取、点位图片提案）。
@@ -132,6 +138,27 @@ impl AppState {
             RESET_PASSWORD_RATE_LIMIT_WINDOW,
             config.redis_command_timeout,
         );
+        let marker_create_rate_limiter = RegisterRateLimiter::new(
+            redis.clone(),
+            format!("{}:ugc:marker-create", config.rate_limit_namespace),
+            config.ugc_marker_create_rate_limit_max,
+            config.ugc_marker_create_rate_limit_window,
+            config.redis_command_timeout,
+        );
+        let marker_edit_rate_limiter = RegisterRateLimiter::new(
+            redis.clone(),
+            format!("{}:ugc:marker-edit", config.rate_limit_namespace),
+            config.ugc_marker_edit_rate_limit_max,
+            config.ugc_marker_edit_rate_limit_window,
+            config.redis_command_timeout,
+        );
+        let marker_image_rate_limiter = RegisterRateLimiter::new(
+            redis.clone(),
+            format!("{}:ugc:marker-image", config.rate_limit_namespace),
+            config.ugc_marker_image_rate_limit_max,
+            config.ugc_marker_image_rate_limit_window,
+            config.redis_command_timeout,
+        );
         let images = ImageStore::new(&config.upload_dir, config.media_max_concurrency)?;
         let media = MediaService::new(db.clone(), images.clone(), marker_cache);
         Ok(Self {
@@ -147,6 +174,9 @@ impl AppState {
             login_rate_limiter,
             password_change_rate_limiter,
             reset_password_rate_limiter,
+            marker_create_rate_limiter,
+            marker_edit_rate_limiter,
+            marker_image_rate_limiter,
             images,
             media,
         })
@@ -225,6 +255,14 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::post(routes::admin_markers::reject_image_proposal),
         )
         .route(
+            "/api/admin/v2/markers/image-proposals/{id}/approve",
+            axum::routing::post(routes::admin_markers::approve_image_proposal),
+        )
+        .route(
+            "/api/admin/v2/markers/image-proposals/{id}/reject",
+            axum::routing::post(routes::admin_markers::reject_image_proposal),
+        )
+        .route(
             "/api/admin/markers/cleanup-missing-images",
             axum::routing::post(routes::admin_markers::cleanup_missing_images),
         )
@@ -283,10 +321,14 @@ fn build_cors(origins: &[axum::http::HeaderValue]) -> CorsLayer {
             header::ACCEPT,
             header::AUTHORIZATION,
             HeaderName::from_static("x-app-language"),
+            HeaderName::from_static("x-lycoris-actor"),
         ])
         .allow_origin(AllowOrigin::list(origins.to_vec()))
-        // 允许来源的浏览器可读取服务端回填的关联头，便于把前端错误关联到服务端日志。
-        .expose_headers([HeaderName::from_static(REQUEST_ID_HEADER)])
+        // 允许来源的浏览器可读取服务端回填的关联头与限流退避头。
+        .expose_headers([
+            HeaderName::from_static(REQUEST_ID_HEADER),
+            header::RETRY_AFTER,
+        ])
 }
 
 /// 把 tower-http 全局请求体上限产生的 413（空体/文本）统一为 `GlobalExceptionHandler` 的

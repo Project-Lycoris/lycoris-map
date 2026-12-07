@@ -46,7 +46,7 @@ export async function createMarker(value: MarkerCreate, signal?: AbortSignal) {
 export async function proposeMarkerEdit(id: number, value: MarkerText, signal?: AbortSignal) {
     const payload = markerTextSchema.parse(value)
     return markerSchema.parse(
-        await request(`/api/markers/${z.number().int().positive().safe().parse(id)}`, {
+        await request(`/api/markers/${z.number().int().safe().parse(id)}`, {
             method: 'PATCH',
             json: payload,
             query: { lang: payload.language },

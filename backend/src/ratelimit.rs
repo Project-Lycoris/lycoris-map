@@ -24,6 +24,39 @@ end
 return {count, redis.call('PTTL', KEYS[1])}
 "#;
 
+/// 幂等限流：KEYS `[count_key, dedup_key]`，ARGV `[max_attempts, window_ms]`；
+/// 若 `dedup_key` 已存在则直接放行（不重复扣减配额）；否则若 `count >= max_attempts`
+/// 返回限流与剩余 TTL，未达上限时原子递增并写入 `dedup_key`，其过期时间严格受当前计数窗口
+/// 剩余 TTL 约束（避免窗口末端的失败请求跨窗口绕过下一窗口配额）。
+const INCR_IDEMPOTENT_SCRIPT: &str = r#"
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  return {0, 0}
+end
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+local max_attempts = tonumber(ARGV[1])
+if current >= max_attempts then
+  return {1, redis.call('PTTL', KEYS[1])}
+end
+local count = redis.call('INCR', KEYS[1])
+local ttl = tonumber(ARGV[2])
+if count == 1 then
+  redis.call('PEXPIRE', KEYS[1], ttl)
+  redis.call('SET', KEYS[2], '1', 'PX', ttl)
+else
+  local remaining = redis.call('PTTL', KEYS[1])
+  if remaining > 0 then
+    redis.call('SET', KEYS[2], '1', 'PX', remaining)
+  elseif remaining == 0 then
+    -- Counter is in its final expiry millisecond: preserve its original expiry
+    -- without renewing the full window, and do not write a lingering dedup key.
+  else
+    redis.call('PEXPIRE', KEYS[1], ttl)
+    redis.call('SET', KEYS[2], '1', 'PX', ttl)
+  end
+end
+return {0, 0}
+"#;
+
 /// 登录原子预占：KEYS `[acct, ip]`，ARGV `[max_acct, max_ip, window_ms]`；
 /// 返回 `{是否触发, 剩余 TTL(ms)}`。任一已达上限则只读返回、不自增；否则两个都 `INCR`
 /// （首次自增时 `PEXPIRE`）并返回允许。这样每个进行中的尝试都先占一个名额，杜绝突发绕过。
@@ -106,6 +139,18 @@ pub fn identity_key(identity: &str) -> String {
     hex
 }
 
+/// 幂等请求键（仅 trim，保留大小写，与 PostgreSQL `client_request_id` 一致）取 sha256 前 32 位十六进制。
+pub fn request_id_key(request_id: &str) -> String {
+    let normalized = request_id.trim();
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 #[derive(Clone)]
 pub struct RegisterRateLimiter {
     redis: Client,
@@ -151,6 +196,37 @@ impl RegisterRateLimiter {
         .await;
         match count {
             Ok(Ok((count, _))) if count <= self.max_attempts => RateLimitOutcome::Allowed,
+            Ok(Ok((_, ttl_ms))) => RateLimitOutcome::Limited {
+                retry_after_seconds: retry_after_seconds(ttl_ms),
+            },
+            Ok(Err(_)) | Err(_) => RateLimitOutcome::Unavailable,
+        }
+    }
+
+    /// 按 `(subject, request_id)` 原子幂等扣减配额：同一幂等键的并发重放只消耗 1 次额度。
+    pub async fn try_acquire_subject_idempotent(
+        &self,
+        subject: &str,
+        request_id: &str,
+    ) -> RateLimitOutcome {
+        let count_key = format!("{}:{}", self.namespace, subject);
+        let dedup_key = format!(
+            "{}:req:{}:{}",
+            self.namespace,
+            subject,
+            request_id_key(request_id)
+        );
+        let result = tokio::time::timeout(
+            self.command_timeout,
+            self.redis.eval::<(i64, i64), _, _, _>(
+                INCR_IDEMPOTENT_SCRIPT,
+                vec![count_key, dedup_key],
+                vec![self.max_attempts.to_string(), self.window_ms.to_string()],
+            ),
+        )
+        .await;
+        match result {
+            Ok(Ok((0, _))) => RateLimitOutcome::Allowed,
             Ok(Ok((_, ttl_ms))) => RateLimitOutcome::Limited {
                 retry_after_seconds: retry_after_seconds(ttl_ms),
             },
@@ -298,7 +374,7 @@ pub fn resolve_client_ip(
 
 #[cfg(test)]
 mod tests {
-    use super::{client_bucket, identity_key, resolve_client_ip};
+    use super::{client_bucket, identity_key, request_id_key, resolve_client_ip};
     use axum::http::{HeaderMap, HeaderValue};
     use std::net::IpAddr;
 
@@ -378,6 +454,100 @@ mod tests {
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit()),
             "键片段必须是十六进制"
+        );
+    }
+
+    #[test]
+    fn request_id_key_trims_and_preserves_case() {
+        assert_eq!(request_id_key("  Req-AbC  "), request_id_key("Req-AbC"));
+        assert_ne!(
+            request_id_key("Req-AbC"),
+            request_id_key("req-abc"),
+            "client_request_id 大小写敏感，Redis 去重键不得折叠大小写"
+        );
+        assert_eq!(request_id_key("Req-AbC").len(), 32);
+    }
+
+    #[tokio::test]
+    async fn incr_idempotent_script_pttl_zero_preserves_expiry_and_writes_no_dedup() {
+        use super::INCR_IDEMPOTENT_SCRIPT;
+        use fred::prelude::{ClientLike as _, LuaInterface as _};
+
+        let url =
+            std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:56379".into());
+        assert!(
+            url.starts_with("redis://127.0.0.1:"),
+            "only synthetic loopback Redis"
+        );
+        let client =
+            fred::types::Builder::from_config(fred::types::config::Config::from_url(&url).unwrap())
+                .build()
+                .unwrap();
+        client.init().await.unwrap();
+
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let count_key = format!("lycoris:test:rl:pttl0:cnt:{suffix}");
+        let dedup_key = format!("lycoris:test:rl:pttl0:req:{suffix}");
+        // 在单次原子 Lua EVAL 中将 KEYS[1] 写入可控绝对过期时间（PX 12345），通过词法作用域拦截
+        // `PTTL(KEYS[1])` 返回 0，其余所有命令（EXISTS/GET/INCR/PEXPIRE/SET）均透传给真实 Redis 8.10.1；
+        // 零时间窗口依赖，100% 确定性验证生产 `INCR_IDEMPOTENT_SCRIPT` 在 `remaining == 0` 分支下：
+        // 1) 真实调用了 `PTTL(KEYS[1])`（pttl_intercepted == 1）；
+        // 2) 允许请求并递增计数到 2（outcome == 0, after_val == 2）；
+        // 3) 计数器绝对到期毫秒 `PEXPIRETIME` 完全未被续期（pxat_unchanged == 1）；
+        // 4) 不写入跨窗口残留的 dedup_key（dedup_exists == 0）。
+        let harness = format!(
+            r#"
+local real_call = redis.call
+real_call('SET', KEYS[1], '1', 'PX', 12345)
+local before_pxat = real_call('PEXPIRETIME', KEYS[1])
+local pttl_intercepted = 0
+local res
+do
+  local redis = {{
+    call = function(cmd, ...)
+      if cmd == 'PTTL' and select(1, ...) == KEYS[1] then
+        pttl_intercepted = pttl_intercepted + 1
+        return 0
+      end
+      return real_call(cmd, ...)
+    end
+  }}
+  res = (function()
+{INCR_IDEMPOTENT_SCRIPT}
+  end)()
+end
+local after_pxat = real_call('PEXPIRETIME', KEYS[1])
+local dedup_exists = real_call('EXISTS', KEYS[2])
+local after_val = tonumber(real_call('GET', KEYS[1]) or '0')
+real_call('DEL', KEYS[1], KEYS[2])
+return {{pttl_intercepted, res[1], after_val, (before_pxat > 0 and before_pxat == after_pxat) and 1 or 0, dedup_exists}}
+"#
+        );
+
+        let (pttl_intercepted, outcome, after_val, pxat_unchanged, dedup_exists): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = client
+            .eval(
+                &harness,
+                vec![count_key, dedup_key],
+                vec!["2".to_string(), "60000".to_string()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(pttl_intercepted, 1, "应确定性进入 PTTL(KEYS[1]) == 0 分支");
+        assert_eq!(outcome, 0, "剩余最后一个槽位应放行");
+        assert_eq!(after_val, 2, "计数应原子递增至 2");
+        assert_eq!(
+            pxat_unchanged, 1,
+            "PTTL == 0 时绝不得调用 PEXPIRE 将已满计数器续期成一整轮 60s"
+        );
+        assert_eq!(
+            dedup_exists, 0,
+            "PTTL == 0 时不得写入跨窗口残留的 dedup_key"
         );
     }
 }

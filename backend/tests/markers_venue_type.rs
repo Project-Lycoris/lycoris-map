@@ -62,6 +62,8 @@ fn create_request(category: &str, venue_type: Option<&str>) -> MarkerCreateReque
 
 fn update_request(category: Option<&str>, venue_type: Option<&str>) -> MarkerUpdateRequest {
     MarkerUpdateRequest {
+        lat: None,
+        lng: None,
         category: category.map(str::to_string),
         title: Some("更新标题".to_string()),
         description: Some("更新描述".to_string()),

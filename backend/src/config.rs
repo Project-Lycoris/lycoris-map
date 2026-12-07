@@ -67,6 +67,15 @@ pub const PASSWORD_CHANGE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(900)
 /// 邮箱找回提交：每个来源 20 次 / 900 秒，限制单一来源批量消耗他人邮箱的错误次数。
 pub const RESET_PASSWORD_RATE_LIMIT_MAX: u32 = 20;
 pub const RESET_PASSWORD_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(900);
+/// UGC 点位创建限流默认：每普通用户 30 次 / 3600 秒。
+pub const DEFAULT_UGC_MARKER_CREATE_RATE_LIMIT_MAX: u32 = 30;
+pub const DEFAULT_UGC_MARKER_CREATE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(3600);
+/// UGC 编辑提案限流默认：每普通用户 60 次 / 3600 秒。
+pub const DEFAULT_UGC_MARKER_EDIT_RATE_LIMIT_MAX: u32 = 60;
+pub const DEFAULT_UGC_MARKER_EDIT_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(3600);
+/// UGC 图片提交限流默认：每普通用户 40 次 / 3600 秒。
+pub const DEFAULT_UGC_MARKER_IMAGE_RATE_LIMIT_MAX: u32 = 40;
+pub const DEFAULT_UGC_MARKER_IMAGE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(3600);
 /// BCrypt 默认工作因子，对齐 Java `BCryptPasswordEncoder` 默认值 10。
 pub const DEFAULT_BCRYPT_COST: u32 = 10;
 /// 本地与测试配置（[`Config::new`]）使用的管理员重置密码；源码公开，绝不用于部署环境。
@@ -147,6 +156,16 @@ pub struct Config {
     pub login_rate_limit_max_per_ip: u32,
     /// 登录失败计数窗口（两个计数器共用）。
     pub login_rate_limit_window: Duration,
+    // —— UGC 提交限流（按登录账号，管理员豁免） ——
+    pub ugc_marker_create_rate_limit_max: u32,
+    pub ugc_marker_create_rate_limit_window: Duration,
+    pub ugc_marker_edit_rate_limit_max: u32,
+    pub ugc_marker_edit_rate_limit_window: Duration,
+    pub ugc_marker_image_rate_limit_max: u32,
+    pub ugc_marker_image_rate_limit_window: Duration,
+    /// 断点续传是否写入 `marker_image_upload_chunks` 分片表（默认 true）。
+    /// 多实例滚动升级阶段 1 可先置 false 保持与 0013 二进制互通，待旧实例下线后再开启。
+    pub resumable_upload_chunks_enabled: bool,
     // —— 阶段 2：密码与管理员 ——
     pub bcrypt_cost: u32,
     /// 管理员重置用户密码时写入的密码。生产环境未配置时为 `None`，重置接口拒绝执行，
@@ -205,6 +224,13 @@ impl Config {
             login_rate_limit_max_per_account: DEFAULT_LOGIN_RATE_LIMIT_MAX_PER_ACCOUNT,
             login_rate_limit_max_per_ip: DEFAULT_LOGIN_RATE_LIMIT_MAX_PER_IP,
             login_rate_limit_window: DEFAULT_LOGIN_RATE_LIMIT_WINDOW,
+            ugc_marker_create_rate_limit_max: DEFAULT_UGC_MARKER_CREATE_RATE_LIMIT_MAX,
+            ugc_marker_create_rate_limit_window: DEFAULT_UGC_MARKER_CREATE_RATE_LIMIT_WINDOW,
+            ugc_marker_edit_rate_limit_max: DEFAULT_UGC_MARKER_EDIT_RATE_LIMIT_MAX,
+            ugc_marker_edit_rate_limit_window: DEFAULT_UGC_MARKER_EDIT_RATE_LIMIT_WINDOW,
+            ugc_marker_image_rate_limit_max: DEFAULT_UGC_MARKER_IMAGE_RATE_LIMIT_MAX,
+            ugc_marker_image_rate_limit_window: DEFAULT_UGC_MARKER_IMAGE_RATE_LIMIT_WINDOW,
+            resumable_upload_chunks_enabled: true,
             bcrypt_cost: DEFAULT_BCRYPT_COST,
             admin_default_user_password: Some(DEFAULT_ADMIN_USER_PASSWORD.to_string()),
         }
@@ -362,6 +388,40 @@ impl Config {
                 )?,
             )?,
             login_rate_limit_window: seconds("LOGIN_RATE_LIMIT_WINDOW_SECONDS", 900)?,
+            ugc_marker_create_rate_limit_max: non_zero(
+                "UGC_MARKER_CREATE_RATE_LIMIT_MAX",
+                parse_or(
+                    "UGC_MARKER_CREATE_RATE_LIMIT_MAX",
+                    DEFAULT_UGC_MARKER_CREATE_RATE_LIMIT_MAX,
+                )?,
+            )?,
+            ugc_marker_create_rate_limit_window: seconds(
+                "UGC_MARKER_CREATE_RATE_LIMIT_WINDOW_SECONDS",
+                DEFAULT_UGC_MARKER_CREATE_RATE_LIMIT_WINDOW.as_secs(),
+            )?,
+            ugc_marker_edit_rate_limit_max: non_zero(
+                "UGC_MARKER_EDIT_RATE_LIMIT_MAX",
+                parse_or(
+                    "UGC_MARKER_EDIT_RATE_LIMIT_MAX",
+                    DEFAULT_UGC_MARKER_EDIT_RATE_LIMIT_MAX,
+                )?,
+            )?,
+            ugc_marker_edit_rate_limit_window: seconds(
+                "UGC_MARKER_EDIT_RATE_LIMIT_WINDOW_SECONDS",
+                DEFAULT_UGC_MARKER_EDIT_RATE_LIMIT_WINDOW.as_secs(),
+            )?,
+            ugc_marker_image_rate_limit_max: non_zero(
+                "UGC_MARKER_IMAGE_RATE_LIMIT_MAX",
+                parse_or(
+                    "UGC_MARKER_IMAGE_RATE_LIMIT_MAX",
+                    DEFAULT_UGC_MARKER_IMAGE_RATE_LIMIT_MAX,
+                )?,
+            )?,
+            ugc_marker_image_rate_limit_window: seconds(
+                "UGC_MARKER_IMAGE_RATE_LIMIT_WINDOW_SECONDS",
+                DEFAULT_UGC_MARKER_IMAGE_RATE_LIMIT_WINDOW.as_secs(),
+            )?,
+            resumable_upload_chunks_enabled: parse_bool("RESUMABLE_UPLOAD_CHUNKS_ENABLED", true)?,
             password_max_concurrency: parse_password_max_concurrency("PASSWORD_MAX_CONCURRENCY")?,
             bcrypt_cost,
             admin_default_user_password,

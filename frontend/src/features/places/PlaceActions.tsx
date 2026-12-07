@@ -43,9 +43,10 @@ export function PlaceActions({
         return () => window.clearTimeout(timer)
     }, [status])
     const navigationOptions = language === 'zh' ? chinaNavigationOptions : defaultNavigationOptions
+    const shareable = Number.isSafeInteger(place.id) && place.id > 0
     const share = async () => {
-        const url = placeShareUrl(window.location.origin, place.id, language)
         try {
+            const url = placeShareUrl(window.location.origin, place.id, language)
             if (navigator.share) await navigator.share({ title: place.title, url })
             else if (navigator.clipboard?.writeText) {
                 await navigator.clipboard.writeText(url)
@@ -99,13 +100,17 @@ export function PlaceActions({
                         </Popover.Content>
                     </Popover.Portal>
                 </Popover.Root>
-                <DesignButton className="share-button" onClick={() => void share()}>
+                <DesignButton
+                    className="share-button"
+                    disabled={!shareable}
+                    onClick={() => void share()}
+                >
                     <span>{ui.text('Share')}</span>
                     <FigmaIcon name={mobile ? 'mobileShare' : 'share'} />
                 </DesignButton>
                 {children}
             </div>
-            {status?.id === place.id && (
+            {status && Object.is(status.id, place.id) && (
                 <p className="place-action-status" role="status" aria-live="polite">
                     {ui.message(status.text)}
                 </p>

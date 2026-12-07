@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, type UseQueryResult } from '@tanstack/react-query'
+import { ApiError } from '@/shared/api/ApiError'
 import { markerTextSchema, type MarkerText } from '@/shared/api/markerWrites'
 import { DesignButton } from '@/shared/ui/design-primitives'
 import { readAccountPlace } from '@/shared/api/privatePlaces'
@@ -15,7 +16,13 @@ import { ModerationTimeline } from './ModerationTimeline'
 import { fullTime, relativeTime } from './time'
 import { comparisonRows } from './comparison'
 import { moderationError } from './undoQueue'
-import { itemMarkerId, proposalDraft, type ReviewItem } from './reviewModel'
+import {
+    isEditProposalPermanentlyStale,
+    isEditProposalStale,
+    itemMarkerId,
+    proposalDraft,
+    type ReviewItem,
+} from './reviewModel'
 import { QUICK_REASONS } from './reason'
 
 const quickReasons = [
@@ -34,14 +41,24 @@ export function ReviewDetail({
     onOverlayChange,
     rejectRequest = 0,
     editRequest = 0,
+    verifying = false,
+    versionConflicted = false,
+    conflictedMarkerVersion,
 }: {
     item: ReviewItem | null
     onApprove: (item: ReviewItem) => void
-    onReject: (item: ReviewItem, reason: string) => void
-    onApproveWithChanges: (item: ReviewItem, changes: MarkerText) => Promise<void>
+    onReject: (item: ReviewItem, reason: string, expectedVersion?: number) => void
+    onApproveWithChanges: (
+        item: ReviewItem,
+        changes: MarkerText,
+        expectedVersion?: number,
+    ) => Promise<void>
     onOverlayChange?: (open: boolean) => void
     rejectRequest?: number
     editRequest?: number
+    verifying?: boolean
+    versionConflicted?: boolean
+    conflictedMarkerVersion?: number | undefined
 }) {
     if (!item) return <aside className="review-detail review-detail-empty" aria-label="Details" />
     return (
@@ -54,6 +71,9 @@ export function ReviewDetail({
             onOverlayChange={onOverlayChange}
             rejectRequest={rejectRequest}
             editRequest={editRequest}
+            verifying={verifying}
+            versionConflicted={versionConflicted}
+            conflictedMarkerVersion={conflictedMarkerVersion}
         />
     )
 }
@@ -66,19 +86,29 @@ function DetailBody({
     onOverlayChange,
     rejectRequest,
     editRequest,
+    verifying,
+    versionConflicted,
+    conflictedMarkerVersion,
 }: {
     item: ReviewItem
     onApprove: (item: ReviewItem) => void
-    onReject: (item: ReviewItem, reason: string) => void
-    onApproveWithChanges: (item: ReviewItem, changes: MarkerText) => Promise<void>
+    onReject: (item: ReviewItem, reason: string, expectedVersion?: number) => void
+    onApproveWithChanges: (
+        item: ReviewItem,
+        changes: MarkerText,
+        expectedVersion?: number,
+    ) => Promise<void>
     onOverlayChange: ((open: boolean) => void) | undefined
     rejectRequest: number
     editRequest: number
+    verifying: boolean
+    versionConflicted: boolean
+    conflictedMarkerVersion: number | undefined
 }) {
     const ui = useAdminUi(),
         work = useAdminWork()
     const current = useQuery({
-        queryKey: [...work.prefix, 'current', item.kind === 'edit' ? item.markerId : 0, 'zh'],
+        queryKey: [...work.prefix, 'current', item.kind === 'edit' ? item.markerId : null, 'zh'],
         enabled: item.kind === 'edit',
         gcTime: 0,
         retry: false,
@@ -90,22 +120,32 @@ function DetailBody({
     })
     const stale =
         item.kind === 'edit' &&
-        item.edit.baseMarkerVersion != null &&
-        current.data != null &&
-        current.data.version !== item.edit.baseMarkerVersion
+        (isEditProposalPermanentlyStale(item.edit) ||
+            (!verifying &&
+                !current.isPending &&
+                !current.isError &&
+                isEditProposalStale(item.edit, current.data)))
     const title = item.kind === 'edit' ? (current.data?.title ?? item.title) : item.title
-    const approveDisabled = item.kind === 'edit' && (stale || current.isPending || current.isError)
+    const approveDisabled =
+        versionConflicted ||
+        (item.kind === 'edit' && (verifying || stale || current.isPending || current.isError))
     const [rejecting, setRejecting] = useState(false)
     const [editing, setEditing] = useState(false)
     const rejectTrigger = useRef<HTMLButtonElement>(null)
     const consumedReject = useRef(rejectRequest)
     const consumedEdit = useRef(editRequest)
     useEffect(() => {
-        if (rejectRequest !== consumedReject.current) setRejecting(true)
+        if (rejectRequest !== consumedReject.current) {
+            setEditing(false)
+            setRejecting(true)
+        }
         consumedReject.current = rejectRequest
     }, [rejectRequest])
     useEffect(() => {
-        if (editRequest !== consumedEdit.current && item.kind !== 'image') setEditing(true)
+        if (editRequest !== consumedEdit.current && item.kind !== 'image') {
+            setRejecting(false)
+            setEditing(true)
+        }
         consumedEdit.current = editRequest
     }, [editRequest, item.kind])
     useEffect(() => {
@@ -157,7 +197,11 @@ function DetailBody({
                 </DesignButton>
                 <DesignButton
                     ref={rejectTrigger}
-                    onClick={() => setRejecting(true)}
+                    onClick={() => {
+                        setEditing(false)
+                        setRejecting(true)
+                    }}
+                    disabled={versionConflicted}
                     aria-keyshortcuts="r"
                     aria-label={ui.message('Reject')}
                 >
@@ -165,7 +209,10 @@ function DetailBody({
                 </DesignButton>
                 {item.kind !== 'image' && (
                     <DesignButton
-                        onClick={() => setEditing(true)}
+                        onClick={() => {
+                            setRejecting(false)
+                            setEditing(true)
+                        }}
                         disabled={approveDisabled}
                         aria-keyshortcuts="e"
                         aria-label={ui.message('Modify and approve')}
@@ -178,18 +225,22 @@ function DetailBody({
                 <RejectPanel
                     item={item}
                     stale={stale}
+                    conflictedMarkerVersion={conflictedMarkerVersion}
                     close={closeReject}
-                    submit={(reason) => {
+                    submit={(reason, expectedVersion) => {
                         setRejecting(false)
-                        onReject(item, reason)
+                        onReject(item, reason, expectedVersion)
                     }}
                 />
             )}
             {editing && (
                 <ApproveWithChanges
                     item={item}
+                    disabled={approveDisabled}
                     close={() => setEditing(false)}
-                    submit={(changes) => onApproveWithChanges(item, changes)}
+                    submit={(changes, expectedVersion) =>
+                        onApproveWithChanges(item, changes, expectedVersion)
+                    }
                 />
             )}
         </aside>
@@ -411,18 +462,30 @@ const STALE_REASON = QUICK_REASONS[5]
 export function RejectPanel({
     item,
     stale = false,
+    conflictedMarkerVersion,
     close,
     submit,
 }: {
     item: ReviewItem
     stale?: boolean
+    conflictedMarkerVersion?: number | undefined
     close: () => void
-    submit: (reason: string) => void
+    submit: (reason: string, expectedVersion?: number) => void
 }) {
     const ui = useAdminUi(),
+        [baseVersion] = useState<number | undefined>(() =>
+            item.kind === 'marker' ? item.marker.version : undefined,
+        ),
         [quick, setQuick] = useState(stale ? STALE_REASON : ''),
         [text, setText] = useState(''),
         first = useRef<HTMLButtonElement>(null)
+    const baseConflicted =
+        baseVersion !== undefined &&
+        conflictedMarkerVersion !== undefined &&
+        baseVersion <= conflictedMarkerVersion
+    useEffect(() => {
+        if (baseConflicted) close()
+    }, [baseConflicted, close])
     useEffect(() => {
         first.current?.focus()
     }, [])
@@ -436,11 +499,15 @@ export function RejectPanel({
         window.addEventListener('keydown', escape)
         return () => window.removeEventListener('keydown', escape)
     }, [close])
+    useEffect(() => {
+        if (!stale) setQuick((value) => (value === STALE_REASON ? '' : value))
+    }, [stale])
     const reasons = [
         ...(stale ? [STALE_REASON] : []),
         ...quickReasons.filter((value) => value !== 'Inappropriate photo' || item.kind === 'image'),
     ]
-    const reason = [quick, text.trim()].filter(Boolean).join(' · ')
+    const activeQuick = !stale && quick === STALE_REASON ? '' : quick
+    const reason = [activeQuick, text.trim()].filter(Boolean).join(' · ')
     const reasonLength = Array.from(reason).length
     return (
         <section
@@ -455,7 +522,7 @@ export function RejectPanel({
                     event.target instanceof HTMLTextAreaElement
                 ) {
                     event.preventDefault()
-                    if (reasonLength <= 500) submit(reason)
+                    if (reasonLength <= 500 && !baseConflicted) submit(reason, baseVersion)
                 }
             }}
         >
@@ -465,8 +532,8 @@ export function RejectPanel({
                     <DesignButton
                         key={value}
                         ref={index === 0 ? first : undefined}
-                        aria-pressed={quick === value}
-                        onClick={() => setQuick(quick === value ? '' : value)}
+                        aria-pressed={activeQuick === value}
+                        onClick={() => setQuick(activeQuick === value ? '' : value)}
                     >
                         {ui.message(value)}
                     </DesignButton>
@@ -485,7 +552,10 @@ export function RejectPanel({
                 {ui.message('Enter confirms; Shift+Enter adds a line.')} {reasonLength}/500
             </p>
             <div className="admin-actions">
-                <DesignButton disabled={reasonLength > 500} onClick={() => submit(reason)}>
+                <DesignButton
+                    disabled={reasonLength > 500 || baseConflicted}
+                    onClick={() => submit(reason, baseVersion)}
+                >
                     {ui.message('Confirm reject')}
                 </DesignButton>
                 <DesignButton onClick={close}>{ui.message('Cancel')}</DesignButton>
@@ -496,27 +566,48 @@ export function RejectPanel({
 
 function ApproveWithChanges({
     item,
+    disabled = false,
     close,
     submit,
 }: {
     item: ReviewItem
+    disabled?: boolean
     close: () => void
-    submit: (changes: MarkerText) => Promise<void>
+    submit: (changes: MarkerText, expectedVersion?: number) => Promise<void>
 }) {
     const ui = useAdminUi(),
+        [baseVersion, setBaseVersion] = useState<number | undefined>(() =>
+            item.kind === 'marker' ? item.marker.version : undefined,
+        ),
         [draft, setDraft] = useState<MarkerText | null>(() => {
             if (item.kind === 'marker') return draftFromMarker(item.marker)
             return proposalDraft(item)
         }),
         [error, setError] = useState(''),
+        [conflictedVersion, setConflictedVersion] = useState<number | null>(null),
+        [conflictedEdit, setConflictedEdit] = useState(false),
         [sending, setSending] = useState(false)
     if (!draft) return null
+    const hasConflict = conflictedVersion !== null || conflictedEdit
+    const canReloadLatest =
+        item.kind === 'marker' &&
+        conflictedVersion !== null &&
+        item.marker.version > conflictedVersion &&
+        !disabled
+    const reloadLatest = () => {
+        if (!canReloadLatest || item.kind !== 'marker') return
+        setBaseVersion(item.marker.version)
+        setDraft(draftFromMarker(item.marker))
+        setConflictedVersion(null)
+        setError('')
+    }
     return (
         <section className="review-editor" aria-label={ui.message('Modify and approve')}>
             <h3>{ui.message('Modify and approve')}</h3>
             <form
                 onSubmit={(event) => {
                     event.preventDefault()
+                    if (disabled || sending || hasConflict) return
                     const result = markerTextSchema.safeParse(draft)
                     if (!result.success) {
                         setError('Check the title and both opening times.')
@@ -524,8 +615,13 @@ function ApproveWithChanges({
                     }
                     setError('')
                     setSending(true)
-                    submit(result.data)
+                    submit(result.data, baseVersion)
                         .catch((reason: unknown) => {
+                            if (reason instanceof ApiError && reason.status === 409) {
+                                if (item.kind === 'marker')
+                                    setConflictedVersion(baseVersion ?? item.marker.version)
+                                else setConflictedEdit(true)
+                            }
                             setError(moderationError(reason))
                         })
                         .finally(() => setSending(false))
@@ -560,9 +656,14 @@ function ApproveWithChanges({
                     </select>
                 </label>
                 <div className="admin-actions">
-                    <DesignButton type="submit" disabled={sending}>
+                    <DesignButton type="submit" disabled={sending || disabled || hasConflict}>
                         {ui.message('Approve with changes')}
                     </DesignButton>
+                    {canReloadLatest && (
+                        <DesignButton onClick={reloadLatest}>
+                            {ui.message('Load latest changes')}
+                        </DesignButton>
+                    )}
                     <DesignButton onClick={close}>{ui.message('Cancel')}</DesignButton>
                 </div>
                 {error && <p role="alert">{ui.message(error)}</p>}

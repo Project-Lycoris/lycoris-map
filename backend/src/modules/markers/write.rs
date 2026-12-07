@@ -28,7 +28,8 @@ use crate::modules::markers::write_model::{
     Actor, DEFAULT_VENUE_TYPE, EditProposalRow, MSG_MARK_IMAGE_UPLOAD_ONLY, MSG_MARKER_NOT_FOUND,
     MSG_PROPOSAL_ALREADY_HANDLED, MSG_PROPOSAL_NOT_FOUND, MSG_RELATED_MARKER_NOT_FOUND,
     MSG_STALE_VERSION, MSG_VENUE_TYPE_INVALID, MarkerCreateRequest, MarkerUpdateRequest,
-    VENUE_TYPES, WriteError, db_len, utf16_len,
+    PendingEditProposalRow, VENUE_TYPES, WriteError, db_len, normalize_proposal_categories,
+    utf16_len,
 };
 
 /// 数据库 `varchar` 列的字符上限（PostgreSQL `char_length` 语义）。
@@ -39,6 +40,8 @@ const CLIENT_REQUEST_ID_MAX: usize = 64;
 
 /// 从 `map_markers` 一次写回的全部可变字段。
 struct MarkerValues {
+    lat: f64,
+    lng: f64,
     category: String,
     categories: Vec<String>,
     opening_hours_note: Option<String>,
@@ -89,29 +92,6 @@ struct ReviewNoteRow {
     review_note: Option<String>,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
-struct MySubmissionRow {
-    id: i64,
-    marker_id: i64,
-    marker_title: String,
-    status: String,
-    review_note: Option<String>,
-    created_at: chrono::DateTime<chrono::Utc>,
-    reviewed_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-#[derive(Debug, Clone, sqlx::FromRow)]
-struct MySubmissionImageRow {
-    id: i64,
-    marker_id: i64,
-    marker_title: String,
-    status: String,
-    review_note: Option<String>,
-    created_at: chrono::DateTime<chrono::Utc>,
-    reviewed_at: Option<chrono::DateTime<chrono::Utc>>,
-    image_url: String,
-}
-
 /// `GET /api/admin/markers/search` 的过滤与分页参数（已归一）。
 #[derive(Debug, Clone)]
 pub struct MarkerSearchQuery {
@@ -134,6 +114,21 @@ pub struct MarkerWriteService {
 impl MarkerWriteService {
     pub fn new(pool: PgPool, cache: MarkerCache) -> Self {
         Self { pool, cache }
+    }
+
+    /// 供 HTTP 层在限流前判定 `clientRequestId` 是否为已有幂等重放，避免重放被限流误拒。
+    pub async fn has_client_request(
+        &self,
+        public_id: &str,
+        client_request_id: &str,
+    ) -> Result<bool, WriteError> {
+        let Some(key) = normalize_client_request_id(Some(client_request_id))? else {
+            return Ok(false);
+        };
+        Ok(self
+            .find_by_client_request(public_id, &key)
+            .await?
+            .is_some())
     }
 
     /// `POST /api/markers`：创建点位（默认公开、`PENDING`），`(user_public_id, client_request_id)`
@@ -307,6 +302,10 @@ impl MarkerWriteService {
         if marker.user_public_id.as_deref() != Some(actor.public_id.as_str()) {
             return Err(WriteError::Forbidden);
         }
+        if marker.deactivated {
+            tx.commit().await.map_err(|error| log_db_error(&error))?;
+            return Ok(());
+        }
         set_deactivated(&mut tx, marker_id, true).await?;
         tx.commit().await.map_err(|error| log_db_error(&error))?;
         self.invalidate_after_commit().await;
@@ -322,6 +321,11 @@ impl MarkerWriteService {
         req: MarkerUpdateRequest,
     ) -> Result<MarkerRow, WriteError> {
         validate_actor(actor)?;
+        if req.lat.is_some() || req.lng.is_some() {
+            return Err(WriteError::BadRequest(
+                "普通编辑提案暂不支持修改坐标".to_string(),
+            ));
+        }
         let mut tx = self
             .pool
             .begin()
@@ -444,7 +448,23 @@ impl MarkerWriteService {
         changes: Option<MarkerUpdateRequest>,
         request_language: &str,
     ) -> Result<MarkerRow, WriteError> {
+        self.approve_marker_with_options(actor, marker_id, changes, request_language, None)
+            .await
+    }
+
+    /// `POST /api/admin/markers/{id}/approve`：支持可选 `expected_version` 并发保护与 `changes`。
+    pub async fn approve_marker_with_options(
+        &self,
+        actor: &Actor,
+        marker_id: i64,
+        changes: Option<MarkerUpdateRequest>,
+        request_language: &str,
+        expected_version: Option<i64>,
+    ) -> Result<MarkerRow, WriteError> {
         ensure_admin(actor)?;
+        if changes.is_some() {
+            validate_actor(actor)?;
+        }
         let mut tx = self
             .pool
             .begin()
@@ -454,21 +474,47 @@ impl MarkerWriteService {
         let Some(marker) = marker else {
             return Err(WriteError::NotFound(MSG_MARKER_NOT_FOUND.to_string()));
         };
+        if marker.deactivated {
+            return Err(WriteError::Conflict(
+                "点位已停用，请先恢复后再审核".to_string(),
+            ));
+        }
+        if let Some(expected) = expected_version
+            && marker.version != expected
+        {
+            return Err(WriteError::Conflict(MSG_STALE_VERSION.to_string()));
+        }
+        if marker.review_status.eq_ignore_ascii_case("APPROVED") {
+            return Err(WriteError::Conflict("点位已审核通过".to_string()));
+        }
         let (updated, action) = match changes {
-            Some(request) => (
-                apply_update_locked(&mut tx, &marker, request_language, request, None).await?,
-                "approve_with_changes",
-            ),
+            Some(request) => {
+                let attribution = Attribution {
+                    username: &actor.username,
+                    public_id: Some(actor.public_id.as_str()),
+                    is_owner: marker.user_public_id.as_deref() == Some(actor.public_id.as_str()),
+                };
+                (
+                    apply_update_locked(
+                        &mut tx,
+                        &marker,
+                        request_language,
+                        request,
+                        true,
+                        Some(attribution),
+                    )
+                    .await?,
+                    "approve_with_changes",
+                )
+            }
             None => {
                 let mut values = base_values(&marker);
                 values.review_status = "APPROVED".to_string();
-                (
-                    write_marker_fields(&mut tx, marker_id, values).await?,
-                    "approve",
-                )
+                let updated = write_marker_fields(&mut tx, marker_id, values).await?;
+                set_marker_moderation_outcome(&mut tx, marker_id, None, true).await?;
+                (updated, "approve")
             }
         };
-        set_marker_review_note(&mut tx, marker_id, None).await?;
         record_event(
             &mut tx,
             &actor.public_id,
@@ -492,7 +538,8 @@ impl MarkerWriteService {
         actor: &Actor,
         marker_id: i64,
     ) -> Result<MarkerRow, WriteError> {
-        self.reject_marker_with_reason(actor, marker_id, None).await
+        self.reject_marker_with_options(actor, marker_id, None, None)
+            .await
     }
 
     /// `POST /api/admin/markers/{id}/reject`：可选拒绝理由写入 `review_note`。
@@ -501,6 +548,18 @@ impl MarkerWriteService {
         actor: &Actor,
         marker_id: i64,
         reason: Option<&str>,
+    ) -> Result<MarkerRow, WriteError> {
+        self.reject_marker_with_options(actor, marker_id, reason, None)
+            .await
+    }
+
+    /// `POST /api/admin/markers/{id}/reject`：支持可选 `expected_version`；重复驳回幂等无副作用。
+    pub async fn reject_marker_with_options(
+        &self,
+        actor: &Actor,
+        marker_id: i64,
+        reason: Option<&str>,
+        expected_version: Option<i64>,
     ) -> Result<MarkerRow, WriteError> {
         ensure_admin(actor)?;
         let note = normalize_review_note(reason)
@@ -514,10 +573,25 @@ impl MarkerWriteService {
         let Some(marker) = marker else {
             return Err(WriteError::NotFound(MSG_MARKER_NOT_FOUND.to_string()));
         };
+        if marker.deactivated {
+            return Err(WriteError::Conflict(
+                "点位已停用，请先恢复后再审核".to_string(),
+            ));
+        }
+        if let Some(expected) = expected_version
+            && marker.version != expected
+        {
+            return Err(WriteError::Conflict(MSG_STALE_VERSION.to_string()));
+        }
+        // 已驳回点位重复驳回幂等无副作用：不推进版本、不覆盖既有理由、不写重复审核事件。
+        if marker.review_status.eq_ignore_ascii_case("REJECTED") {
+            tx.commit().await.map_err(|error| log_db_error(&error))?;
+            return Ok(marker);
+        }
         let mut values = base_values(&marker);
         values.review_status = "REJECTED".to_string();
         let updated = write_marker_fields(&mut tx, marker_id, values).await?;
-        set_marker_review_note(&mut tx, marker_id, note.as_deref()).await?;
+        set_marker_moderation_outcome(&mut tx, marker_id, note.as_deref(), true).await?;
         record_event(
             &mut tx,
             &actor.public_id,
@@ -551,10 +625,10 @@ impl MarkerWriteService {
     pub async fn pending_edit_proposals(
         &self,
         actor: &Actor,
-    ) -> Result<Vec<EditProposalRow>, WriteError> {
+    ) -> Result<Vec<PendingEditProposalRow>, WriteError> {
         ensure_admin(actor)?;
         sqlx::query_file_as!(
-            EditProposalRow,
+            PendingEditProposalRow,
             "src/modules/markers/sql/list_pending_edits.sql"
         )
         .fetch_all(&self.pool)
@@ -615,11 +689,17 @@ impl MarkerWriteService {
                 "关联点位已驳回，无法直接通过修改提案".to_string(),
             ));
         }
-        if proposal.base_marker_version.is_none()
-            || (proposal.base_marker_version != Some(marker.version)
-                && proposal.base_content.as_ref()
-                    != Some(&content_snapshot(&mut tx, &marker).await?))
+        // 必须同时具备有效 base_marker_version（<= marker.version）且存在与当前点位内容完全一致的
+        // base_content 快照：0008 已为全部升级前有效提案回填快照、create_edit_proposal 始终写入快照，
+        // 任何缺失 base_content 的行均属于无法核验内容基线的历史遗留/异常行，必须 fail-closed 拒绝（409）。
+        let baseline_current = match (proposal.base_marker_version, proposal.base_content.as_ref())
         {
+            (Some(base_version), Some(base)) if base_version <= marker.version => {
+                base == &content_snapshot(&mut tx, &marker).await?
+            }
+            _ => false,
+        };
+        if !baseline_current {
             return Err(WriteError::Conflict(MSG_STALE_VERSION.to_string()));
         }
 
@@ -637,6 +717,7 @@ impl MarkerWriteService {
                         &base,
                         request_language,
                         request,
+                        true,
                         Some(attribution),
                     )
                     .await?,
@@ -646,16 +727,24 @@ impl MarkerWriteService {
             None => {
                 // Public text contributions always update Chinese source content, while
                 // metadata-only proposals preserve the marker's existing source language.
+                // 使用与 EditProposalDto 相同的规范化规则，确保历史未知类别（界面展示为
+                // self_definition）可直接审批通过而非返回 400。
                 let mut values = base_values(&marker);
+                let (category, categories) =
+                    normalize_proposal_categories(&proposal.category, &proposal.categories);
                 values.source_language = normalize(Some(&proposal.language)).to_string();
-                values.category = normalize_category(Some(&proposal.category))?;
-                values.categories = proposal.categories.clone();
+                values.category = category;
+                values.categories = categories;
                 values.opening_hours_note = proposal.opening_hours_note.clone();
                 values.is_public = proposal.is_public;
                 values.is_active = proposal.is_active;
                 values.open_time_start = proposal.open_time_start.clone();
                 values.open_time_end = proposal.open_time_end.clone();
-                values.venue_type = proposal.venue_type.clone();
+                values.venue_type = if values.categories.iter().any(|c| c == "accessible_toilet") {
+                    proposal.venue_type.clone()
+                } else {
+                    None
+                };
                 values.review_status = "APPROVED".to_string();
                 values.last_edited_by = Some(proposal.proposer_username.clone());
                 values.last_edited_by_public_id = proposal.proposer_public_id.clone();
@@ -663,7 +752,8 @@ impl MarkerWriteService {
                 values.title = proposal.title.clone();
                 values.description = proposal.description.clone();
                 let updated = write_marker_fields(&mut tx, marker.id, values).await?;
-                set_marker_review_note(&mut tx, updated.id, None).await?;
+                let status_changed = !marker.review_status.eq_ignore_ascii_case("APPROVED");
+                set_marker_moderation_outcome(&mut tx, updated.id, None, status_changed).await?;
                 (updated, "approve")
             }
         };
@@ -743,7 +833,7 @@ impl MarkerWriteService {
         Ok(())
     }
 
-    /// `PATCH /api/admin/markers/{id}`：管理员直接编辑（不生成提案），推进版本并置 `APPROVED`。
+    /// `PATCH /api/admin/markers/{id}`：管理员直接编辑（不生成提案），保留原有审核状态与拒绝理由。
     pub async fn admin_update_marker(
         &self,
         actor: &Actor,
@@ -751,7 +841,22 @@ impl MarkerWriteService {
         marker_id: i64,
         req: MarkerUpdateRequest,
     ) -> Result<MarkerRow, WriteError> {
+        self.admin_update_marker_with_version(actor, request_language, marker_id, req, None)
+            .await
+    }
+
+    /// `PATCH /api/admin/markers/{id}/content`（及带 `expectedVersion` 的直编）：
+    /// 行锁下校验可选 `expected_version`，防止两位管理员基于同一旧版本并发编辑时后者静默覆盖前者修改。
+    pub async fn admin_update_marker_with_version(
+        &self,
+        actor: &Actor,
+        request_language: &str,
+        marker_id: i64,
+        req: MarkerUpdateRequest,
+        expected_version: Option<i64>,
+    ) -> Result<MarkerRow, WriteError> {
         ensure_admin(actor)?;
+        validate_actor(actor)?;
         let mut tx = self
             .pool
             .begin()
@@ -761,7 +866,30 @@ impl MarkerWriteService {
         let Some(marker) = marker else {
             return Err(WriteError::NotFound(MSG_MARKER_NOT_FOUND.to_string()));
         };
-        let updated = apply_update_locked(&mut tx, &marker, request_language, req, None).await?;
+        if marker.deactivated {
+            return Err(WriteError::Conflict(
+                "点位已停用，请先恢复后再编辑".to_string(),
+            ));
+        }
+        if let Some(expected) = expected_version
+            && marker.version != expected
+        {
+            return Err(WriteError::Conflict(MSG_STALE_VERSION.to_string()));
+        }
+        let attribution = Attribution {
+            username: &actor.username,
+            public_id: Some(actor.public_id.as_str()),
+            is_owner: marker.user_public_id.as_deref() == Some(actor.public_id.as_str()),
+        };
+        let updated = apply_update_locked(
+            &mut tx,
+            &marker,
+            request_language,
+            req,
+            false,
+            Some(attribution),
+        )
+        .await?;
         record_event(
             &mut tx,
             &actor.public_id,
@@ -791,9 +919,12 @@ impl MarkerWriteService {
             .begin()
             .await
             .map_err(|error| log_db_error(&error))?;
-        let marker = lock_marker(&mut tx, marker_id).await?;
-        if marker.is_none() {
+        let Some(marker) = lock_marker(&mut tx, marker_id).await? else {
             return Err(WriteError::NotFound(MSG_MARKER_NOT_FOUND.to_string()));
+        };
+        if marker.deactivated {
+            tx.commit().await.map_err(|error| log_db_error(&error))?;
+            return Ok(());
         }
         set_deactivated(&mut tx, marker_id, true).await?;
         record_event(
@@ -825,8 +956,13 @@ impl MarkerWriteService {
             .begin()
             .await
             .map_err(|error| log_db_error(&error))?;
-        if lock_marker(&mut tx, marker_id).await?.is_none() {
+        let Some(marker) = lock_marker(&mut tx, marker_id).await? else {
             return Err(WriteError::NotFound(MSG_MARKER_NOT_FOUND.to_string()));
+        };
+        if !marker.deactivated {
+            // 已处于正常状态的点位重复恢复应无副作用：避免迟到重试清空后续拒绝理由或写入伪造恢复事件。
+            tx.commit().await.map_err(|error| log_db_error(&error))?;
+            return Ok(());
         }
         set_deactivated(&mut tx, marker_id, false).await?;
         set_marker_review_note(&mut tx, marker_id, None).await?;
@@ -896,12 +1032,14 @@ impl MarkerWriteService {
         } else {
             Some(format!("%{}%", escape_like(trimmed)))
         };
-        let numeric_id =
-            if !trimmed.is_empty() && trimmed.chars().all(|character| character.is_ascii_digit()) {
+        let numeric_id = {
+            let digits = trimmed.strip_prefix('-').unwrap_or(trimmed);
+            if !digits.is_empty() && digits.chars().all(|character| character.is_ascii_digit()) {
                 trimmed.parse::<i64>().ok()
             } else {
                 None
-            };
+            }
+        };
 
         let total: i64 = sqlx::query_file_scalar!(
             "src/modules/markers/sql/admin_search_markers_count.sql",
@@ -931,19 +1069,22 @@ impl MarkerWriteService {
         .fetch_all(&self.pool)
         .await
         .map_err(|error| log_db_error(&error))?;
-        let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-        let review_notes = sqlx::query_file_as!(
-            ReviewNoteRow,
-            "src/modules/markers/sql/admin_search_review_notes.sql",
-            &ids,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|error| log_db_error(&error))?;
-        let review_notes: std::collections::HashMap<i64, Option<String>> = review_notes
+        let review_notes: std::collections::HashMap<i64, Option<String>> = if rows.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+            sqlx::query_file_as!(
+                ReviewNoteRow,
+                "src/modules/markers/sql/admin_search_review_notes.sql",
+                &ids,
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| log_db_error(&error))?
             .into_iter()
             .map(|row| (row.id, row.review_note))
-            .collect();
+            .collect()
+        };
         let rows = rows
             .into_iter()
             .map(|marker| AdminMarkerRow {
@@ -985,81 +1126,16 @@ impl MarkerWriteService {
         Ok((total, rows))
     }
 
-    /// `GET /api/markers/me/submissions`：当前用户自己的提交（三类合并）。
+    /// `GET /api/markers/me/submissions`：当前用户自己的提交（单查询 UNION ALL，按时间倒序限 200 条）。
     pub async fn my_submissions(&self, actor: &Actor) -> Result<Vec<SubmissionDto>, WriteError> {
-        let mut items = Vec::new();
-        for row in sqlx::query_file_as!(
-            MySubmissionRow,
-            "src/modules/markers/sql/my_submission_markers.sql",
+        sqlx::query_file_as!(
+            SubmissionDto,
+            "src/modules/markers/sql/my_submissions.sql",
             actor.public_id.as_str(),
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(|error| log_db_error(&error))?
-        {
-            items.push(SubmissionDto {
-                kind: "marker".to_string(),
-                id: row.id,
-                marker_id: row.id,
-                marker_title: row.marker_title,
-                status: row.status,
-                review_note: row.review_note,
-                created_at: row.created_at,
-                reviewed_at: row.reviewed_at,
-                image_url: None,
-            });
-        }
-        for row in sqlx::query_file_as!(
-            MySubmissionRow,
-            "src/modules/markers/sql/my_submission_edits.sql",
-            actor.public_id.as_str(),
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|error| log_db_error(&error))?
-        {
-            items.push(SubmissionDto {
-                kind: "edit".to_string(),
-                id: row.id,
-                marker_id: row.marker_id,
-                marker_title: row.marker_title,
-                status: row.status,
-                review_note: row.review_note,
-                created_at: row.created_at,
-                reviewed_at: row.reviewed_at,
-                image_url: None,
-            });
-        }
-        for row in sqlx::query_file_as!(
-            MySubmissionImageRow,
-            "src/modules/markers/sql/my_submission_images.sql",
-            actor.public_id.as_str(),
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|error| log_db_error(&error))?
-        {
-            items.push(SubmissionDto {
-                kind: "image".to_string(),
-                id: row.id,
-                marker_id: row.marker_id,
-                marker_title: row.marker_title,
-                status: row.status,
-                review_note: row.review_note,
-                created_at: row.created_at,
-                reviewed_at: row.reviewed_at,
-                image_url: Some(row.image_url),
-            });
-        }
-        items.sort_by(|left, right| {
-            right
-                .created_at
-                .cmp(&left.created_at)
-                .then_with(|| left.kind.cmp(&right.kind))
-                .then_with(|| right.id.cmp(&left.id))
-        });
-        items.truncate(200);
-        Ok(items)
+        .map_err(|error| log_db_error(&error))
     }
 
     /// `GET /api/markers/me/favorites`：可见收藏点位 ID（按收藏顺序）。
@@ -1423,14 +1499,39 @@ fn reject_nul(value: &str, field: &str) -> Result<(), WriteError> {
     Ok(())
 }
 
+/// 校验并合并可选坐标更新：两者必须同时提供或同时省略。
+fn resolve_coordinates(
+    req_lat: Option<f64>,
+    req_lng: Option<f64>,
+    current_lat: f64,
+    current_lng: f64,
+) -> Result<(f64, f64), WriteError> {
+    match (req_lat, req_lng) {
+        (None, None) => Ok((current_lat, current_lng)),
+        (Some(lat), Some(lng)) => {
+            if !lat.is_finite()
+                || !(-90.0..=90.0).contains(&lat)
+                || !lng.is_finite()
+                || !(-180.0..=180.0).contains(&lng)
+            {
+                return Err(WriteError::BadRequest("lat/lng 不合法".to_string()));
+            }
+            Ok((lat, lng))
+        }
+        _ => Err(WriteError::BadRequest("请同时提供 lat 和 lng".to_string())),
+    }
+}
+
 /// 管理员直接编辑与“先改再通过”共用的校验/写入逻辑（调用方已锁定点位）。
 async fn apply_update_locked(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     marker: &MarkerRow,
     request_language: &str,
     req: MarkerUpdateRequest,
+    approve: bool,
     attribution: Option<Attribution<'_>>,
 ) -> Result<MarkerRow, WriteError> {
+    let (lat, lng) = resolve_coordinates(req.lat, req.lng, marker.lat, marker.lng)?;
     let categories = resolve_categories(
         req.categories.as_deref(),
         req.category.as_deref(),
@@ -1483,6 +1584,8 @@ async fn apply_update_locked(
         marker.venue_type.as_deref(),
     )?;
     let mut values = base_values(marker);
+    values.lat = lat;
+    values.lng = lng;
     values.category = category;
     values.categories = categories;
     values.opening_hours_note = opening_hours_note;
@@ -1491,7 +1594,9 @@ async fn apply_update_locked(
     values.open_time_start = open_time_start;
     values.open_time_end = open_time_end;
     values.venue_type = venue_type;
-    values.review_status = "APPROVED".to_string();
+    if approve {
+        values.review_status = "APPROVED".to_string();
+    }
     if let Some(attribution) = attribution {
         values.last_edited_by = Some(attribution.username.to_string());
         values.last_edited_by_public_id = attribution.public_id.map(str::to_string);
@@ -1502,7 +1607,10 @@ async fn apply_update_locked(
         values.description = text.description.clone();
     }
     let updated = write_marker_fields(tx, marker.id, values).await?;
-    set_marker_review_note(tx, updated.id, None).await?;
+    if approve {
+        let status_changed = !marker.review_status.eq_ignore_ascii_case("APPROVED");
+        set_marker_moderation_outcome(tx, updated.id, None, status_changed).await?;
+    }
     if !source_edit {
         upsert_translation(
             tx,
@@ -1519,12 +1627,19 @@ async fn apply_update_locked(
 
 /// 以点位元数据 + 提案内容构造校验基线，供“以提案为基础先改再通过”复用。
 fn proposal_as_marker(marker: &MarkerRow, proposal: &EditProposalRow) -> MarkerRow {
+    let (category, categories) =
+        normalize_proposal_categories(&proposal.category, &proposal.categories);
+    let venue_type = if categories.iter().any(|value| value == "accessible_toilet") {
+        proposal.venue_type.clone()
+    } else {
+        None
+    };
     MarkerRow {
         id: marker.id,
         version: marker.version,
         lat: marker.lat,
         lng: marker.lng,
-        category: proposal.category.clone(),
+        category,
         title: proposal.title.clone(),
         description: proposal.description.clone(),
         source_language: normalize(Some(&proposal.language)).to_string(),
@@ -1540,8 +1655,8 @@ fn proposal_as_marker(marker: &MarkerRow, proposal: &EditProposalRow) -> MarkerR
         last_edited_by_public_id: marker.last_edited_by_public_id.clone(),
         last_edited_by_owner: marker.last_edited_by_owner,
         mark_image: marker.mark_image.clone(),
-        venue_type: proposal.venue_type.clone(),
-        categories: proposal.categories.clone(),
+        venue_type,
+        categories,
         opening_hours_note: proposal.opening_hours_note.clone(),
         deactivated: marker.deactivated,
         created_at: marker.created_at,
@@ -1551,6 +1666,8 @@ fn proposal_as_marker(marker: &MarkerRow, proposal: &EditProposalRow) -> MarkerR
 
 fn base_values(marker: &MarkerRow) -> MarkerValues {
     MarkerValues {
+        lat: marker.lat,
+        lng: marker.lng,
         category: marker.category.clone(),
         categories: marker.categories.clone(),
         opening_hours_note: marker.opening_hours_note.clone(),
@@ -1631,6 +1748,8 @@ async fn write_marker_fields(
     values: MarkerValues,
 ) -> Result<MarkerRow, WriteError> {
     let MarkerValues {
+        lat,
+        lng,
         category,
         categories,
         opening_hours_note,
@@ -1666,6 +1785,8 @@ async fn write_marker_fields(
         venue_type,
         &categories,
         opening_hours_note,
+        lat,
+        lng,
     )
     .fetch_one(&mut **tx)
     .await
@@ -1740,6 +1861,24 @@ async fn set_marker_review_note(
         "src/modules/markers/sql/set_marker_review_note.sql",
         marker_id,
         review_note,
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| log_db_error(&error))?;
+    Ok(())
+}
+
+async fn set_marker_moderation_outcome(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    marker_id: i64,
+    review_note: Option<&str>,
+    update_reviewed_at: bool,
+) -> Result<(), WriteError> {
+    sqlx::query_file!(
+        "src/modules/markers/sql/set_marker_moderation_outcome.sql",
+        marker_id,
+        review_note,
+        update_reviewed_at,
     )
     .execute(&mut **tx)
     .await

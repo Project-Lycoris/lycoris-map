@@ -110,3 +110,44 @@ it('translates statuses and shortcut reasons for Chinese viewers', async () => {
     expect(screen.getByText('已通过')).toBeInTheDocument()
     expect(screen.getByText('未通过: 信息不准确 · blurry')).toBeInTheDocument()
 })
+
+it('parses and displays submission history containing imported signed marker and proposal IDs', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+        new Response(
+            JSON.stringify([
+                {
+                    kind: 'marker',
+                    id: 0,
+                    markerId: 0,
+                    markerTitle: 'Imported zero marker',
+                    status: 'APPROVED',
+                    reviewNote: null,
+                    createdAt: '2026-10-18T06:50:15Z',
+                    reviewedAt: '2026-10-18T07:00:00Z',
+                },
+                {
+                    kind: 'edit',
+                    id: -7,
+                    markerId: -7,
+                    markerTitle: 'Imported negative marker edit',
+                    status: 'PENDING',
+                    reviewNote: null,
+                    createdAt: '2026-10-18T06:50:15Z',
+                    reviewedAt: null,
+                },
+                submissions[0],
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    try {
+        mount()
+        await screen.findByRole('region', { name: 'My submissions' })
+        expect(screen.getByText('Imported zero marker')).toBeInTheDocument()
+        expect(screen.getByText('Imported negative marker edit')).toBeInTheDocument()
+        expect(screen.getByText('Approved place')).toBeInTheDocument()
+    } finally {
+        vi.unstubAllGlobals()
+    }
+})

@@ -239,14 +239,14 @@ export function usePlaceBrowse(
         enabled: !!query && query === term,
         queryFn: ({ signal }) => reads.readSearch(query, language, signal),
     })
+    const checkingSession = !!session.store && (session.busy || session.status === 'checking')
     const id = parseMarkerId(rawMarkerId)
     const detailQuery = useQuery({
         ...readOptions,
         queryKey: scope
             ? privateKeys.detail(scope, language, id ?? '')
             : publicKeys.anonymousDetail(language, id ?? ''),
-        enabled:
-            id !== null && (!session.store || (!session.busy && session.status !== 'checking')),
+        enabled: id !== null && !checkingSession,
         queryFn: ({ signal }) =>
             scope && session.store
                 ? session.store.runPrivate(scope, (s) => readAccountPlace(id!, language, s), signal)

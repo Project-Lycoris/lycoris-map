@@ -14,6 +14,8 @@ UPDATE map_markers SET
     venue_type = $14,
     categories = $15,
     opening_hours_note = $16,
+    lat = $17,
+    lng = $18,
     updated_at = now(),
     version = version + 1
 WHERE id = $1

@@ -155,11 +155,12 @@ export function MarkerEditor({ marker, close }: { marker: Marker; close: () => v
     const ui = useAdminUi(),
         work = useAdminWork(),
         [error, setError] = useState('')
+    const [baseVersion] = useState<number>(() => marker.version)
     const [draft, setDraft] = useState<MarkerText>(() => draftFromMarker(marker))
     return (
         <section className="admin-card admin-editor">
             <h2>
-                {ui.message('Edit approved content')} · #{marker.id}
+                {ui.message('Edit place content')} · #{marker.id}
             </h2>
             <form
                 onSubmit={(event) => {
@@ -171,10 +172,14 @@ export function MarkerEditor({ marker, close }: { marker: Marker; close: () => v
                     }
                     setError('')
                     work.confirm({
-                        label: `${ui.message('Edit approved content')} · ${draft.title}`,
-                        detail: ui.message('This saves the changes as approved content.'),
+                        label: `${ui.message('Edit place content')} · ${draft.title}`,
+                        detail: ui.message(
+                            'This saves changes while keeping the current review status.',
+                        ),
                         action: async (signal) => {
-                            await editMarker(marker.id, result.data, signal)
+                            await editMarker(marker.id, result.data, signal, {
+                                expectedVersion: baseVersion,
+                            })
                             close()
                         },
                     })

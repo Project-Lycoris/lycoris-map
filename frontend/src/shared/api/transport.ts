@@ -139,6 +139,13 @@ function messageFromBody(status: number, body: unknown): { code?: number; messag
  * transport does not interpret itself (for example `data.retryAfterSeconds` on
  * a 429). Only the response payload is stored, never the request body.
  */
+function retryAfterSecondsFromHeaders(headers: Headers): number | undefined {
+    const raw = headers.get('retry-after')?.trim()
+    if (!raw || !/^\d+$/.test(raw)) return undefined
+    const seconds = Number(raw)
+    return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined
+}
+
 function rawBody(body: unknown): string | undefined {
     if (body === undefined) return undefined
     return typeof body === 'string' ? body : JSON.stringify(body)
@@ -230,6 +237,7 @@ export async function request(path: string, options: RequestOptions = {}): Promi
                 requestId,
                 accessDenied: accessDenied(response.status, parsed, path),
                 body: rawBody(parsed),
+                retryAfterSeconds: retryAfterSecondsFromHeaders(response.headers),
             })
         }
 
@@ -280,6 +288,7 @@ export async function requestBlob(path: string, options: BlobRequestOptions = {}
                 requestId,
                 accessDenied: accessDenied(response.status, parsed, path),
                 body: rawBody(parsed),
+                retryAfterSeconds: retryAfterSecondsFromHeaders(response.headers),
             })
         }
 
