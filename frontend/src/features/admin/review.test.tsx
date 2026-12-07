@@ -3264,3 +3264,99 @@ it('reports an unconfirmed outcome when a 403 or 409 keepalive body stream stall
         vi.unstubAllGlobals()
     }
 })
+
+it('immediately reconciles both completed normal chunks and keepalive chunks on account-switch unmount before lock release', async () => {
+    const ninetySix: ReviewItem[] = Array.from({ length: 96 }, (_, index) =>
+        markerItem(
+            pendingMarker({
+                id: index + 1,
+                title: `Mixed switch ${index + 1}`,
+                version: 7,
+            }),
+        ),
+    )
+    const longChineseReason = '不'.repeat(414)
+    const fetcher = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+        const items = JSON.parse(String(init.body)).items as api.BatchRequestItem[]
+        return new Response(
+            JSON.stringify({
+                results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+    })
+    vi.stubGlobal('fetch', fetcher)
+    vi.mocked(api.batchModerate).mockImplementation(async (items) => ({
+        results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+    }))
+    let normalAttempts = 0
+    let releaseLock!: () => void
+    const lock = new Promise<void>((resolve) => {
+        releaseLock = resolve
+    })
+    let isCurrent = true
+    const committed: number[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: async (fn) => {
+                // Chunk 1 (items 1..50) completes normally; chunk 2 blocks on the session lock.
+                if (++normalAttempts === 2) await lock
+                return fn(new AbortController().signal)
+            },
+            isCurrent: () => isCurrent,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: () => undefined,
+            onCommit: (items) => {
+                committed.push(...items.map((item) => item.id))
+            },
+        })
+        return null
+    }
+    try {
+        const view = render(<Host />)
+        await act(async () => {
+            queueApi.schedule({
+                items: ninetySix,
+                batch: true,
+                decision: 'reject',
+                reason: longChineseReason,
+            })
+            queueApi.flush(false)
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        await waitFor(() => expect(normalAttempts).toBe(2))
+        expect(api.batchModerate).toHaveBeenCalledTimes(1)
+
+        // pagehide sends 45 of the remaining 46 items via keepalive, leaving 1 behind the lock.
+        await act(async () => {
+            window.dispatchEvent(new Event('pagehide'))
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        const keepaliveSentCount = fetcher.mock.calls.flatMap(([, init]) =>
+            (JSON.parse(String(init.body)).items as api.BatchRequestItem[]).map((item) => item.id),
+        ).length
+        expect(keepaliveSentCount).toBe(45)
+
+        // Account switch + unmount while chunk 2 is still blocked on the lock must immediately
+        // commit all 95 confirmed writes (50 normal + 45 keepalive) without waiting for unlock.
+        isCurrent = false
+        view.unmount()
+        await waitFor(() => expect(committed).toHaveLength(50 + keepaliveSentCount))
+        expect(api.batchModerate).toHaveBeenCalledTimes(1)
+
+        // Unlocking later must not dispatch the discarded 96th item or double-commit the 95.
+        await act(async () => {
+            releaseLock()
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        expect(api.batchModerate).toHaveBeenCalledTimes(1)
+        expect(committed).toHaveLength(50 + keepaliveSentCount)
+    } finally {
+        vi.unstubAllGlobals()
+    }
+})

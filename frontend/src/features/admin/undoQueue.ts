@@ -488,6 +488,8 @@ export function useUndoQueue({
     const entries = useRef<QueueEntry[]>([])
     const timers = useRef(new Map<string, number>())
     const dispatchedCounts = useRef(new Map<string, number>())
+    const inFlightNormal = useRef(new Set<string>())
+    const completedNormalOutcomes = useRef(new Map<string, KeepaliveChunkOutcome[]>())
     const keepaliveOutcomes = useRef(new Map<string, Promise<KeepaliveChunkOutcome>[]>())
     const reconciledByKeepalive = useRef(new Set<string>())
     const detachListenersRef = useRef<(() => void) | null>(null)
@@ -718,16 +720,18 @@ export function useUndoQueue({
                         else drop(entry.id)
                     }
                 } finally {
+                    inFlightNormal.current.delete(entry.id)
                     dispatchedCounts.current.delete(entry.id)
                     maybeDetachListeners()
                 }
                 return
             }
             try {
-                const failures: string[] = []
-                const okItems: ReviewItem[] = []
-                const failedItems: ReviewItem[] = []
-                const conflictItems: ReviewItem[] = []
+                const recordNormalOutcome = (part: KeepaliveChunkOutcome) => {
+                    const list = completedNormalOutcomes.current.get(entry.id) ?? []
+                    list.push(part)
+                    completedNormalOutcomes.current.set(entry.id, list)
+                }
                 dispatchedCounts.current.set(entry.id, 0)
                 try {
                     let offset = 0
@@ -745,20 +749,25 @@ export function useUndoQueue({
                                     dispatchedCounts.current.set(entry.id, offset)
                                     maybeDetachListeners()
                                     if (!chunk.length) return Promise.resolve({ results: [] })
-                                    return api.batchModerate(
-                                        chunk.map((item) => ({
-                                            kind: item.kind,
-                                            id: item.id,
-                                            decision: entry.decision,
-                                            ...(entry.reason?.trim()
-                                                ? { reason: entry.reason.trim() }
-                                                : {}),
-                                            ...(item.kind === 'marker'
-                                                ? { expectedVersion: item.marker.version }
-                                                : {}),
-                                        })),
-                                        signal,
-                                    )
+                                    inFlightNormal.current.add(entry.id)
+                                    return Promise.resolve(
+                                        api.batchModerate(
+                                            chunk.map((item) => ({
+                                                kind: item.kind,
+                                                id: item.id,
+                                                decision: entry.decision,
+                                                ...(entry.reason?.trim()
+                                                    ? { reason: entry.reason.trim() }
+                                                    : {}),
+                                                ...(item.kind === 'marker'
+                                                    ? { expectedVersion: item.marker.version }
+                                                    : {}),
+                                            })),
+                                            signal,
+                                        ),
+                                    ).finally(() => {
+                                        inFlightNormal.current.delete(entry.id)
+                                    })
                                 },
                                 undefined,
                             )
@@ -771,10 +780,13 @@ export function useUndoQueue({
                                 maybeDetachListeners()
                             }
                             if (!chunk.length) break
-                            if (error instanceof ApiError && error.status === 409)
-                                conflictItems.push(...chunk)
-                            failures.push(moderationError(error))
-                            failedItems.push(...chunk)
+                            recordNormalOutcome({
+                                okItems: [],
+                                failedItems: chunk,
+                                conflictItems:
+                                    error instanceof ApiError && error.status === 409 ? chunk : [],
+                                failures: [moderationError(error)],
+                            })
                             continue
                         }
                         if (!chunk.length) break
@@ -783,6 +795,7 @@ export function useUndoQueue({
                         const seenKeys = new Set<string>()
                         const failedKeys = new Set<string>()
                         const conflictKeys = new Set<string>()
+                        const chunkFailures: string[] = []
                         for (const result of results) {
                             const key = `${result.kind}-${result.id}`
                             if (!chunkKeys.has(key)) continue
@@ -792,7 +805,7 @@ export function useUndoQueue({
                                 if (result.status === 409) conflictKeys.add(key)
                                 if (!failedKeys.has(key)) {
                                     failedKeys.add(key)
-                                    failures.push(
+                                    chunkFailures.push(
                                         result.message ||
                                             moderationError(
                                                 new ApiError(
@@ -804,31 +817,51 @@ export function useUndoQueue({
                                 }
                             }
                         }
-                        okItems.push(
-                            ...chunk.filter(
-                                (item) => okKeys.has(item.key) && !failedKeys.has(item.key),
-                            ),
-                        )
                         const missingItems = chunk.filter((item) => !seenKeys.has(item.key))
                         if (missingItems.length) {
-                            failures.push(
+                            chunkFailures.push(
                                 'The outcome could not be confirmed. Refresh and inspect the item before trying again.',
                             )
                         }
-                        conflictItems.push(...chunk.filter((item) => conflictKeys.has(item.key)))
-                        failedItems.push(
-                            ...chunk.filter((item) => failedKeys.has(item.key)),
-                            ...missingItems,
-                        )
+                        recordNormalOutcome({
+                            okItems: chunk.filter(
+                                (item) => okKeys.has(item.key) && !failedKeys.has(item.key),
+                            ),
+                            failedItems: [
+                                ...chunk.filter((item) => failedKeys.has(item.key)),
+                                ...missingItems,
+                            ],
+                            conflictItems: chunk.filter((item) => conflictKeys.has(item.key)),
+                            failures: chunkFailures,
+                        })
                     }
                 } finally {
+                    inFlightNormal.current.delete(entry.id)
                     dispatchedCounts.current.delete(entry.id)
                     maybeDetachListeners()
                 }
-                if (reconciledByKeepalive.current.delete(entry.id)) return
-                const priorKeepalive = keepaliveOutcomes.current.get(entry.id)
-                if (priorKeepalive?.length) {
-                    keepaliveOutcomes.current.delete(entry.id)
+                if (reconciledByKeepalive.current.delete(entry.id)) {
+                    completedNormalOutcomes.current.delete(entry.id)
+                    return
+                }
+                const normalParts = completedNormalOutcomes.current.get(entry.id) ?? []
+                completedNormalOutcomes.current.delete(entry.id)
+                const priorKeepalive = keepaliveOutcomes.current.get(entry.id) ?? []
+                keepaliveOutcomes.current.delete(entry.id)
+                if (!normalParts.length && !priorKeepalive.length && !isCurrentRef.current()) {
+                    return
+                }
+                const okItems: ReviewItem[] = []
+                const failedItems: ReviewItem[] = []
+                const conflictItems: ReviewItem[] = []
+                const failures: string[] = []
+                for (const part of normalParts) {
+                    okItems.push(...part.okItems)
+                    failedItems.push(...part.failedItems)
+                    conflictItems.push(...part.conflictItems)
+                    failures.push(...part.failures)
+                }
+                if (priorKeepalive.length) {
                     const settled = await Promise.all(priorKeepalive)
                     for (const part of settled) {
                         okItems.push(...part.okItems)
@@ -837,15 +870,17 @@ export function useUndoQueue({
                         failures.push(...part.failures)
                     }
                 }
-                entry.status = 'done'
-                entry.summary = {
-                    ok: okItems.length,
-                    failed: failedItems.length,
-                    failures,
-                    skipped: entry.skipped,
-                    skippedUnverified: entry.skippedUnverified,
+                if (mountedRef.current && isCurrentRef.current()) {
+                    entry.status = 'done'
+                    entry.summary = {
+                        ok: okItems.length,
+                        failed: failedItems.length,
+                        failures,
+                        skipped: entry.skipped,
+                        skippedUnverified: entry.skippedUnverified,
+                    }
+                    bump()
                 }
-                bump()
                 await applyOutcomeCallbacks({ okItems, failedItems, conflictItems, failures })
             } catch (error) {
                 entry.status = 'failed'
@@ -937,7 +972,10 @@ export function useUndoQueue({
                     }
                 }
             }
-            if (!pending.length && !sendingSlices.length) return
+            const hasUnreconciledOutcomes =
+                !isCurrentRef.current() &&
+                (completedNormalOutcomes.current.size > 0 || keepaliveOutcomes.current.size > 0)
+            if (!pending.length && !sendingSlices.length && !hasUnreconciledOutcomes) return
             for (const entry of pending) {
                 const timer = timers.current.get(entry.id)
                 if (timer !== undefined) window.clearTimeout(timer)
@@ -945,23 +983,24 @@ export function useUndoQueue({
             }
             if (!isCurrentRef.current()) {
                 const pendingSet = new Set(pending)
+                const sendingEntries = entries.current.filter((entry) => entry.status === 'sending')
                 entries.current = entries.current.filter((entry) => !pendingSet.has(entry))
-                for (const entry of pending) {
-                    const outcomes = keepaliveOutcomes.current.get(entry.id)
-                    if (outcomes?.length) {
-                        keepaliveOutcomes.current.delete(entry.id)
-                        reconcileKeepaliveOnly(entry, outcomes)
-                    }
-                }
                 for (const { entry, dispatched } of sendingSlices) {
                     entry.items = entry.items.slice(0, dispatched)
-                    if (dispatched === 0) {
-                        const outcomes = keepaliveOutcomes.current.get(entry.id)
-                        if (outcomes?.length) {
-                            keepaliveOutcomes.current.delete(entry.id)
+                }
+                for (const entry of [...pending, ...sendingEntries]) {
+                    const normalParts = completedNormalOutcomes.current.get(entry.id) ?? []
+                    completedNormalOutcomes.current.delete(entry.id)
+                    const keepaliveParts = keepaliveOutcomes.current.get(entry.id) ?? []
+                    keepaliveOutcomes.current.delete(entry.id)
+                    if (normalParts.length || keepaliveParts.length) {
+                        if (entry.status === 'sending' && !inFlightNormal.current.has(entry.id)) {
                             reconciledByKeepalive.current.add(entry.id)
-                            reconcileKeepaliveOnly(entry, outcomes)
                         }
+                        reconcileKeepaliveOnly(entry, [
+                            ...normalParts.map((part) => Promise.resolve(part)),
+                            ...keepaliveParts,
+                        ])
                     }
                 }
                 bump()
@@ -990,14 +1029,20 @@ export function useUndoQueue({
                 entry.items = remaining
                     ? [...entry.items.slice(0, dispatched), ...remaining.items]
                     : entry.items.slice(0, dispatched)
-                // If keepalive drained every item of a lock-waiting sending entry (0 dispatched
-                // normally and 0 remaining), reconcile immediately instead of blocking on the lock.
-                if (dispatched === 0 && !remaining) {
-                    const outcomes = keepaliveOutcomes.current.get(entry.id)
-                    if (outcomes?.length) {
+                // If keepalive drained every remaining item of a lock-waiting sending entry
+                // and no normal chunk is currently in flight, reconcile immediately instead
+                // of blocking behind the unrelated session lock.
+                if (!remaining && !inFlightNormal.current.has(entry.id)) {
+                    const normalParts = completedNormalOutcomes.current.get(entry.id) ?? []
+                    const outcomes = keepaliveOutcomes.current.get(entry.id) ?? []
+                    if (normalParts.length || outcomes.length) {
+                        completedNormalOutcomes.current.delete(entry.id)
                         keepaliveOutcomes.current.delete(entry.id)
                         reconciledByKeepalive.current.add(entry.id)
-                        reconcileKeepaliveOnly(entry, outcomes)
+                        reconcileKeepaliveOnly(entry, [
+                            ...normalParts.map((part) => Promise.resolve(part)),
+                            ...outcomes,
+                        ])
                     }
                 }
             }
@@ -1113,12 +1158,18 @@ export function useUndoQueue({
                             entry.items = [...alreadySent, ...keptUnsent]
                             entry.skippedUnverified += prunedCount
                             changed = true
-                            if (dispatched === 0 && keptUnsent.length === 0) {
-                                const priorKeepalive = keepaliveOutcomes.current.get(entry.id)
-                                if (priorKeepalive?.length) {
+                            if (!inFlightNormal.current.has(entry.id) && keptUnsent.length === 0) {
+                                const normalParts =
+                                    completedNormalOutcomes.current.get(entry.id) ?? []
+                                const priorKeepalive = keepaliveOutcomes.current.get(entry.id) ?? []
+                                if (normalParts.length || priorKeepalive.length) {
+                                    completedNormalOutcomes.current.delete(entry.id)
                                     keepaliveOutcomes.current.delete(entry.id)
                                     reconciledByKeepalive.current.add(entry.id)
-                                    reconcileKeepaliveOnly(entry, priorKeepalive)
+                                    reconcileKeepaliveOnly(entry, [
+                                        ...normalParts.map((part) => Promise.resolve(part)),
+                                        ...priorKeepalive,
+                                    ])
                                     nextEntries.push(entry)
                                     continue
                                 }

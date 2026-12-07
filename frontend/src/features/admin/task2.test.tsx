@@ -1041,10 +1041,17 @@ it('keeps a reopened editor draft intact when an earlier edit session returns 40
         rejectFirstSave(new ApiError(409, 'changed'))
         await Promise.resolve()
     })
-    expect(screen.getByRole('region', { name: 'Edit place content' })).toBeInTheDocument()
-    expect(
-        within(screen.getByRole('region', { name: 'Edit place content' })).getByLabelText(/Title/i),
-    ).toHaveValue('New draft')
+    const openEditor = screen.getByRole('region', { name: 'Edit place content' })
+    expect(openEditor).toBeInTheDocument()
+    expect(within(openEditor).getByLabelText(/Title/i)).toHaveValue('New draft')
+    // Save must be disabled once baseVersion v7 is known to conflict so a second v7 PATCH cannot fire.
+    expect(within(openEditor).getByRole('button', { name: 'Save' })).toBeDisabled()
+    expect(within(openEditor).getByRole('alert')).toHaveTextContent(
+        'The item changed. Review the refreshed list.',
+    )
+    fireEvent.click(within(openEditor).getByRole('button', { name: 'Save' }))
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(api.editMarker).toHaveBeenCalledTimes(1)
 })
 
 it('closes a v7 editor on its own Save 409 even when the displayed row already advanced to v8', async () => {

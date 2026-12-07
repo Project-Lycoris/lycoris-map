@@ -669,6 +669,7 @@ function AllPlaceDetail({
                 <AllPlaceEditor
                     key={editSession.id}
                     marker={marker}
+                    conflictedMarkerVersion={conflictedMarkerVersion}
                     close={() => onCloseEdit(marker.id, editSession.id)}
                     saved={() => onSaved(marker.id)}
                     onConflict={(message, baseVersion) => {
@@ -723,11 +724,13 @@ function AllPlaceDetail({
 
 export function AllPlaceEditor({
     marker,
+    conflictedMarkerVersion,
     close,
     saved,
     onConflict,
 }: {
     marker: api.AdminMarker
+    conflictedMarkerVersion?: number | undefined
     close: () => void
     saved?: () => void
     onConflict?: (message: string, baseVersion: number) => void
@@ -739,6 +742,11 @@ export function AllPlaceEditor({
         [pending, setPending] = useState<MarkerText | null>(null),
         [error, setError] = useState(''),
         [saving, setSaving] = useState(false)
+    const baseConflicted =
+        conflictedMarkerVersion !== undefined && baseVersion <= conflictedMarkerVersion
+    useEffect(() => {
+        if (baseConflicted) setPending(null)
+    }, [baseConflicted])
     return (
         <section className="review-editor" aria-label={ui.message('Edit place content')}>
             <h3>
@@ -747,6 +755,7 @@ export function AllPlaceEditor({
             <form
                 onSubmit={(event) => {
                     event.preventDefault()
+                    if (baseConflicted) return
                     const result = markerTextSchema.safeParse(draft)
                     if (!result.success) {
                         setError('Check the title and both opening times.')
@@ -758,12 +767,19 @@ export function AllPlaceEditor({
             >
                 <MarkerFields draft={draft} setDraft={setDraft} disabled={saving} />
                 <div className="admin-actions">
-                    <DesignButton type="submit">{ui.message('Save')}</DesignButton>
+                    <DesignButton type="submit" disabled={saving || baseConflicted}>
+                        {ui.message('Save')}
+                    </DesignButton>
                     <DesignButton onClick={close}>{ui.message('Cancel')}</DesignButton>
                 </div>
-                {error && <p role="alert">{ui.message(error)}</p>}
+                {baseConflicted && (
+                    <p role="alert">
+                        {ui.message('The item changed. Review the refreshed list.')}
+                    </p>
+                )}
+                {!baseConflicted && error && <p role="alert">{ui.message(error)}</p>}
             </form>
-            {pending && (
+            {pending && !baseConflicted && (
                 <section
                     className="review-inline-confirm"
                     role="alertdialog"
@@ -776,8 +792,9 @@ export function AllPlaceEditor({
                     <p>{ui.message('This saves changes while keeping the current review status.')}</p>
                     <div className="admin-actions">
                         <DesignButton
-                            disabled={saving}
+                            disabled={saving || baseConflicted}
                             onClick={() => {
+                                if (baseConflicted) return
                                 setSaving(true)
                                 work.run((signal) =>
                                     api.editMarker(marker.id, pending, signal, {
