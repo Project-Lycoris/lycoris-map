@@ -8,6 +8,7 @@ export const panels = [
     'range',
     'category',
     'source',
+    'display',
     'about',
     'contribute',
     'contribute-form',

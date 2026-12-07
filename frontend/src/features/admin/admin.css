@@ -3,7 +3,7 @@
     padding: 24px;
     background: #faf2fe;
     color: #1d1b20;
-    font: 400 17px/1.4 var(--ui-font-body);
+    font: 400 1.0625rem/1.4 var(--ui-font-body);
 }
 .admin-header,
 .admin-nav,
@@ -15,7 +15,7 @@
 }
 .admin-header h1 {
     margin: 22px 0;
-    font: 400 32px/1.2 var(--ui-font-heading);
+    font: 400 2rem/1.2 var(--ui-font-heading);
 }
 .admin-page a {
     color: #65558f;
@@ -65,12 +65,12 @@
 }
 .admin-card h2,
 .admin-confirm h2 {
-    font-size: 22px;
+    font-size: 1.375rem;
     line-height: 1.3;
     margin: 0 0 11px;
 }
 .admin-card h3 {
-    font-size: 17px;
+    font-size: 1.0625rem;
     margin: 16px 0 8px;
 }
 .admin-card p {
@@ -84,7 +84,7 @@
 }
 .admin-meta {
     color: #625b65;
-    font-size: 15px;
+    font-size: 0.9375rem;
 }
 .admin-category {
     display: flex;
@@ -151,7 +151,7 @@
     background: #fef7ff;
 }
 .admin-gate h2 {
-    font: 400 26px/1.3 var(--ui-font-heading);
+    font: 400 1.625rem/1.3 var(--ui-font-heading);
     margin-bottom: 22px;
 }
 .admin-gate .account-field {
@@ -167,7 +167,7 @@
     max-width: 375px;
 }
 .admin-login h2 {
-    font: 600 26px/1.3 var(--ui-font-heading);
+    font: 600 1.625rem/1.3 var(--ui-font-heading);
     color: var(--ui-brand-deep);
     text-align: center;
 }
@@ -211,7 +211,7 @@
 .admin-submission-kind {
     color: #65558f;
     font-weight: 600;
-    font-size: 15px;
+    font-size: 0.9375rem;
 }
 
 /* Review queue v2: compact list + detail. */
@@ -378,7 +378,7 @@
     height: 100%;
     padding: 2px;
     color: #4b3a58;
-    font-size: 9px;
+    font-size: 0.5625rem;
     line-height: 1.05;
     text-align: center;
     overflow: hidden;
@@ -390,7 +390,7 @@
 }
 .review-kind {
     color: #5b3f78;
-    font-size: 12px;
+    font-size: 0.75rem;
     font-weight: 700;
     letter-spacing: 0.02em;
     text-transform: uppercase;
@@ -406,7 +406,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     color: #625b65;
-    font-size: 13px;
+    font-size: 0.8125rem;
 }
 .review-empty {
     padding: 18px;
@@ -437,7 +437,7 @@
 }
 .review-detail-header h2 {
     margin: 4px 0 8px;
-    font-size: 24px;
+    font-size: 1.5rem;
     line-height: 1.25;
     overflow-wrap: anywhere;
 }
@@ -449,7 +449,7 @@
 }
 .review-detail-body h3 {
     margin: 16px 0 8px;
-    font-size: 17px;
+    font-size: 1.0625rem;
 }
 .review-tags {
     display: flex;
@@ -492,14 +492,14 @@
 }
 .review-current-title {
     font-weight: 700;
-    font-size: 18px;
+    font-size: 1.125rem;
 }
 .review-compare {
     width: 100%;
     border-collapse: collapse;
     table-layout: fixed;
     margin: 8px 0 14px;
-    font-size: 15px;
+    font-size: 0.9375rem;
 }
 .review-compare th,
 .review-compare td {
@@ -572,7 +572,7 @@
     border: 1px solid #cbbbd8;
     border-radius: 4px;
     font: inherit;
-    font-size: 12px;
+    font-size: 0.75rem;
     color: #4b3a58;
 }
 .review-reject,
@@ -586,7 +586,7 @@
 .review-reject h3,
 .review-editor h3 {
     margin: 0 0 10px;
-    font-size: 18px;
+    font-size: 1.125rem;
 }
 .review-notifications {
     position: fixed;
@@ -653,7 +653,7 @@
 }
 .review-shortcuts h2 {
     margin: 0 0 12px;
-    font-size: 20px;
+    font-size: 1.25rem;
 }
 .review-shortcuts dl {
     display: grid;
@@ -737,7 +737,7 @@
     padding: 0 7px;
     border-radius: 10px;
     border: 1px solid #cbbbd8;
-    font-size: 12px;
+    font-size: 0.75rem;
     font-weight: 600;
 }
 .status-pending {
@@ -767,7 +767,7 @@
 }
 .review-inline-confirm h4 {
     margin: 0 0 8px;
-    font-size: 17px;
+    font-size: 1.0625rem;
 }
 .all-places-pager,
 .audit-pager {
@@ -834,7 +834,7 @@
 .audit-target,
 .audit-list time {
     color: #625b65;
-    font-size: 14px;
+    font-size: 0.875rem;
 }
 .audit-note {
     flex-basis: 100%;
@@ -859,6 +859,6 @@
     border: 1px solid #a4442f;
     background: #fff1ec;
     color: #6d2618;
-    font-size: 12px;
+    font-size: 0.75rem;
     font-weight: 600;
 }

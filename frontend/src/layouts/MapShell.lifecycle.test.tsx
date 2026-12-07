@@ -38,7 +38,7 @@ it('preserves the actual Leaflet object and camera across panel history in Stric
     await waitFor(() => expect(map.dataset.zoom).toBe('15'))
     fireEvent.click(screen.getByRole('button', { name: /^Search$/ }))
     expect(screen.getByRole('heading', { name: 'Search' })).toBeInTheDocument()
-    fireEvent.change(screen.getByRole('textbox', { name: 'Lycoris Maps' }), {
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search places, stations, malls…' }), {
         target: { value: 'retained draft' },
     })
     expect(screen.getByTestId('location')).toHaveTextContent(
@@ -50,7 +50,9 @@ it('preserves the actual Leaflet object and camera across panel history in Stric
     )
     fireEvent.click(screen.getByRole('button', { name: 'History forward' }))
     await waitFor(() =>
-        expect(screen.getByRole('textbox', { name: 'Lycoris Maps' })).toHaveValue('retained draft'),
+        expect(
+            screen.getByRole('textbox', { name: 'Search places, stations, malls…' }),
+        ).toHaveValue('retained draft'),
     )
     fireEvent.click(screen.getByRole('button', { name: 'Close panel' }))
     await waitFor(() =>
@@ -58,7 +60,9 @@ it('preserves the actual Leaflet object and camera across panel history in Stric
     )
     fireEvent.click(screen.getByRole('button', { name: /^Search$/ }))
     await waitFor(() =>
-        expect(screen.getByRole('textbox', { name: 'Lycoris Maps' })).toHaveValue('retained draft'),
+        expect(
+            screen.getByRole('textbox', { name: 'Search places, stations, malls…' }),
+        ).toHaveValue('retained draft'),
     )
     expect(container.querySelector('.leaflet-container')).toBe(map)
     expect(map.dataset.mapId).toBe(instance)

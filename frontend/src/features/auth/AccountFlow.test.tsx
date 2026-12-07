@@ -262,7 +262,7 @@ it.each(['login', 'register'])(
             target: { value: 'synthetic-draft' },
         })
         const close = screen.getByRole('button', { name: 'Close account window' })
-        expect(close.querySelector('img')).not.toBeNull()
+        expect(close.querySelector('svg')).not.toBeNull()
         fireEvent.click(close)
         await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
         await openAccount()

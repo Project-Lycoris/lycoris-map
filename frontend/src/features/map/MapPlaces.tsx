@@ -8,7 +8,10 @@ import { clusterPlaces } from './clusters'
 import { mapView, type MapFocus, type MapPadding, type MapView } from './viewport'
 import type { LatLng } from './coords'
 import { useDeviceHeading } from './useDeviceHeading'
-import { locationTargetIcon, placeIcons } from './placeIcons'
+import { locationTargetIcon, placeIcons, selectedPlaceIcons } from './placeIcons'
+import { categoryLabels } from '@/features/places/model'
+import { hoursStatusLabel, openingStatus, useOpeningClock } from '@/features/places/openingStatus'
+import { useUi } from '@/shared/i18n/ui'
 import './map-places.css'
 
 const locationIcon = L.divIcon({
@@ -40,6 +43,7 @@ export type MapPlacesProps = {
     position?: LatLng | null | undefined
     focus?: MapFocus | null | undefined
     padding?: MapPadding | undefined
+    openNowOnly?: boolean | undefined
     onView?: ((view: MapView) => void) | undefined
     onSelect?: ((marker: Marker, focusId: string) => void) | undefined
     onCluster?: ((ids: number[]) => void) | undefined
@@ -52,12 +56,27 @@ export function MapPlaces({
     position,
     focus,
     padding = DEFAULT_PADDING,
+    openNowOnly = false,
     onView,
     onSelect,
     onCluster,
 }: MapPlacesProps) {
     const map = useMap()
+    const ui = useUi()
+    const hasTimedMarkers = useMemo(() => {
+        const isTimed = (marker: Marker) =>
+            Boolean(
+                !marker.openingHoursNote?.trim() &&
+                marker.openTimeStart &&
+                marker.openTimeEnd &&
+                marker.openTimeStart !== marker.openTimeEnd &&
+                marker.hoursTimezone,
+            )
+        return (selected ? isTimed(selected) : false) || markers.some(isTimed)
+    }, [markers, selected])
+    const clockNow = useOpeningClock(hasTimedMarkers)
     const registry = useRef(new Map<string, L.Marker>())
+    const prevLabelsRef = useRef<Map<number, string>>(new Map())
     const heading = useDeviceHeading(!!position)
     const { left, right, top, bottom } = padding
     const camera = useRef(padding)
@@ -71,6 +90,40 @@ export function MapPlaces({
         map.setView(map.unproject(center, zoom), zoom, { animate: false })
     }
     const index = useMemo(() => clusterPlaces(markers), [markers])
+    const markerLabels = useMemo(() => {
+        const labels = new Map<number, string>()
+        const build = (marker: Marker, isSelected: boolean) => {
+            const rawStatus = openingStatus(marker, clockNow)
+            const status = hoursStatusLabel(rawStatus)
+            const category = ui.message(categoryLabels[marker.category])
+            const parts = [marker.title]
+            if (category) parts.push(category)
+            if (status) parts.push(ui.message(status))
+            else if (openNowOnly && rawStatus === 'unknown') parts.push(ui.text('Hours unknown'))
+            else if (openNowOnly && rawStatus === 'scheduled') parts.push(ui.text('Check hours'))
+            if (isSelected) parts.push(ui.text('Selected'))
+            return parts.join(', ')
+        }
+        for (const marker of markers) {
+            labels.set(marker.id, build(marker, selected?.id === marker.id))
+        }
+        if (selected && !labels.has(selected.id)) {
+            labels.set(selected.id, build(selected, true))
+        }
+        const previous = prevLabelsRef.current
+        if (previous.size === labels.size) {
+            let same = true
+            for (const [id, label] of labels) {
+                if (previous.get(id) !== label) {
+                    same = false
+                    break
+                }
+            }
+            if (same) return previous
+        }
+        prevLabelsRef.current = labels
+        return labels
+    }, [markers, selected, ui, clockNow, openNowOnly])
     useEffect(() => {
         if (!onView) return
         const report = () => {
@@ -129,6 +182,7 @@ export function MapPlaces({
                 title: string,
                 action: (() => void) | null,
                 zIndex: number,
+                ariaLabel: string = title,
             ) => {
                 desired.add(key)
                 let item = registry.current.get(key)
@@ -136,7 +190,7 @@ export function MapPlaces({
                     item = L.marker(worldPoint(point), {
                         icon,
                         title,
-                        alt: title,
+                        alt: ariaLabel,
                         keyboard: !!action,
                         autoPanOnFocus: false,
                         zIndexOffset: zIndex,
@@ -151,8 +205,10 @@ export function MapPlaces({
                 if (element) {
                     element.id = `map-${key}`
                     element.title = title
-                    element.setAttribute('aria-label', title)
-                    if (element instanceof HTMLImageElement) element.alt = title
+                    element.setAttribute('aria-label', ariaLabel)
+                    if (!action && !(element instanceof HTMLImageElement))
+                        element.setAttribute('role', 'img')
+                    if (element instanceof HTMLImageElement) element.alt = ariaLabel
                 }
                 item.off('click')
                 if (action) item.on('click', action)
@@ -171,14 +227,16 @@ export function MapPlaces({
                     const icon = L.divIcon({
                         html: count,
                         className: 'map-cluster-marker',
-                        iconSize: [36, 36],
-                        iconAnchor: [18, 18],
+                        iconSize: [40, 40],
+                        iconAnchor: [20, 20],
                     })
                     upsert(
                         key,
                         point,
                         icon,
-                        `${props.point_count} places`,
+                        ui.text('{count} places, activate to zoom in', {
+                            count: props.point_count,
+                        }),
                         () => {
                             const zoom = index.getClusterExpansionZoom(props.cluster_id)
                             if (zoom > 18)
@@ -204,6 +262,7 @@ export function MapPlaces({
                             // on category. Keep an explicitly classified place above
                             // an "other" pin without changing either record's color.
                             marker.category === 'self_definition' ? 0 : 10,
+                            markerLabels.get(marker.id) ?? marker.title,
                         )
                 }
             }
@@ -211,10 +270,11 @@ export function MapPlaces({
                 upsert(
                     `place-${selected.id}`,
                     selected,
-                    placeIcons[selected.category],
+                    selectedPlaceIcons[selected.category],
                     selected.title,
                     () => onSelect?.(selected, `map-place-${selected.id}`),
                     1000,
+                    markerLabels.get(selected.id) ?? selected.title,
                 )
             if (sharedTarget) {
                 upsert(
@@ -239,7 +299,14 @@ export function MapPlaces({
                     })
             }
             if (position)
-                upsert('your-location', position, locationIcon, 'Your location', null, 1100)
+                upsert(
+                    'your-location',
+                    position,
+                    locationIcon,
+                    ui.text('Your location'),
+                    null,
+                    1100,
+                )
             for (const [key, item] of registry.current)
                 if (!desired.has(key)) {
                     item.remove()
@@ -251,7 +318,18 @@ export function MapPlaces({
         return () => {
             map.off('moveend zoomend', render)
         }
-    }, [map, markers, index, selected, position, sharedTarget, onSelect, onCluster])
+    }, [
+        map,
+        markers,
+        index,
+        markerLabels,
+        selected,
+        position,
+        sharedTarget,
+        onSelect,
+        onCluster,
+        ui,
+    ])
     useEffect(() => {
         const dot = registry.current.get('your-location')?.getElement()
         if (!dot) return

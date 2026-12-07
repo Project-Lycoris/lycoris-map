@@ -60,7 +60,7 @@ it('opens a desktop composer only after a real map click and keeps the selected 
     const point = [form.getAttribute('data-lat'), form.getAttribute('data-lng')]
     expect(point.every((value) => value !== null && Number.isFinite(Number(value)))).toBe(true)
     expect(screen.getByRole('heading', { name: 'Contribute' })).toHaveFocus()
-    expect(map).toHaveAccessibleName('Map')
+    expect(map).toHaveAccessibleName('Interactive map')
     fireEvent.change(screen.getByRole('textbox', { name: 'Title' }), {
         target: { value: 'Local draft' },
     })
@@ -129,7 +129,7 @@ it('focuses search when clicking its outer frame', () => {
     mockScreen(false)
     mount()
     fireEvent.click(screen.getByRole('button', { name: /^Search$/ }))
-    const input = screen.getByRole('textbox', { name: 'Lycoris Maps' })
+    const input = screen.getByRole('textbox', { name: 'Search places, stations, malls…' })
     fireEvent.click(input.parentElement!)
     expect(input).toHaveFocus()
 })

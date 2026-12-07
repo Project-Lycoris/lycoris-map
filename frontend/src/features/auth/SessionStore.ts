@@ -12,6 +12,7 @@ export type SessionSnapshot = {
     status: 'checking' | 'anonymous' | 'authenticated' | 'error'
     busy: boolean
     error: string | null
+    expired?: boolean
 }
 export const sessionEventKey = 'lycoris.session.changed'
 const aborted = () => new DOMException('The account session changed', 'AbortError')
@@ -60,7 +61,7 @@ export class SessionStore {
     private assertCurrent(scope: PrivateScope, signal?: AbortSignal) {
         if (!this.isCurrent(scope) || signal?.aborted) throw aborted()
     }
-    private discard(status: SessionSnapshot['status'] = 'checking') {
+    private discard(status: SessionSnapshot['status'] = 'checking', expired = false) {
         const previous = this.snapshot.scope
         this.publish({
             user: null,
@@ -68,6 +69,7 @@ export class SessionStore {
             epoch: this.snapshot.epoch + 1,
             status,
             error: null,
+            expired,
         })
         for (const controller of this.reads) controller.abort()
         this.reads.clear()
@@ -76,13 +78,16 @@ export class SessionStore {
             void this.client.cancelQueries(filter).then(() => this.client.removeQueries(filter))
         }
     }
-    private adopt(user: User | null) {
-        if (this.snapshot.user?.publicId !== user?.publicId) this.discard()
+    private adopt(user: User | null, expired = false) {
+        const hadUser = this.snapshot.user !== null
+        const didExpire = expired && hadUser && user === null
+        if (this.snapshot.user?.publicId !== user?.publicId) this.discard('checking', didExpire)
         this.publish({
             user,
             scope: user ? { publicId: user.publicId, authEpoch: this.snapshot.epoch } : null,
             status: user ? 'authenticated' : 'anonymous',
             error: null,
+            expired: didExpire,
         })
     }
     private async me(signal?: AbortSignal) {
@@ -106,7 +111,7 @@ export class SessionStore {
                 round === this.refreshRound &&
                 !controller.signal.aborted
             )
-                this.adopt(user)
+                this.adopt(user, true)
         } catch (error) {
             if (
                 this.snapshot.epoch === epoch &&
@@ -216,7 +221,7 @@ export class SessionStore {
                 const user = await this.me(signal)
                 this.assertCurrent(scope, signal)
                 if (user?.publicId !== scope.publicId) {
-                    this.adopt(user)
+                    this.adopt(user, true)
                     throw aborted()
                 }
                 const result = await task(signal)
@@ -226,7 +231,7 @@ export class SessionStore {
         } catch (error) {
             if (!this.isCurrent(scope) || signal.aborted) throw aborted()
             if (error instanceof ApiError && error.status === 401) {
-                this.discard('anonymous')
+                this.discard('anonymous', true)
                 this.emitChange()
             }
             throw error
@@ -259,7 +264,7 @@ export class SessionStore {
                     const owner = await this.me()
                     this.assertCurrent(previous)
                     if (owner?.publicId !== previous.publicId) {
-                        this.adopt(owner)
+                        this.adopt(owner, true)
                         throw new Error('Your session changed. Please try again.')
                     }
                 }

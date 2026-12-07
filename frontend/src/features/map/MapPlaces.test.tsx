@@ -38,7 +38,7 @@ it('keeps the real map and point DOM while title/isActive change with the same i
     view.rerender(f.tree({ markers: [changed], onSelect: select }))
     expect(f.map()).toBe(map)
     expect(view.container.querySelector('#map-place-1')).toBe(pin)
-    expect(pin).toHaveAttribute('aria-label', 'Updated title')
+    expect(pin).toHaveAttribute('aria-label', 'Updated title, Accessible Toilets')
     fireEvent.click(pin)
     expect(select).toHaveBeenCalledWith(changed, 'map-place-1')
     view.rerender(f.tree({ markers: [] }))
@@ -62,10 +62,12 @@ it('updates category colors in place and retains them for selected or detail-onl
         const source = pin.src
         sources.add(source)
         view.rerender(f.tree({ markers: [place], selected: place }))
-        expect(pin.src).toBe(source)
+        expect(pin).toHaveClass('is-selected')
+        expect(pin.src).not.toBe(source)
+        const selectedSource = pin.src
         view.rerender(f.tree({ selected: place }))
         expect(view.container.querySelector('#map-place-1')).toBe(pin)
-        expect(pin.src).toBe(source)
+        expect(pin.src).toBe(selectedSource)
         expect(f.map()).toBe(map)
     }
     expect(sources.size).toBe(categories.length)

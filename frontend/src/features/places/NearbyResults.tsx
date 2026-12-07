@@ -36,8 +36,14 @@ function NearbyList({ browse, onSelect, mobile = false, listKey }: Props & { lis
     })
     return (
         <div className={`nearby-results ${mobile ? 'mobile-nearby-results' : ''}`}>
-            {mobile && <h1 className="nearby-title">{ui.text('Nearby')}</h1>}
-            <h2 className="nearby-category-heading">{heading}</h2>
+            {mobile && (
+                <h1 className="nearby-title" tabIndex={-1}>
+                    {ui.text('Nearby')}
+                </h1>
+            )}
+            <h2 className="nearby-category-heading" tabIndex={-1}>
+                {heading}
+            </h2>
             <ReadMessage
                 state={nearby ? state : { ...state, pending: true, error: null }}
                 empty={!results.length}
@@ -87,7 +93,11 @@ function NearbyPlace({ place, browse, onSelect, mobile }: Props & { place: Marke
                         {distance}
                     </span>
                 )}
-                <PlaceHours place={place} language={browse.language} />
+                <PlaceHours
+                    place={place}
+                    language={browse.language}
+                    showUnknownBadge={browse.openNowOnly}
+                />
             </span>
             {image && (
                 <PlacePhoto className="place-photo" src={image} loading="lazy" variant="thumb" />

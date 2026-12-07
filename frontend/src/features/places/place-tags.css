@@ -3,7 +3,6 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-    margin-top: 8px;
 }
 .place-tags:empty {
     display: none;
@@ -14,99 +13,296 @@
     justify-content: center;
     width: fit-content;
     max-width: 100%;
-    padding: 4px 11px;
-    border-radius: var(--ui-control-radius);
-    font: 500 14px/20px var(--ui-font-body);
-    border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+    padding: 4px 10px;
+    border-radius: var(--ui-pill-radius);
+    font: 600 0.8125rem/1.38 var(--ui-font-body);
+    border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
     text-align: center;
 }
-.venue-metro {
-    color: #17477e;
+.venue-metro,
+.facility-accessible_toilet {
+    color: #14447a;
     background: #dbeafe;
 }
-.venue-hospital {
-    color: #245232;
-    background: #d8eddd;
+.venue-hospital,
+.venue-park,
+.facility-friendly_clinic {
+    color: #14532d;
+    background: #dcfce7;
 }
-.venue-mall {
-    color: #53377b;
-    background: #eaddff;
+.venue-mall,
+.facility-self_definition {
+    color: #4c1d95;
+    background: #ede9fe;
 }
 .venue-railway_station,
-.closing-soon-tag {
-    color: #744400;
-    background: #ffdfb4;
+.closing-soon-tag,
+.facility-baby_room {
+    color: #7c3a00;
+    background: #ffedd5;
 }
 .venue-school {
-    color: #723955;
-    background: #f8dbea;
+    color: #722f52;
+    background: #fce7f3;
 }
-.venue-other {
-    color: #504652;
-    background: #e7e0eb;
+.venue-other,
+.hours-unknown-tag {
+    color: #43394d;
+    background: #ede7f3;
 }
+.hours-check-tag {
+    color: #5b3b00;
+    background: #fef3c7;
+}
+.venue-public_toilet {
+    color: #155e75;
+    background: #cffafe;
+}
+.venue-airport {
+    color: #312e81;
+    background: #e0e7ff;
+}
+
+/* Dark theme accessible badge overrides (>= 7:1 contrast). */
+:root[data-theme='dark'] .venue-metro,
+:root[data-theme='dark'] .facility-accessible_toilet {
+    color: #bfdbfe;
+    background: #172f54;
+}
+:root[data-theme='dark'] .venue-hospital,
+:root[data-theme='dark'] .venue-park,
+:root[data-theme='dark'] .facility-friendly_clinic {
+    color: #bbf7d0;
+    background: #143624;
+}
+:root[data-theme='dark'] .venue-mall,
+:root[data-theme='dark'] .facility-self_definition {
+    color: #ddd6fe;
+    background: #2f1f54;
+}
+:root[data-theme='dark'] .venue-railway_station,
+:root[data-theme='dark'] .closing-soon-tag,
+:root[data-theme='dark'] .facility-baby_room {
+    color: #fed7aa;
+    background: #472708;
+}
+:root[data-theme='dark'] .venue-school {
+    color: #fbcfe8;
+    background: #4c1d38;
+}
+:root[data-theme='dark'] .venue-other,
+:root[data-theme='dark'] .hours-unknown-tag {
+    color: #e4dbea;
+    background: #332c41;
+}
+:root[data-theme='dark'] .hours-check-tag {
+    color: #fde68a;
+    background: #422e08;
+}
+:root[data-theme='dark'] .venue-public_toilet {
+    color: #a5f3fc;
+    background: #163b47;
+}
+:root[data-theme='dark'] .venue-airport {
+    color: #c7d2fe;
+    background: #232559;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme='light']) .venue-metro,
+    :root:not([data-theme='light']) .facility-accessible_toilet {
+        color: #bfdbfe;
+        background: #172f54;
+    }
+    :root:not([data-theme='light']) .venue-hospital,
+    :root:not([data-theme='light']) .venue-park,
+    :root:not([data-theme='light']) .facility-friendly_clinic {
+        color: #bbf7d0;
+        background: #143624;
+    }
+    :root:not([data-theme='light']) .venue-mall,
+    :root:not([data-theme='light']) .facility-self_definition {
+        color: #ddd6fe;
+        background: #2f1f54;
+    }
+    :root:not([data-theme='light']) .venue-railway_station,
+    :root:not([data-theme='light']) .closing-soon-tag,
+    :root:not([data-theme='light']) .facility-baby_room {
+        color: #fed7aa;
+        background: #472708;
+    }
+    :root:not([data-theme='light']) .venue-school {
+        color: #fbcfe8;
+        background: #4c1d38;
+    }
+    :root:not([data-theme='light']) .venue-other,
+    :root:not([data-theme='light']) .hours-unknown-tag {
+        color: #e4dbea;
+        background: #332c41;
+    }
+    :root:not([data-theme='light']) .hours-check-tag {
+        color: #fde68a;
+        background: #422e08;
+    }
+    :root:not([data-theme='light']) .venue-public_toilet {
+        color: #a5f3fc;
+        background: #163b47;
+    }
+    :root:not([data-theme='light']) .venue-airport {
+        color: #c7d2fe;
+        background: #232559;
+    }
+}
+
 .place-meta .place-hours {
-    font-weight: 500;
+    font-weight: 600;
 }
 .place-hours-open {
-    color: #245232;
+    color: var(--ui-success);
 }
 .place-hours-closing-soon {
-    color: #744400;
+    color: var(--ui-warning);
 }
 .place-hours-closed {
-    color: #8c3b48;
+    color: var(--ui-danger);
 }
 .place-hours-scheduled {
-    color: var(--ui-brand);
+    color: var(--ui-brand-deep);
 }
 .place-meta .place-hours-unknown {
     font-weight: 400;
-}
-.venue-public_toilet {
-    color: #24545a;
-    background: #d4ecee;
-}
-.venue-airport {
-    color: #34467c;
-    background: #e0e5ff;
-}
-
-.venue-park,
-.facility-friendly_clinic {
-    background: #d6f2da;
-    color: #245b31;
-}
-.facility-self_definition {
-    background: #eaddff;
-    color: #53377b;
-}
-.facility-baby_room {
-    background: #ffead0;
-    color: #764600;
-}
-.facility-accessible_toilet {
-    background: #dceeff;
-    color: #174f85;
+    color: var(--ui-text-muted);
 }
 .place-hours-note {
     white-space: pre-wrap;
-    margin: 11px 0;
-    font: 400 14px/1.5 var(--ui-font-body);
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--ui-border-subtle);
+    background: var(--ui-card-surface);
+    color: var(--ui-text-secondary);
+    font: 400 0.875rem/1.5 var(--ui-font-body);
 }
+
+/* Gallery & Fullscreen Lightbox */
 .place-gallery {
     min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.place-gallery-stage {
+    position: relative;
+}
+.design-button.place-photo-expand {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(20, 14, 28, 0.82);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.4);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+@media (hover: hover) {
+    .design-button.place-photo-expand:hover {
+        background: rgba(20, 14, 28, 0.96);
+    }
 }
 .place-gallery-controls {
     display: flex;
     justify-content: center;
     align-items: center;
-    gap: 16px;
-    margin-top: 8px;
+    gap: 14px;
+    color: var(--ui-text-secondary);
+    font: 500 0.875rem/1.43 var(--ui-font-body);
 }
 .place-gallery-controls button {
     min-width: 44px;
-    min-height: 36px;
-    border-radius: 18px;
-    background: var(--ui-surface-secondary, #eee7f7);
+    min-height: 44px;
+    border-radius: 12px;
+    border: 1px solid var(--ui-border-subtle);
+    background: var(--ui-surface-secondary);
+    color: var(--ui-text-primary);
+    font-size: 1.25rem;
+}
+.place-hours-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    margin-inline-end: 6px;
+    border-radius: var(--ui-pill-radius);
+    font: 600 0.75rem/1.35 var(--ui-font-body);
+    border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+}
+.place-gallery-controls button:disabled,
+.place-gallery-controls button[aria-disabled='true'] {
+    opacity: 0.45;
+}
+.photo-lightbox-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-lightbox);
+    background: rgba(12, 8, 18, 0.88);
+}
+.photo-lightbox-dialog {
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--z-lightbox) + 1);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    padding: 56px 20px 24px;
+}
+.photo-lightbox-dialog:focus:not(:focus-visible) {
+    outline: none;
+    box-shadow: none;
+}
+.photo-lightbox-close {
+    position: fixed;
+    top: 14px;
+    right: 14px;
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+}
+.photo-lightbox-image {
+    max-width: min(92vw, 1200px);
+    max-height: 76dvh;
+    object-fit: contain;
+    border-radius: 12px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
+}
+.photo-lightbox-controls {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    color: #ffffff;
+    font: 600 0.9375rem/1.33 var(--ui-font-body);
+}
+.photo-lightbox-controls button {
+    min-width: 48px;
+    min-height: 48px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    font-size: 1.5rem;
+}
+.photo-lightbox-controls button:disabled,
+.photo-lightbox-controls button[aria-disabled='true'] {
+    opacity: 0.4;
 }
