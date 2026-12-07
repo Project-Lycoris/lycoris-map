@@ -58,10 +58,18 @@ final class AccountStore {
       reloadLibrary()
       if let selectedMarker { select(selectedMarker) }
     } else if let owner = offlineCachedOwner {
+      // Keep current bookmarks displayed until the async cache read finishes to avoid an empty-state flash,
+      // and cancel/version the task so rapid language switches never publish out of order.
+      libraryTask?.cancel()
       let token = epoch
       let generation = identityGeneration
-      bookmarks = []
-      Task { await loadOfflineFavorites(owner: owner, token: token, generation: generation) }
+      let libGen = UUID()
+      libraryGeneration = libGen
+      libraryTask = Task {
+        await loadOfflineFavorites(
+          owner: owner, token: token, generation: generation,
+          targetLanguage: value, expectedLibraryGeneration: libGen)
+      }
     }
   }
 
@@ -116,27 +124,39 @@ final class AccountStore {
         let failureText = failureMessage(error)
         message = failureText
         if user == nil, let owner = api.persistedSessionOwner(), !owner.isEmpty {
+          libraryTask?.cancel()
+          let libGen = UUID()
+          libraryGeneration = libGen
           await loadOfflineFavorites(
-            owner: owner, token: token, generation: generation, errorMessage: failureText)
+            owner: owner, token: token, generation: generation,
+            targetLanguage: language, expectedLibraryGeneration: libGen,
+            errorMessage: failureText)
         }
       }
     }
   }
 
   private func loadOfflineFavorites(
-    owner: String, token: UUID, generation: UUID, errorMessage: String? = nil
+    owner: String,
+    token: UUID,
+    generation: UUID,
+    targetLanguage: String,
+    expectedLibraryGeneration: UUID,
+    errorMessage: String? = nil
   ) async {
     guard let cache = offlineCache, let origin = api.baseURL else { return }
     await cacheOpsTask?.value
-    let cached = await cache.loadFavorites(origin: origin, owner: owner, language: language)
-    guard token == epoch, generation == identityGeneration, user == nil else { return }
-    if let cached, !cached.isEmpty {
-      bookmarks = cached
-      offlineCachedOwner = owner
-      if let errorMessage { libraryMessage = errorMessage }
-    } else {
-      bookmarks = []
-    }
+    let cached = await cache.loadFavorites(origin: origin, owner: owner, language: targetLanguage)
+    guard !Task.isCancelled,
+      token == epoch,
+      generation == identityGeneration,
+      expectedLibraryGeneration == libraryGeneration,
+      targetLanguage == language,
+      user == nil
+    else { return }
+    offlineCachedOwner = owner
+    bookmarks = cached ?? []
+    if let errorMessage { libraryMessage = errorMessage }
   }
 
   /// Auth and account writes are serialized. A dismissed sheet cannot cancel a cookie-changing request.

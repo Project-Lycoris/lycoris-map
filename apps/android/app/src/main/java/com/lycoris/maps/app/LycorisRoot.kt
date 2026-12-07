@@ -327,7 +327,7 @@ fun LycorisRoot(model: HomeViewModel) {
                                     horizontalPadding = 11.dp, referenceLat = refLat, referenceLng = refLng,
                                 )
                             }
-                            MainSection.BOOKMARKS -> if (account.user == null && account.favoritePlaces.isEmpty()) item(key = "bookmark-sign-in", contentType = "account-prompt") {
+                            MainSection.BOOKMARKS -> if (account.user == null && account.favoritePlaces.isEmpty() && account.offlineCachedOwner == null && !model.accounts.hasUnverifiedSession()) item(key = "bookmark-sign-in", contentType = "account-prompt") {
                                 Column(Modifier.padding(horizontal = 11.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     Text(lycorisString(R.string.bookmarks_sign_in_prompt, preferences.language))
                                     Button(model::account, Modifier.fillMaxWidth()) { Text(lycorisString(R.string.action_log_in_short, preferences.language)) }

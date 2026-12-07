@@ -22,12 +22,15 @@ struct AccountSheet: View {
             .navigationDestination(for: AccountDestination.self) { content($0, user: user) }
         }
         .id(user.publicId)
-      } else if destination == .bookmarks && !store.bookmarks.isEmpty {
+      } else if destination == .bookmarks
+        && (!store.bookmarks.isEmpty || store.offlineCachedOwner != nil)
+      {
         NavigationStack {
           AccountPlacesView(store: store, created: false) { marker in
             dismiss()
             onSelect(marker)
           }
+          .navigationTitle("Bookmarks").navigationBarTitleDisplayMode(.inline)
           .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
               Button("Done") { dismiss() }.accessibilityIdentifier("account.close")

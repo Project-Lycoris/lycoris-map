@@ -230,6 +230,21 @@ struct MobileOverhaulTests {
     #expect(store.libraryMessage != nil)
     #expect(offlineInvalidations == 0)
 
+    // 1b. Language switch while offline retains existing bookmarks synchronously (no empty-state flash)
+    // and then swaps in the new language's cached favorites atomically.
+    let zhMarker = Marker(
+      id: 82, version: 1, lat: 31.23, lng: 121.47, category: .toilet,
+      title: "地铁离线收藏", description: nil, openTimeStart: nil, openTimeEnd: nil,
+      markImage: nil, contentLanguage: "zh", isPublic: false, reviewStatus: "PENDING")
+    await cache.saveFavorites([zhMarker], origin: origin, owner: "owner-1", language: "zh", generation: gen)
+    store.updateLanguage("zh")
+    #expect(store.bookmarks.map(\.id) == [81])
+    for _ in 0..<100 where store.bookmarks.map(\.id) != [82] {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(store.bookmarks.map(\.id) == [82])
+    #expect(store.offlineCachedOwner == "owner-1")
+
     // 2. Network returns with 401 -> wipes read-only favorites, persisted owner, and disk cache.
     await api.setFailMeOffline(false)
     await api.setIdentity(nil)

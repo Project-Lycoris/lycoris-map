@@ -780,7 +780,7 @@ struct MapScreen: View {
         if selectedPlace != nil {
           placeDetails(bottomInset: 12, reportsContentHeight: false)
         } else if sidebarDestination == .bookmarks
-          && (account.user != nil || !account.bookmarks.isEmpty)
+          && (account.user != nil || !account.bookmarks.isEmpty || account.offlineCachedOwner != nil)
         {
           AccountPlacesView(store: account, created: false, onSelect: selectAccountPlace)
             .scrollContentBackground(.hidden)
@@ -924,7 +924,7 @@ struct MapScreen: View {
           reportsContentHeight: dragTranslation == 0 && contentDragTop == nil
             && detent != .collapsed)
       } else if sidebarDestination == .bookmarks
-        && (account.user != nil || !account.bookmarks.isEmpty)
+        && (account.user != nil || !account.bookmarks.isEmpty || account.offlineCachedOwner != nil)
       {
         NavigationStack {
           AccountPlacesView(store: account, created: false, onSelect: selectAccountPlace)
@@ -997,7 +997,8 @@ struct MapScreen: View {
               bottomInset: keyboardHeight > 0 ? 12 : max(layout.bottomInset, 12),
               viewportState: store.viewportState, onRetry: store.retryResults,
               bookmarks: store.isPreview ? bookmarks : account.bookmarks.map(store.presentation),
-              showsBookmarks: account.user != nil || !account.bookmarks.isEmpty,
+              showsBookmarks: account.user != nil || !account.bookmarks.isEmpty
+                || account.offlineCachedOwner != nil,
               bookmarksLoading: account.libraryLoading, bookmarksMessage: account.libraryMessage,
               onBookmarks: {
                 if store.isPreview {
