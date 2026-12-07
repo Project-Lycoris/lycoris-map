@@ -1147,6 +1147,38 @@ async fn admin_pending_all_reject_and_translation_invalidation() {
         "{}",
         ok_v2_reject.text()
     );
+    // 跨标签页账号切换防护：携带另一管理员 X-Lycoris-Actor 的卸载请求必须返回 409 拒绝执行，
+    // 携带当前管理员 publicId 的请求正常执行。
+    let mismatched_actor = send(
+        &env,
+        Method::POST,
+        &format!("/api/admin/v2/markers/{pending_id}/approve"),
+        Some(json!({ "expectedVersion": 2 })),
+        Some(admin.as_str()),
+        &[("x-lycoris-actor", "00000000-0000-0000-0000-000000000001")],
+    )
+    .await;
+    assert_eq!(
+        mismatched_actor.status,
+        StatusCode::CONFLICT,
+        "{}",
+        mismatched_actor.text()
+    );
+    let mismatched_batch = send(
+        &env,
+        Method::POST,
+        "/api/admin/v2/moderation/batch",
+        Some(json!({ "items": [{ "kind": "marker", "id": pending_id, "decision": "approve", "expectedVersion": 2 }] })),
+        Some(admin.as_str()),
+        &[("x-lycoris-actor", "00000000-0000-0000-0000-000000000001")],
+    )
+    .await;
+    assert_eq!(
+        mismatched_batch.status,
+        StatusCode::CONFLICT,
+        "{}",
+        mismatched_batch.text()
+    );
 
     // 管理员写译文：原文不变；`?lang=en` 读到译文，`?lang=zh` 读原文。
     let translated = patch(

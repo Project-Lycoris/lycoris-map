@@ -883,3 +883,82 @@ it('closes an open Reject panel in All Places when opening Edit so a saved edit 
         { reason: '', expectedVersion: 8 },
     )
 })
+
+it('restores an approved All Places row on a surviving page after a pagehide keepalive flush succeeds', async () => {
+    let approved = false
+    vi.mocked(api.searchMarkers).mockImplementation(async () =>
+        page([
+            adminMarker({
+                id: 10,
+                title: 'Keepalive place',
+                version: approved ? 2 : 1,
+                reviewStatus: approved ? 'APPROVED' : 'PENDING',
+            }),
+        ]),
+    )
+    const fetcher = vi.fn().mockImplementation(async () => {
+        approved = true
+        return new Response(null, { status: 204 })
+    })
+    vi.stubGlobal('fetch', fetcher)
+    mount('/admin/all?markerId=10')
+    await screen.findByRole('heading', { name: 'Keepalive place' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    expect(screen.queryByRole('heading', { name: 'Keepalive place' })).not.toBeInTheDocument()
+
+    await act(async () => {
+        window.dispatchEvent(new Event('pagehide'))
+        await Promise.resolve()
+        await Promise.resolve()
+    })
+    await screen.findByRole('heading', { name: 'Keepalive place' })
+    expect(screen.getByRole('button', { name: /Keepalive place.*Approved/ })).toBeInTheDocument()
+})
+
+it('does not close marker B Reject draft when an in-flight Edit save for marker A finishes', async () => {
+    const markerA = adminMarker({
+        id: 11,
+        title: 'Marker A',
+        version: 1,
+        reviewStatus: 'PENDING',
+    })
+    const markerB = adminMarker({
+        id: 12,
+        title: 'Marker B',
+        version: 1,
+        reviewStatus: 'PENDING',
+    })
+    vi.mocked(api.searchMarkers).mockResolvedValue(page([markerA, markerB]))
+    let resolveSave!: (value: api.AdminMarker) => void
+    vi.mocked(api.editMarker).mockImplementationOnce(
+        () =>
+            new Promise((resolve) => {
+                resolveSave = resolve
+            }),
+    )
+    mount('/admin/all?markerId=11')
+    await screen.findByRole('heading', { name: 'Marker A' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Confirm' }),
+    )
+    await waitFor(() => expect(api.editMarker).toHaveBeenCalledTimes(1))
+
+    // Switch to Marker B and start drafting a Reject reason before Marker A's save resolves.
+    fireEvent.click(screen.getByRole('button', { name: /Marker B/ }))
+    await screen.findByRole('heading', { name: 'Marker B' })
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    const textarea = screen.getByLabelText('Reason (optional)')
+    fireEvent.change(textarea, { target: { value: 'Wrong pin for B' } })
+
+    // Marker A's save completes; Marker B's Reject draft must remain open and intact.
+    await act(async () => {
+        resolveSave({ ...markerA, version: 2 })
+        await Promise.resolve()
+    })
+    expect(screen.getByRole('region', { name: 'Reject reason' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Reason (optional)')).toHaveValue('Wrong pin for B')
+})

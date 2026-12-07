@@ -128,13 +128,14 @@ export function moderationPath(
     kind: 'markers' | 'edits' | 'images',
     value: number,
     decision: 'approve' | 'reject',
-    options?: { versionChecked?: boolean | undefined },
+    options?: { versionChecked?: boolean | undefined; forceV2?: boolean | undefined },
 ) {
     const path =
         kind === 'markers'
             ? `${id.parse(value)}`
             : `${kind === 'edits' ? 'edit' : 'image'}-proposals/${id.parse(value)}`
     const needsV2 =
+        !!options?.forceV2 ||
         (kind === 'markers' && !!options?.versionChecked) ||
         (kind === 'edits' && decision === 'approve')
     const base = needsV2 ? '/api/admin/v2/markers' : prefix
@@ -184,12 +185,17 @@ export type BatchRequestItem = {
     reason?: string
     expectedVersion?: number
 }
-export function batchModerationPath(items: BatchRequestItem[]): string {
-    const needsV2 = items.some(
-        (item) =>
-            (item.kind === 'marker' && item.expectedVersion !== undefined) ||
-            (item.kind === 'edit' && item.decision === 'approve'),
-    )
+export function batchModerationPath(
+    items: BatchRequestItem[],
+    options?: { forceV2?: boolean | undefined },
+): string {
+    const needsV2 =
+        !!options?.forceV2 ||
+        items.some(
+            (item) =>
+                (item.kind === 'marker' && item.expectedVersion !== undefined) ||
+                (item.kind === 'edit' && item.decision === 'approve'),
+        )
     return needsV2 ? '/api/admin/v2/moderation/batch' : '/api/admin/moderation/batch'
 }
 export async function batchModerate(items: BatchRequestItem[], signal: AbortSignal) {

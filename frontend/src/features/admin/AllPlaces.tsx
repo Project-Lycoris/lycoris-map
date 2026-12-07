@@ -195,6 +195,7 @@ export function AllPlaces() {
         run: work.run,
         isCurrent: () => !!owner && !!work.session.store?.isCurrent(owner),
         language: 'zh',
+        actorPublicId: owner?.publicId,
         onRestore: restore,
         onCommit: commit,
         onConflict: handleConflict,
@@ -411,9 +412,11 @@ export function AllPlaces() {
                                     setEditing(true)
                                 }
                             }}
-                            onCloseEdit={() => setEditing(false)}
-                            onSaved={() => {
-                                setRejecting(false)
+                            onCloseEdit={(markerId) => {
+                                if (selectedIdRef.current === markerId) setEditing(false)
+                            }}
+                            onSaved={(markerId) => {
+                                if (selectedIdRef.current === markerId) setRejecting(false)
                                 void commit()
                             }}
                             onEditConflict={(marker) => {
@@ -488,8 +491,8 @@ function AllPlaceDetail({
     onRejectConfirm: (reason: string, expectedVersion?: number) => void
     onApprove: () => void
     onEdit: () => void
-    onCloseEdit: () => void
-    onSaved: () => void
+    onCloseEdit: (markerId: number) => void
+    onSaved: (markerId: number) => void
     onEditConflict: (marker: api.AdminMarker) => void
     onToggleActive: (marker: api.AdminMarker, action: 'disable' | 'restore') => Promise<unknown>
 }) {
@@ -622,8 +625,8 @@ function AllPlaceDetail({
             {editing && !versionConflicted && !marker.deactivated && (
                 <AllPlaceEditor
                     marker={marker}
-                    close={onCloseEdit}
-                    saved={onSaved}
+                    close={() => onCloseEdit(marker.id)}
+                    saved={() => onSaved(marker.id)}
                     onConflict={(message, baseVersion) => {
                         setConfirmAction(null)
                         setError(message)

@@ -255,6 +255,14 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::post(routes::admin_markers::reject_image_proposal),
         )
         .route(
+            "/api/admin/v2/markers/image-proposals/{id}/approve",
+            axum::routing::post(routes::admin_markers::approve_image_proposal),
+        )
+        .route(
+            "/api/admin/v2/markers/image-proposals/{id}/reject",
+            axum::routing::post(routes::admin_markers::reject_image_proposal),
+        )
+        .route(
             "/api/admin/markers/cleanup-missing-images",
             axum::routing::post(routes::admin_markers::cleanup_missing_images),
         )
@@ -313,6 +321,7 @@ fn build_cors(origins: &[axum::http::HeaderValue]) -> CorsLayer {
             header::ACCEPT,
             header::AUTHORIZATION,
             HeaderName::from_static("x-app-language"),
+            HeaderName::from_static("x-lycoris-actor"),
         ])
         .allow_origin(AllowOrigin::list(origins.to_vec()))
         // 允许来源的浏览器可读取服务端回填的关联头与限流退避头。

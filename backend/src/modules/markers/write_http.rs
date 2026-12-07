@@ -82,6 +82,10 @@ pub fn router() -> Router<AppState> {
             "/api/admin/v2/markers/edit-proposals/{id}/approve",
             post(admin_approve_proposal),
         )
+        .route(
+            "/api/admin/v2/markers/edit-proposals/{id}/reject",
+            post(admin_reject_proposal),
+        )
         .route("/api/admin/v2/moderation/batch", post(admin_batch_v2))
         .route(
             "/api/admin/markers/edit-proposals/{id}/approve",
@@ -592,30 +596,68 @@ async fn admin_search(
     response
 }
 
+/// 校验可选 `X-Lycoris-Actor` 头：用于页面卸载 `keepalive` 请求绑定发起管理员 `publicId`，
+/// 防止另一标签页切换管理员账号后，旧标签页的卸载刷新误用新管理员 Cookie 提交审核操作。
+pub fn verify_expected_actor(headers: &HeaderMap, admin: &AdminUser) -> Option<Response> {
+    let mut values = headers.get_all("x-lycoris-actor").iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return Some(web::text(
+            StatusCode::BAD_REQUEST,
+            "X-Lycoris-Actor 头不能重复",
+        ));
+    }
+    let Some(expected) = first
+        .to_str()
+        .map(str::trim)
+        .ok()
+        .filter(|value| !value.is_empty())
+    else {
+        return Some(web::text(
+            StatusCode::BAD_REQUEST,
+            "X-Lycoris-Actor 头不合法",
+        ));
+    };
+    let actual = admin.0.user.public_id.to_string();
+    if expected != actual {
+        return Some(web::text(
+            StatusCode::CONFLICT,
+            "当前登录账号已变更，请刷新后重试",
+        ));
+    }
+    None
+}
+
 /// POST /api/admin/moderation/batch：逐条独立事务，允许部分成功。
 async fn admin_batch(
     State(state): State<AppState>,
     admin: AdminUser,
+    headers: HeaderMap,
     body: MarkerJsonBody<BatchRequest>,
 ) -> Response {
-    admin_batch_inner(state, admin, body.0, false).await
+    admin_batch_inner(state, admin, headers, body.0, false).await
 }
 
 /// POST /api/admin/v2/moderation/batch：强制要求所有点位审核项提供 expectedVersion。
 async fn admin_batch_v2(
     State(state): State<AppState>,
     admin: AdminUser,
+    headers: HeaderMap,
     body: MarkerJsonBody<BatchRequest>,
 ) -> Response {
-    admin_batch_inner(state, admin, body.0, true).await
+    admin_batch_inner(state, admin, headers, body.0, true).await
 }
 
 async fn admin_batch_inner(
     state: AppState,
     admin: AdminUser,
+    headers: HeaderMap,
     request: BatchRequest,
     require_marker_version: bool,
 ) -> Response {
+    if let Some(response) = verify_expected_actor(&headers, &admin) {
+        return response;
+    }
     if request.items.is_empty() || request.items.len() > 50 {
         return web::text(StatusCode::BAD_REQUEST, "批量条数必须为 1–50");
     }
@@ -802,6 +844,9 @@ async fn admin_approve_inner(
     body: OptionalMarkerJsonBody<ApproveBody>,
     require_version: bool,
 ) -> Response {
+    if let Some(response) = verify_expected_actor(&headers, &admin) {
+        return response;
+    }
     let actor = actor_of(&admin.0);
     let request_language = localization::from_headers(&headers);
     let (changes, expected_version) = match body.0 {
@@ -860,6 +905,9 @@ async fn admin_reject_inner(
     body: OptionalMarkerJsonBody<RejectBody>,
     require_version: bool,
 ) -> Response {
+    if let Some(response) = verify_expected_actor(&headers, &admin) {
+        return response;
+    }
     let (reason, expected_version) = match body.0 {
         Some(body) => (body.reason, body.expected_version),
         None => (None, None),
@@ -994,6 +1042,9 @@ async fn admin_approve_proposal(
     Query(query): Query<LangQuery>,
     body: OptionalMarkerJsonBody<ApproveBody>,
 ) -> Response {
+    if let Some(response) = verify_expected_actor(&headers, &admin) {
+        return response;
+    }
     let actor = actor_of(&admin.0);
     let request_language = localization::from_headers(&headers);
     let changes = body.0.and_then(|body| body.changes);
@@ -1015,8 +1066,12 @@ async fn admin_reject_proposal(
     State(state): State<AppState>,
     admin: AdminUser,
     Path(id): Path<i64>,
+    headers: HeaderMap,
     body: OptionalMarkerJsonBody<RejectBody>,
 ) -> Response {
+    if let Some(response) = verify_expected_actor(&headers, &admin) {
+        return response;
+    }
     let reason = body.0.and_then(|body| body.reason);
     match state
         .markers_write

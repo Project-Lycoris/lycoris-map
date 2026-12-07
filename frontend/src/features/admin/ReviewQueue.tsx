@@ -409,6 +409,7 @@ export function ReviewQueue() {
         // Pending submissions are authored in Chinese; keep the existing
         // moderation `lang` semantics independent of the dashboard locale.
         language: 'zh',
+        actorPublicId: owner?.publicId,
         onRestore: restore,
         onCommit: commit,
         onConflict: handleConflict,
