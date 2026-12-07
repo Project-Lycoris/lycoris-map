@@ -128,6 +128,23 @@ actor OfflinePlaceCache {
     }
   }
 
+  /// Prunes private cache files belonging to any other owner or origin while preserving
+  /// `owner`'s cached favorites on cold-start session restoration.
+  func clearPrivateData(exceptOwner owner: String, origin: URL?) {
+    privateGeneration = UUID()
+    guard let files = try? FileManager.default.contentsOfDirectory(
+      at: directory, includingPropertiesForKeys: nil)
+    else { return }
+    let keepPrefix: String? = origin.flatMap {
+      guard !owner.isEmpty else { return nil }
+      return "favorites_\(Self.hashKey($0.absoluteString))_\(Self.hashKey(owner))_"
+    }
+    for file in files where file.lastPathComponent.hasPrefix("favorites_") {
+      if let keepPrefix, file.lastPathComponent.hasPrefix(keepPrefix) { continue }
+      try? FileManager.default.removeItem(at: file)
+    }
+  }
+
   // MARK: - Storage Helpers
 
   private func publicFileURL(origin: URL, language: String) -> URL {

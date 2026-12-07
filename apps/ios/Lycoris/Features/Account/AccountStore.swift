@@ -92,6 +92,7 @@ final class AccountStore {
       reloadLibrary()
     } catch {
       guard token == epoch, generation == identityGeneration else { return }
+      if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
       if error is URLError, network != networkGeneration {
         // Recovery may arrive just before this in-flight read reports failure.
         Task { [weak self] in await self?.restore() }
@@ -553,11 +554,24 @@ final class AccountStore {
     guard let owner = user?.publicId, let marker = selectedMarker,
       let allowedPath = allowedPhotoPath(for: url, marker: marker)
     else { throw AccountFailure(status: 404) }
+    if let cached = selectedPhoto,
+      let primary = PlacePresentation.imageURL(marker.markImage, baseURL: baseURL),
+      primary.path == allowedPath
+    {
+      return cached
+    }
     let token = epoch
     let generation = detailGeneration
-    let bytes = try await api.send(AccountRequest(path: String(allowedPath.dropFirst())))
-    guard matches(owner, token), generation == detailGeneration else { throw CancellationError() }
-    return bytes
+    do {
+      let bytes = try await api.send(AccountRequest(path: String(allowedPath.dropFirst())))
+      guard matches(owner, token), generation == detailGeneration else { throw CancellationError() }
+      return bytes
+    } catch {
+      if matches(owner, token), (error as? AccountFailure)?.status == 401 {
+        handle(error, owner: owner)
+      }
+      throw error
+    }
   }
 
   private func allowedPhotoPath(for url: URL, marker: Marker) -> String? {
@@ -695,7 +709,14 @@ final class AccountStore {
   }
 
   private func accept(_ value: AccountUser) {
-    if user?.publicId != value.publicId { invalidatePrivateData() }
+    if let old = user?.publicId, old != value.publicId {
+      // Switching directly between two accounts wipes all private disk caches immediately.
+      invalidatePrivateData()
+    } else if user == nil {
+      // Cold-start restore (or fresh login after an explicit wipe): reset in-memory state
+      // and prune any other owner's files, while preserving this owner's cached favorites.
+      invalidatePrivateData(preservingOwnerOnDisk: value.publicId)
+    }
     user = value
     hasVerifiedIdentity = true
   }
@@ -710,7 +731,7 @@ final class AccountStore {
     hasVerifiedIdentity = true
   }
 
-  private func invalidatePrivateData() {
+  private func invalidatePrivateData(preservingOwnerOnDisk ownerToPreserve: String? = nil) {
     onPrivateDataInvalidated?()
     epoch = UUID()
     identityGeneration = UUID()
@@ -730,7 +751,14 @@ final class AccountStore {
     avatar = nil
     closeDetail()
     if let cache = offlineCache {
-      enqueueCacheOp { await cache.clearPrivateData() }
+      let origin = api.baseURL
+      enqueueCacheOp {
+        if let ownerToPreserve {
+          await cache.clearPrivateData(exceptOwner: ownerToPreserve, origin: origin)
+        } else {
+          await cache.clearPrivateData()
+        }
+      }
     }
   }
 

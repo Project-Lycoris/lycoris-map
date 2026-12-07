@@ -45,6 +45,8 @@ struct MapFilterBar: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .lycorisGlassSurface(in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
           .accessibilityIdentifier("map.filter.clear")
@@ -80,6 +82,8 @@ struct MapFilterBar: View {
           Capsule().fill(.clear).lycorisGlassSurface(in: Capsule())
         }
       }
+      .frame(minHeight: 44)
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .accessibilityAddTraits(selected ? [.isSelected] : [])

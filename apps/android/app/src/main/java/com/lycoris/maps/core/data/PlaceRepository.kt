@@ -178,6 +178,11 @@ class PlaceRepository(
             } catch (failure: ApiFailure) {
                 val cachedDetail = if (failure is ApiFailure.Network && detailMutable.value.place == null) {
                     offlineCache?.loadPublicMarker(origin, language, id)
+                        ?: accounts?.state?.value?.favoritePlaces?.firstOrNull { it.id == id }
+                        ?: accounts?.identity()?.let { identity ->
+                            offlineCache?.loadFavorites(identity.origin, identity.publicId, language)
+                                ?.firstOrNull { it.id == id }
+                        }
                 } else null
                 synchronized(lock) {
                     if (generation == detailGeneration && (!detailRequestStarted || requestEpoch == accounts?.state?.value?.epoch)) {
@@ -258,13 +263,13 @@ class PlaceRepository(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: ApiFailure) {
-                val cached = if (failure is ApiFailure.Network && channel.state.value.places.isEmpty()) {
+                val cached = if (failure is ApiFailure.Network) {
                     offlineFallback?.invoke().orEmpty()
                 } else emptyList()
                 synchronized(lock) {
                     if (generation == channel.generation) {
                         channel.state.update {
-                            if (cached.isNotEmpty() && it.places.isEmpty()) {
+                            if (cached.isNotEmpty()) {
                                 it.copy(
                                     places = cached.filterNot { place -> place.id in inaccessible },
                                     loading = false,

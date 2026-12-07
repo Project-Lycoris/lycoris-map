@@ -22,8 +22,8 @@ sealed interface ExternalActionResult {
 data class InstalledNavigationApp(val packageName: String, val label: String, val provider: NavigationProvider)
 
 /**
- * Enumerates real, exported ACTION_VIEW handlers, then always launches Android's chooser with
- * explicit components. It never remembers or bypasses a user's choice, even for one installed app.
+ * Enumerates real, exported ACTION_VIEW handlers. Launches directly when only one navigation app
+ * is installed, and opens Android's chooser with explicit components when multiple apps exist.
  * Call from an Activity/window context where possible. This class never reads the user's position.
  */
 class NavigationLauncher(context: Context, private val tencentDeveloperKey: String? = null) {

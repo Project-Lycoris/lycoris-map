@@ -2,10 +2,12 @@ package com.lycoris.maps.core.designsystem
 
 import android.content.Context
 import android.content.res.Configuration
+import android.content.res.Resources
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import com.lycoris.maps.core.model.Language
@@ -21,24 +23,23 @@ fun Context.localizedFor(language: Language): Context {
     return createConfigurationContext(config)
 }
 
+private val LocalLycorisResources = staticCompositionLocalOf<Pair<Language, Resources>?> { null }
+
 /**
- * Provides an in-app localized Context & Configuration without recreating MainActivity,
- * so Compose `stringResource(R.string.*)` follows the user's selected language immediately.
+ * Provides localized [Resources] for the app's selected language without overriding [LocalContext]
+ * or [LocalConfiguration]. Keeping [LocalContext] as the real Activity preserves window tokens for
+ * dialogs (`TimePickerDialog`), `startActivity`, `shouldShowRequestPermissionRationale`, and native
+ * map SDK view lifecycles across in-app language switches.
  */
 @Composable
 fun ProvideLycorisLocale(language: Language, content: @Composable () -> Unit) {
     val baseContext = LocalContext.current
     val baseConfig = LocalConfiguration.current
-    val targetLocale = remember(language) { language.toLocale() }
-    val localizedContext = remember(baseContext, targetLocale) {
-        baseContext.localizedFor(language)
-    }
-    val localizedConfig = remember(baseConfig, targetLocale) {
-        Configuration(baseConfig).apply { setLocale(targetLocale) }
+    val localizedResources = remember(baseContext, baseConfig, language) {
+        baseContext.localizedFor(language).resources
     }
     CompositionLocalProvider(
-        LocalContext provides localizedContext,
-        LocalConfiguration provides localizedConfig,
+        LocalLycorisResources provides (language to localizedResources),
         content = content,
     )
 }
@@ -49,9 +50,15 @@ fun ProvideLycorisLocale(language: Language, content: @Composable () -> Unit) {
  */
 @Composable
 fun lycorisString(@StringRes id: Int, language: Language, vararg args: Any): String {
-    val context = LocalContext.current
-    val localized = remember(context, language) { context.localizedFor(language) }
-    return if (args.isEmpty()) localized.getString(id) else localized.getString(id, *args)
+    val scoped = LocalLycorisResources.current
+    val resources = if (scoped?.first == language) {
+        scoped.second
+    } else {
+        val context = LocalContext.current
+        val config = LocalConfiguration.current
+        remember(context, config, language) { context.localizedFor(language).resources }
+    }
+    return if (args.isEmpty()) resources.getString(id) else resources.getString(id, *args)
 }
 
 @Composable

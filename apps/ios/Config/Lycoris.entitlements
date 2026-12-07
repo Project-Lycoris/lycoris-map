@@ -5,7 +5,9 @@
 	<key>com.apple.developer.associated-domains</key>
 	<array>
 		<string>applinks:lycoris-map.com</string>
+		<string>applinks:www.lycoris-map.com</string>
 		<string>applinks:lycoris-map.cn</string>
+		<string>applinks:www.lycoris-map.cn</string>
 	</array>
 </dict>
 </plist>

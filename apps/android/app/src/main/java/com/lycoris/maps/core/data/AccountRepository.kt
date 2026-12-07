@@ -115,8 +115,9 @@ class AccountRepository(
         gate.withLock {
             if (state.value.initialized && state.value.user != null) return@withLock
             cookies.restore()
-            val epoch = transition(clearCookies = false, initialized = false, busy = true)
+            val epoch = transition(clearCookies = false, initialized = false, busy = true, clearPrivateCache = false)
             if (!cookies.hasCookies()) {
+                clearOfflinePrivateCache()
                 mutable.update { it.copy(initialized = true, busy = false) }
                 return@withLock
             }
@@ -325,14 +326,22 @@ class AccountRepository(
             withAuthenticatedRead { api, _ ->
                 val ids = api.favoriteIds().requireBody().filter { it > 0 }.toSet()
                 val places = api.favoritePlaces(language.tag).requireBody().validMarkers().filter { it.id in ids }
-                val visiblePlaces = places.filterNot { place -> place.id in inaccessiblePlaces }
-                synchronized(sessionLock) {
-                    if (favoritesRead == revision) mutable.update { if (it.epoch == epoch && it.privateLanguage == language && it.pendingFavoriteIds.isEmpty()) it.copy(
-                        favoriteIds = ids - inaccessiblePlaces, favoritePlaces = visiblePlaces, favoritesInitialized = true,
-                    ) else it }
+                val visiblePlacesToCache = synchronized(sessionLock) {
+                    if (favoritesRead != revision) null
+                    else {
+                        val visible = places.filterNot { place -> place.id in inaccessiblePlaces }
+                        mutable.update {
+                            if (it.epoch == epoch && it.privateLanguage == language && it.pendingFavoriteIds.isEmpty()) it.copy(
+                                favoriteIds = ids - inaccessiblePlaces,
+                                favoritePlaces = visible,
+                                favoritesInitialized = true,
+                            ) else it
+                        }
+                        if (state.value.epoch == epoch && state.value.user?.publicId == currentIdentity.publicId && state.value.pendingFavoriteIds.isEmpty()) visible else null
+                    }
                 }
-                if (state.value.epoch == epoch && state.value.user?.publicId == currentIdentity.publicId) {
-                    offlineCache?.saveFavorites(currentIdentity.origin, currentIdentity.publicId, language, visiblePlaces, cacheGeneration)
+                if (visiblePlacesToCache != null) {
+                    offlineCache?.saveFavorites(currentIdentity.origin, currentIdentity.publicId, language, visiblePlacesToCache, cacheGeneration)
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -342,14 +351,16 @@ class AccountRepository(
                 val cached = offlineCache.loadFavorites(currentIdentity.origin, currentIdentity.publicId, language)
                 synchronized(sessionLock) {
                     if (favoritesRead == revision && cached.isNotEmpty()) {
+                        val visible = cached.filterNot { place -> place.id in inaccessiblePlaces }
                         mutable.update {
                             if (it.epoch == epoch && it.privateLanguage == language && it.favoritePlaces.isEmpty()) {
+                                // Keep favoritesInitialized = false so reconnecting fetches authoritative server IDs before mutating.
                                 it.copy(
-                                    favoriteIds = cached.map { m -> m.id }.toSet(),
-                                    favoritePlaces = cached,
-                                    favoritesInitialized = true,
+                                    favoriteIds = visible.map { m -> m.id }.toSet(),
+                                    favoritePlaces = visible,
+                                    favoritesInitialized = false,
                                 )
-                            } else it
+                            } else it.copy(favoritesInitialized = false)
                         }
                     } else if (favoritesRead == revision) {
                         mutable.update { if (it.epoch == epoch) it.copy(favoritesInitialized = false) else it }
@@ -398,8 +409,12 @@ class AccountRepository(
                 }
                 val wasFavorite = id in state.value.favoriteIds
                 val shouldBeFavorite = desired ?: !wasFavorite
+                val cacheGeneration = offlineCache?.privateGeneration() ?: 0L
                 if (wasFavorite != shouldBeFavorite) {
-                    if (shouldBeFavorite) api.addFavorite(id).requireSuccess() else api.removeFavorite(id).requireSuccess()
+                    if (shouldBeFavorite) api.addFavorite(id).requireSuccess() else {
+                        api.removeFavorite(id).requireSuccess()
+                        offlineCache?.removeFavorite(identity.origin, identity.publicId, id)
+                    }
                 }
                 mutable.update { if (it.epoch == epoch) it.copy(
                     favoriteIds = if (shouldBeFavorite) it.favoriteIds + id else it.favoriteIds - id,
@@ -408,11 +423,16 @@ class AccountRepository(
                 // The write already succeeded. Keep that fact even if this reconciliation GET fails.
                 val ids = api.favoriteIds().requireBody().filter { it > 0 }.toSet()
                 val places = api.favoritePlaces(language.tag).requireBody().validMarkers().filter { it.id in ids }
-                synchronized(sessionLock) {
+                val visiblePlaces = synchronized(sessionLock) {
+                    val visible = places.filterNot { place -> place.id in inaccessiblePlaces }
                     mutable.update { if (it.epoch == epoch) it.copy(
                         favoriteIds = ids - inaccessiblePlaces, favoritesInitialized = it.privateLanguage == language,
-                        favoritePlaces = if (it.privateLanguage == language) places.filterNot { place -> place.id in inaccessiblePlaces } else it.favoritePlaces,
+                        favoritePlaces = if (it.privateLanguage == language) visible else it.favoritePlaces,
                     ) else it }
+                    if (state.value.epoch == epoch && state.value.privateLanguage == language) visible else null
+                }
+                if (visiblePlaces != null) {
+                    offlineCache?.saveFavorites(identity.origin, identity.publicId, language, visiblePlaces, cacheGeneration)
                 }
             }
         } catch (failure: ApiFailure) {
@@ -474,9 +494,10 @@ class AccountRepository(
                 val items = api.mySubmissions(language.tag).requireBody().distinctBy { it.stableKey }
                 synchronized(sessionLock) {
                     if (submissionsRead == revision) {
+                        val visible = items.filterNot { sub -> sub.markerId != null && sub.markerId in inaccessiblePlaces }
                         mutable.update {
                             if (it.epoch == epoch && it.privateLanguage == language) {
-                                it.copy(submissions = items, submissionsSupported = true)
+                                it.copy(submissions = visible, submissionsSupported = true)
                             } else it
                         }
                     }
@@ -558,9 +579,15 @@ class AccountRepository(
             if (previous.epoch != epoch) throw ApiFailure.SessionChanged()
             if (previous.user != null && previous.user.publicId != user.publicId) {
                 // Even an unexpected server-side identity replacement must not keep private caches.
-                transition(clearCookies = false)
+                transition(clearCookies = false, clearPrivateCache = true)
                 mutable.update { it.copy(user = user, initialized = true, busy = false) }
-            } else mutable.update { it.copy(user = user, initialized = true, busy = false, failure = null) }
+            } else {
+                mutable.update { it.copy(user = user, initialized = true, busy = false, failure = null) }
+                offlineCache?.let { cache ->
+                    val origin = cookies.origin.toString()
+                    scope.launch(io) { cache.pruneOtherOwners(origin, user.publicId) }
+                }
+            }
         }
     }
 
@@ -570,12 +597,20 @@ class AccountRepository(
         }
     }
 
+    private fun clearOfflinePrivateCache() {
+        offlineCache?.let { cache ->
+            val invalidated = cache.beginPrivateInvalidation()
+            scope.launch(io) { cache.clearPrivateUpTo(invalidated) }
+        }
+    }
+
     private fun transition(
         clearCookies: Boolean,
         failure: ApiFailure? = null,
         initialized: Boolean = true,
         busy: Boolean = false,
         loginLockedUntilMs: Long = state.value.loginLockedUntilMs,
+        clearPrivateCache: Boolean = clearCookies,
     ): Long = synchronized(sessionLock) {
         privateScope.cancel()
         privateScope = newPrivateScope()
@@ -583,11 +618,7 @@ class AccountRepository(
         createdRead++
         submissionsRead++
         inaccessiblePlaces.clear()
-        offlineCache?.let { cache ->
-            val invalidated = cache.privateGeneration()
-            cache.advancePrivateGeneration()
-            scope.launch(io) { cache.clearPrivateUpTo(invalidated) }
-        }
+        if (clearPrivateCache) clearOfflinePrivateCache()
         var transitionFailure: ApiFailure? = null
         try {
             cookies.advanceEpoch(clearCookies)

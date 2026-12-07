@@ -27,6 +27,7 @@ struct PlaceDetailView: View {
   let onUnavailableAction: () -> Void
   @State private var photoIndex = 0
   @State private var copiedCoordinates = false
+  @State private var copyToken: UUID?
   @State private var confirmsDelete = false
   @AccessibilityFocusState private var titleFocused: Bool
   @ScaledMetric(relativeTo: .body) private var buttonHeight: CGFloat = 48
@@ -48,19 +49,21 @@ struct PlaceDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityIdentifier("place.title")
             .accessibilityAddTraits(.isHeader).accessibilityFocused($titleFocused)
-          Button(action: onEdit) {
-            // Template rendering follows the label's primary foreground so the
-            // black SVG stays visible in dark mode.
-            Image("PlaceEdit").renderingMode(.template).resizable().frame(width: 20, height: 20)
-              .foregroundStyle(.primary)
-              .frame(width: 44, height: 44, alignment: .trailing)
-              .contentShape(Rectangle())
+          if !hasHardFailure {
+            Button(action: onEdit) {
+              // Template rendering follows the label's primary foreground so the
+              // black SVG stays visible in dark mode.
+              Image("PlaceEdit").renderingMode(.template).resizable().frame(width: 20, height: 20)
+                .foregroundStyle(.primary)
+                .frame(width: 44, height: 44, alignment: .trailing)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).accessibilityLabel("Edit place")
+            .accessibilityIdentifier("place.edit")
           }
-          .buttonStyle(.plain).accessibilityLabel("Edit place")
-          .accessibilityIdentifier("place.edit")
         }
 
-        if !hasFailed, place.venue != nil || placeClosingSoon {
+        if !hasHardFailure, place.venue != nil || placeClosingSoon {
           let tagLayout =
             dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 11))
@@ -71,7 +74,7 @@ struct PlaceDetailView: View {
           }
         }
 
-        if !hasFailed, !place.categories.isEmpty {
+        if !hasHardFailure, !place.categories.isEmpty {
           ViewThatFits(in: .horizontal) {
             HStack { facilityTags }
             VStack(alignment: .leading) { facilityTags }
@@ -80,7 +83,7 @@ struct PlaceDetailView: View {
         if state == .loading || hasFailed {
           PlaceLoadStatus(state: state, spacing: 11, horizontalInset: 0, retry: onRetry)
         }
-        if !hasFailed {
+        if !hasHardFailure {
           let metadataLayout =
             dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 11))
@@ -108,13 +111,10 @@ struct PlaceDetailView: View {
               let coords = String(format: "%.6f, %.6f", place.latitude, place.longitude)
               UIPasteboard.general.string = coords
               copiedCoordinates = true
+              copyToken = UUID()
               AccessibilityNotification.Announcement(
                 String(appLocalized: "Coordinates copied", language: appLanguage)
               ).post()
-              Task {
-                try? await Task.sleep(for: .seconds(2))
-                copiedCoordinates = false
-              }
             } label: {
               HStack(spacing: 6) {
                 Image(systemName: copiedCoordinates ? "checkmark" : "doc.on.doc")
@@ -232,14 +232,29 @@ struct PlaceDetailView: View {
       titleFocused = true
       photoIndex = 0
       copiedCoordinates = false
+      copyToken = nil
       confirmsDelete = false
+    }
+    .task(id: copyToken) {
+      guard copyToken != nil else { return }
+      try? await Task.sleep(for: .seconds(2))
+      guard !Task.isCancelled else { return }
+      copiedCoordinates = false
+    }
+    .onChange(of: place.imageURLs.count) { _, count in
+      if count == 0 {
+        photoIndex = 0
+      } else if photoIndex >= count {
+        photoIndex = count - 1
+      }
     }
   }
 
   private var galleryPlace: PlacePresentation {
     var value = place
     if !place.imageURLs.isEmpty {
-      value.imageURL = place.imageURLs[min(photoIndex, place.imageURLs.count - 1)]
+      let clamped = min(max(photoIndex, 0), place.imageURLs.count - 1)
+      value.imageURL = place.imageURLs[clamped]
     }
     return value
   }
@@ -255,6 +270,17 @@ struct PlaceDetailView: View {
   private var hasFailed: Bool {
     if case .failed = state { return true }
     return false
+  }
+
+  /// Hard failures mean the place itself is missing or unauthorized and must not
+  /// render stale details or editing actions. Soft transport/server failures
+  /// keep cached/summary details visible beneath the retry banner.
+  private var hasHardFailure: Bool {
+    guard case .failed(let failure) = state else { return false }
+    switch failure {
+    case .unavailable, .unauthenticated, .forbidden: return true
+    default: return false
+    }
   }
 
   private var placeClosingSoon: Bool {

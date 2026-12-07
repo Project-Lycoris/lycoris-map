@@ -232,7 +232,7 @@ private class FakeOfflineCache : OfflineReadCache {
     }
 
     override fun privateGeneration(): Long = gen.get()
-    override fun advancePrivateGeneration(): Long = gen.incrementAndGet()
+    override fun beginPrivateInvalidation(): Long = gen.getAndIncrement()
 
     override suspend fun saveFavorites(origin: String, ownerPublicId: String, language: Language, markers: List<Marker>, generation: Long) {
         if (gen.get() != generation) return
@@ -240,7 +240,7 @@ private class FakeOfflineCache : OfflineReadCache {
     }
 
     override suspend fun loadFavorites(origin: String, ownerPublicId: String, language: Language): List<Marker> =
-        favStore[Triple(origin, ownerPublicId, language)]?.takeIf { it.first == gen.get() }?.second.orEmpty()
+        favStore[Triple(origin, ownerPublicId, language)]?.second.orEmpty()
 
     override suspend fun removeFavorite(origin: String, ownerPublicId: String, id: Long) {
         favStore.entries.forEach { (k, v) ->
@@ -248,6 +248,10 @@ private class FakeOfflineCache : OfflineReadCache {
                 favStore[k] = v.first to v.second.filterNot { it.id == id }
             }
         }
+    }
+
+    override suspend fun pruneOtherOwners(origin: String, activeOwnerPublicId: String) {
+        favStore.keys.removeAll { it.first == origin && it.second != activeOwnerPublicId }
     }
 
     override suspend fun clearPrivateUpTo(upToGeneration: Long) {

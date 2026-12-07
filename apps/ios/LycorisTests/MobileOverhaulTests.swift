@@ -163,6 +163,83 @@ struct MobileOverhaulTests {
     let cache2 = PlaceImageCache(directory: dir, session: URLSession(configuration: config))
     let fromDisk = try await PlaceImageLoader.load(fallbackURL, cache: cache2)
     #expect(fromDisk.size.width == 1 && fromDisk.size.height == 1)
+
+    // The primary variant URL should also be cached on disk so subsequent loads avoid retrying a failing variant.
+    let variantFromDisk = try await PlaceImageLoader.load(variantURL, cache: cache2)
+    #expect(variantFromDisk.size.width == 1 && variantFromDisk.size.height == 1)
+  }
+
+  @Test func coldStartRestorePreservesOwnerFavoritesWhilePruningOtherOwners() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "lycoris-cold-restore-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = OfflinePlaceCache(directory: dir)
+    let api = OverhaulAccountFixture()
+    let origin = try #require(api.baseURL)
+
+    let ownerMarker = Marker(
+      id: 71, version: 1, lat: 31.23, lng: 121.47, category: .toilet,
+      title: "Owner Favorite", description: nil, openTimeStart: nil, openTimeEnd: nil,
+      markImage: nil, contentLanguage: "en", isPublic: false, reviewStatus: "PENDING")
+    let otherMarker = Marker(
+      id: 72, version: 1, lat: 31.23, lng: 121.47, category: .toilet,
+      title: "Other Owner Favorite", description: nil, openTimeStart: nil, openTimeEnd: nil,
+      markImage: nil, contentLanguage: "en", isPublic: false, reviewStatus: "PENDING")
+
+    let gen = await cache.currentPrivateGeneration()
+    await cache.saveFavorites([ownerMarker], origin: origin, owner: "owner-1", language: "en", generation: gen)
+    await cache.saveFavorites([otherMarker], origin: origin, owner: "owner-2", language: "en", generation: gen)
+
+    await api.setFailLibrary(true)
+    let store = AccountStore(api: api, offlineCache: cache)
+    await store.restore()
+    await store.loadLibrary()
+
+    #expect(store.user?.publicId == "owner-1")
+    #expect(store.bookmarks.map(\.id) == [71])
+    #expect(await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en")?.map(\.id) == [71])
+    #expect(await cache.loadFavorites(origin: origin, owner: "owner-2", language: "en") == nil)
+  }
+
+  @Test func externalNavigationEscapesQueryDelimitersAndSanitizesBaiduSeparators() throws {
+    let shanghai = try #require(GeoPoint(latitude: 31.2304, longitude: 121.4737))
+    let trickyTitle = "A&B=C+D#E;F|latlng:0,0"
+
+    let amapURL = try #require(ExternalNavigation.url(for: .amap, destination: shanghai, title: trickyTitle))
+    let amapComponents = try #require(URLComponents(url: amapURL, resolvingAgainstBaseURL: false))
+    let amapItems = Dictionary(
+      uniqueKeysWithValues: (amapComponents.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+    #expect(amapItems["dname"] == trickyTitle)
+    #expect(amapItems["dev"] == "0")
+    #expect(amapItems["t"] == "2")
+    #expect(amapItems["B"] == nil)
+
+    let baiduURL = try #require(ExternalNavigation.url(for: .baidu, destination: shanghai, title: trickyTitle))
+    let baiduComponents = try #require(URLComponents(url: baiduURL, resolvingAgainstBaseURL: false))
+    let baiduItems = Dictionary(
+      uniqueKeysWithValues: (baiduComponents.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+    let dest = try #require(baiduItems["destination"])
+    #expect(dest.hasPrefix("name:"))
+    #expect(dest.components(separatedBy: "|").count == 2)
+    #expect(baiduItems["coord_type"] == "bd09ll")
+    #expect(baiduItems["B"] == nil)
+
+    let googleURL = try #require(ExternalNavigation.url(for: .google, destination: shanghai, title: trickyTitle))
+    #expect(googleURL.absoluteString.hasPrefix("comgooglemaps://?"))
+  }
+
+  @Test func clusterListDetectionHandlesColocatedAndCloseCamera() {
+    let colocated = [
+      CLLocationCoordinate2D(latitude: 31.23040, longitude: 121.47370),
+      CLLocationCoordinate2D(latitude: 31.23045, longitude: 121.47375),
+    ]
+    let spread = [
+      CLLocationCoordinate2D(latitude: 31.230, longitude: 121.470),
+      CLLocationCoordinate2D(latitude: 31.250, longitude: 121.490),
+    ]
+    #expect(NativeMapView.Coordinator.shouldPresentClusterList(coordinates: colocated, cameraDistance: 5000))
+    #expect(!NativeMapView.Coordinator.shouldPresentClusterList(coordinates: spread, cameraDistance: 5000))
+    #expect(NativeMapView.Coordinator.shouldPresentClusterList(coordinates: spread, cameraDistance: 200))
   }
 
   // MARK: - External Navigation (No User GPS Leakage + Datum Rules)
@@ -235,9 +312,11 @@ private actor OverhaulAccountFixture: AccountServing {
   var identity: String? = "owner-1"
   var lockoutSeconds: Int?
   var markerDeleted = false
+  var failLibrary = false
 
   func setLoginLockout(seconds: Int) { lockoutSeconds = seconds }
   func clearLoginLockout() { lockoutSeconds = nil }
+  func setFailLibrary(_ value: Bool) { failLibrary = value }
 
   func send(_ request: AccountRequest) async throws -> Data {
     switch (request.method, request.path) {
@@ -251,6 +330,7 @@ private actor OverhaulAccountFixture: AccountServing {
       guard let identity else { throw AccountFailure(status: 401) }
       return Data("{\"code\":0,\"data\":{\"publicId\":\"\(identity)\",\"username\":\"owner\"}}".utf8)
     case ("GET", "api/markers/me/favorites/details"):
+      if failLibrary { throw URLError(.notConnectedToInternet) }
       return Data(markerDeleted ? "[]".utf8 : Self.markerList.utf8)
     case ("GET", "api/markers/me/created"):
       return Data(markerDeleted ? "[]".utf8 : Self.markerList.utf8)

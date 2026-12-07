@@ -43,9 +43,13 @@ struct PlaceLinkSheet: View {
         failure = PlaceFailure.requestFailed.message
         return
       }
-      if !account.hasVerifiedIdentity { await account.restore() }
-      // A cold launch can already be restoring the session.
+      // A cold launch can already be restoring the session; wait before deciding whether to restore.
       await account.waitForIdle()
+      guard !Task.isCancelled else { return }
+      if !account.hasVerifiedIdentity {
+        await account.restore()
+        await account.waitForIdle()
+      }
       guard !Task.isCancelled else { return }
       guard let owner = account.user?.publicId else {
         failure = PlaceFailure.unavailable.message
@@ -55,7 +59,7 @@ struct PlaceLinkSheet: View {
       do {
         let data = try await account.contributionRequest(
           AccountRequest(path: "api/markers/\(link.id)", query: ["lang": account.language]),
-          owner: owner, token: token)
+          owner: owner, token: token, waitForAccount: true)
         let marker = try JSONDecoder().decode(Marker.self, from: data)
         try Task.checkCancellation()
         guard marker.id == link.id, marker.point != nil else { throw PlaceFailure.invalidResponse }

@@ -31,7 +31,10 @@ import com.lycoris.maps.core.model.Language
 import com.lycoris.maps.core.model.PlaceCategory
 import com.lycoris.maps.core.model.VenueType
 import com.lycoris.maps.feature.places.categoryName
+import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** Unified Lycoris contribution form with thumbnails, location re-picking, and clear opening-hours feedback. */
 @Composable
@@ -53,6 +56,17 @@ fun ContributionPanel(
         var venuesOpen by remember { mutableStateOf(false) }
         var confirmDiscard by remember { mutableStateOf(false) }
         val context = LocalContext.current
+        val currentDraft by rememberUpdatedState(draft)
+        var activeTimeDialog by remember { mutableStateOf<TimePickerDialog?>(null) }
+        LaunchedEffect(draft.id, draft.latitude, draft.longitude) {
+            fields = draft.fields
+        }
+        DisposableEffect(draft.id, draft.editable) {
+            onDispose {
+                activeTimeDialog?.dismiss()
+                activeTimeDialog = null
+            }
+        }
         // Coordinator owns the ordered queue so leaving the form does not cancel the final keystroke.
         fun change(next: ContributionFields) { fields = next; coordinator.enqueueFields(draft.id, next) }
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
@@ -63,12 +77,18 @@ fun ContributionPanel(
             if (uri != null) command { coordinator.importPhoto(draft.id, uri, append = false) }
         }
         fun time(start: Boolean) {
+            if (!currentDraft.editable) return
+            activeTimeDialog?.dismiss()
             val value = if (start) fields.openTimeStart else fields.openTimeEnd
             val parts = value.split(':')
-            TimePickerDialog(context, { _, hour, minute ->
+            val dialog = TimePickerDialog(context, { _, hour, minute ->
+                if (!currentDraft.editable) return@TimePickerDialog
                 val result = String.format(Locale.ROOT, "%02d:%02d", hour, minute)
                 change(if (start) fields.copy(openTimeStart = result) else fields.copy(openTimeEnd = result))
-            }, parts.getOrNull(0)?.toIntOrNull() ?: 9, parts.getOrNull(1)?.toIntOrNull() ?: 0, true).show()
+            }, parts.getOrNull(0)?.toIntOrNull() ?: 9, parts.getOrNull(1)?.toIntOrNull() ?: 0, true)
+            dialog.setOnDismissListener { if (activeTimeDialog === dialog) activeTimeDialog = null }
+            activeTimeDialog = dialog
+            dialog.show()
         }
         val incompleteHours = fields.openTimeStart.isNotEmpty() xor fields.openTimeEnd.isNotEmpty()
         val bothHours = fields.openTimeStart.isNotEmpty() && fields.openTimeEnd.isNotEmpty()
@@ -177,25 +197,29 @@ fun ContributionPanel(
             )
 
             draft.remainingPhotos.forEachIndexed { index, photo ->
-                val thumbFile = remember(photo.id, photo.sha256) { coordinator.photoFile(photo) }
-                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        if (thumbFile != null) {
-                            AsyncImage(
-                                model = thumbFile,
-                                contentDescription = null,
-                                modifier = Modifier.size(64.dp).clip(RoundedCornerShape(12.dp)),
-                                contentScale = ContentScale.Crop,
-                            )
-                        }
-                        Text("${draft.uploadedPhotoCount + index + 1}. ${photo.width} × ${photo.height}", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                        if (draft.editable) {
-                            TextButton({ command { coordinator.removePhoto(draft.id, photo.id) } }) {
-                                Text(lycorisString(R.string.contribution_remove_photo, language))
+                key(photo.id) {
+                    val thumbFile by produceState<File?>(null, photo.id, photo.sha256) {
+                        value = withContext(Dispatchers.IO) { coordinator.photoFile(photo) }
+                    }
+                    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            if (thumbFile != null) {
+                                AsyncImage(
+                                    model = thumbFile,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(64.dp).clip(RoundedCornerShape(12.dp)),
+                                    contentScale = ContentScale.Crop,
+                                )
+                            }
+                            Text("${draft.uploadedPhotoCount + index + 1}. ${photo.width} × ${photo.height}", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            if (draft.editable) {
+                                TextButton({ command { coordinator.removePhoto(draft.id, photo.id) } }) {
+                                    Text(lycorisString(R.string.contribution_remove_photo, language))
+                                }
                             }
                         }
                     }

@@ -2,7 +2,6 @@ package com.lycoris.maps.feature.map
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -35,6 +34,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -168,6 +168,8 @@ fun HomeScreen(
     }
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
         val isExpandedWidth = maxWidth >= 840.dp
+        val viewportHeight = maxHeight
+        val tabletDocked = isExpandedWidth && !pickingLocation
         val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
         val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         val keyboardInset = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
@@ -176,186 +178,195 @@ fun HomeScreen(
         val bottom = if (isExpandedWidth) maxOf(keyboardInset, navInset) else if (keyboardInset > navInset) keyboardInset else navInset + navHeight
         val maxPanel = with(density) { (maxHeight - bottom - topInset - 4.dp).coerceAtLeast(52.dp).toPx() }
         val middle = if (!secondary && section != MainSection.BOOKMARKS && middleMeasured > 0) middleMeasured else with(density) { 284.dp.toPx() }
-        val railWidth = 80.dp
-        val sidePaneWidth = 372.dp
-        val leadingMapOffset = if (isExpandedWidth && !pickingLocation) railWidth + sidePaneWidth + 24.dp else 0.dp
-
-        key(mapSource, reload) {
-            val mapBottomPad = if (isExpandedWidth) with(density) { bottom.roundToPx() }
-            else with(density) { bottom.roundToPx() } + visibleHeight.toInt()
-            if (mapSource == MapSource.GOOGLE) {
-                GoogleMapViewHost(
-                    Modifier.fillMaxSize(), state = map,
-                    onCameraIdle = onCameraIdle, onMapClick = onMapClick, onUserGesture = onUserGesture,
-                    topPaddingPx = with(density) { (topInset + searchHeight + 52.dp).roundToPx() },
-                    bottomPaddingPx = mapBottomPad,
-                    onTilesLoaded = { mapLoad = MapLoad.LOADED }, onUnavailable = { mapLoad = MapLoad.FAILED },
-                )
-            } else if (mapSource == MapSource.TENCENT) {
-                TencentMapViewHost(
-                    Modifier.fillMaxSize(), state = map,
-                    onCameraIdle = onCameraIdle, onMapClick = onMapClick, onUserGesture = onUserGesture,
-                    topPaddingPx = with(density) { (topInset + searchHeight + 52.dp).roundToPx() },
-                    bottomPaddingPx = mapBottomPad,
-                    onTilesLoaded = { mapLoad = MapLoad.LOADED }, onUnavailable = { mapLoad = MapLoad.FAILED },
-                )
-            } else {
-                MapViewHost(
-                    Modifier.fillMaxSize(), state = map, styleJson = rasterStyle,
-                    rasterSourceIds = if (mapSource == MapSource.TIANDITU) MapStyles.tiandituSources else MapStyles.osmSources,
-                    onCameraIdle = onCameraIdle, onMapClick = onMapClick, onUserGesture = onUserGesture,
-                    onTilesLoaded = { mapLoad = MapLoad.LOADED }, onUnavailable = { mapLoad = MapLoad.FAILED },
-                )
-            }
-            mapLayers()
-        }
-
-        if (!isExpandedWidth && !pickingLocation) {
-            SearchBar(
-                query, onQuery, { focus.clearFocus(); stop = PanelStop.EXPANDED; onSearch() },
-                onVoice, accountAvatar, onAccount, chinese,
-                Modifier.align(Alignment.TopCenter).padding(top = topInset + 4.dp, start = 8.dp, end = 8.dp)
-                    .onSizeChanged { measuredSearchHeight = it.height.toFloat() },
-            )
-            MapFilterBar(
-                chinese = chinese,
-                selectedCategories = selectedCategories,
-                openNowOnly = openNowOnly,
-                onToggleCategory = onToggleCategory,
-                onToggleOpenNow = onToggleOpenNow,
-                onClearFilters = onClearFilters,
-                modifier = Modifier.align(Alignment.TopStart)
-                    .padding(top = topInset + searchHeight + 10.dp, start = 8.dp, end = 66.dp),
-            )
-        } else if (isExpandedWidth && !pickingLocation) {
-            MapFilterBar(
-                chinese = chinese,
-                selectedCategories = selectedCategories,
-                openNowOnly = openNowOnly,
-                onToggleCategory = onToggleCategory,
-                onToggleOpenNow = onToggleOpenNow,
-                onClearFilters = onClearFilters,
-                modifier = Modifier.align(Alignment.TopStart)
-                    .padding(top = topInset + 12.dp, start = leadingMapOffset, end = 68.dp),
-            )
-        }
-
-        if (!pickingLocation) {
-            Column(
-                Modifier.align(Alignment.TopEnd).padding(top = if (isExpandedWidth) topInset + 12.dp else topInset + searchHeight + 16.dp, end = 13.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp),
-            ) {
-                MapTool("layers", lycorisString(R.string.tool_map_source, chinese), onMapSource, tintMonochrome = true)
-                MapTool("nearby", lycorisString(R.string.tool_nearby, chinese), { onNearby(null) })
-                MapTool("contribute", lycorisString(R.string.tool_contribute, chinese), onContribute, small = true)
-            }
-        }
-
-        val visibleDp = if (isExpandedWidth) 0.dp else with(density) { visibleHeight.toDp() }
-        if (pickingLocation || isExpandedWidth || stop != PanelStop.EXPANDED) {
-            MapTool(
-                "locate", lycorisString(R.string.tool_locate, chinese), onLocate,
-                Modifier.align(Alignment.BottomEnd).padding(
-                    end = 8.dp,
-                    bottom = if (pickingLocation) bottom + 96.dp else bottom + visibleDp + 20.dp,
-                ),
-                large = true,
-                tintMonochrome = true,
-            )
-        }
-
-        if (mapSource in setOf(MapSource.OSM, MapSource.TIANDITU) && maxHeight - bottom - visibleDp > topInset + 70.dp) {
-            Box(
-                Modifier.align(Alignment.BottomStart)
-                    .padding(start = leadingMapOffset + 8.dp, bottom = bottom + visibleDp)
-                    .widthIn(max = (maxWidth - leadingMapOffset - 82.dp).coerceAtLeast(1.dp))
-                    .heightIn(min = 48.dp)
-                    .clickable(role = Role.Button, onClick = onAttribution),
-                contentAlignment = Alignment.BottomStart,
-            ) {
-                Text(
-                    if (mapSource == MapSource.TIANDITU) lycorisString(R.string.map_attribution_tianditu, chinese)
-                    else lycorisString(R.string.map_attribution, chinese),
-                    Modifier.background(MaterialTheme.colorScheme.surface.copy(alpha = 0.88f)).padding(horizontal = 4.dp, vertical = 2.dp),
-                    style = LycorisTextStyles.Attribution,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-        }
-
+        val activeVisibleHeight = if (isExpandedWidth || pickingLocation) 0f else visibleHeight
+        val visibleDp = with(density) { activeVisibleHeight.toDp() }
         val showMapFailure = notice == null && mapLoad == MapLoad.FAILED && !dismissMapFailure
-        if (notice != null || showMapFailure) {
-            Surface(
-                Modifier.align(Alignment.TopCenter).padding(
-                    top = if (isExpandedWidth) topInset + 64.dp else topInset + searchHeight + 56.dp,
-                    start = if (isExpandedWidth) leadingMapOffset else 12.dp,
-                    end = 72.dp,
+
+        val mapCanvas: @Composable BoxScope.(Dp) -> Unit = { availableCanvasWidth ->
+            // On picking mode, keep Google/Tencent padding symmetric (0/0) so cameraPosition.target
+            // matches Alignment.Center where the crosshair reticle is drawn.
+            val mapTopPadPx = when {
+                pickingLocation -> 0
+                tabletDocked -> with(density) { (topInset + 56.dp).roundToPx() }
+                else -> with(density) { (topInset + searchHeight + 52.dp).roundToPx() }
+            }
+            val mapBottomPadPx = when {
+                pickingLocation -> 0
+                tabletDocked -> with(density) { bottom.roundToPx() }
+                else -> with(density) { bottom.roundToPx() } + activeVisibleHeight.toInt()
+            }
+            key(mapSource, reload) {
+                if (mapSource == MapSource.GOOGLE) {
+                    GoogleMapViewHost(
+                        Modifier.fillMaxSize(), state = map,
+                        onCameraIdle = onCameraIdle, onMapClick = onMapClick, onUserGesture = onUserGesture,
+                        topPaddingPx = mapTopPadPx,
+                        bottomPaddingPx = mapBottomPadPx,
+                        onTilesLoaded = { mapLoad = MapLoad.LOADED }, onUnavailable = { mapLoad = MapLoad.FAILED },
+                    )
+                } else if (mapSource == MapSource.TENCENT) {
+                    TencentMapViewHost(
+                        Modifier.fillMaxSize(), state = map,
+                        onCameraIdle = onCameraIdle, onMapClick = onMapClick, onUserGesture = onUserGesture,
+                        topPaddingPx = mapTopPadPx,
+                        bottomPaddingPx = mapBottomPadPx,
+                        onTilesLoaded = { mapLoad = MapLoad.LOADED }, onUnavailable = { mapLoad = MapLoad.FAILED },
+                    )
+                } else {
+                    MapViewHost(
+                        Modifier.fillMaxSize(), state = map, styleJson = rasterStyle,
+                        rasterSourceIds = if (mapSource == MapSource.TIANDITU) MapStyles.tiandituSources else MapStyles.osmSources,
+                        onCameraIdle = onCameraIdle, onMapClick = onMapClick, onUserGesture = onUserGesture,
+                        onTilesLoaded = { mapLoad = MapLoad.LOADED }, onUnavailable = { mapLoad = MapLoad.FAILED },
+                    )
+                }
+                mapLayers()
+            }
+
+            // Stack top search / filters / notices in one Column so they never overlap at large font scales.
+            Column(
+                Modifier.align(Alignment.TopStart).fillMaxWidth().padding(
+                    top = if (pickingLocation) topInset + 12.dp else topInset + 4.dp,
+                    start = 8.dp,
+                    end = 8.dp,
                 ),
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                tonalElevation = 3.dp,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f).padding(start = 16.dp, top = 12.dp, bottom = 12.dp)) {
-                        Text(notice ?: lycorisString(R.string.map_unavailable_notice, chinese), style = MaterialTheme.typography.bodyMedium)
-                        if (showMapFailure) Row {
-                            TextButton({ map.camera = map.snapshotCamera(); reload++ }) { Text(lycorisString(R.string.action_retry, chinese)) }
-                            TextButton(onMapSource) { Text(lycorisString(R.string.action_change_map, chinese)) }
+                if (!tabletDocked && !pickingLocation) {
+                    SearchBar(
+                        query, onQuery, { focus.clearFocus(); stop = PanelStop.EXPANDED; onSearch() },
+                        onVoice, accountAvatar, onAccount, chinese,
+                        Modifier.onSizeChanged { measuredSearchHeight = it.height.toFloat() },
+                    )
+                }
+                if (!pickingLocation && (tabletDocked || !secondary)) {
+                    MapFilterBar(
+                        chinese = chinese,
+                        selectedCategories = selectedCategories,
+                        openNowOnly = openNowOnly,
+                        onToggleCategory = onToggleCategory,
+                        onToggleOpenNow = onToggleOpenNow,
+                        onClearFilters = onClearFilters,
+                        modifier = Modifier.padding(end = 60.dp),
+                    )
+                }
+                if (notice != null || showMapFailure) {
+                    Surface(
+                        Modifier.fillMaxWidth().padding(
+                            start = 4.dp,
+                            end = if (pickingLocation) 4.dp else 64.dp,
+                        ),
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        tonalElevation = 3.dp,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f).padding(start = 16.dp, top = 12.dp, bottom = 12.dp)) {
+                                Text(notice ?: lycorisString(R.string.map_unavailable_notice, chinese), style = MaterialTheme.typography.bodyMedium)
+                                if (showMapFailure) Row {
+                                    TextButton({ map.camera = map.snapshotCamera(); reload++ }) { Text(lycorisString(R.string.action_retry, chinese)) }
+                                    TextButton(onMapSource) { Text(lycorisString(R.string.action_change_map, chinese)) }
+                                }
+                            }
+                            IconButton({ if (showMapFailure) dismissMapFailure = true else onDismissNotice() }) {
+                                Icon(Icons.Rounded.Close, lycorisString(R.string.action_dismiss_message, chinese))
+                            }
                         }
-                    }
-                    IconButton({ if (showMapFailure) dismissMapFailure = true else onDismissNotice() }) {
-                        Icon(Icons.Rounded.Close, lycorisString(R.string.action_dismiss_message, chinese))
                     }
                 }
             }
-        }
 
-        if (pickingLocation) {
-            val reticleDesc = lycorisString(R.string.picking_center_reticle, chinese)
-            Box(
-                Modifier.align(Alignment.Center).size(44.dp).semantics { contentDescription = reticleDesc },
-                contentAlignment = Alignment.Center,
-            ) {
-                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f), shadowElevation = 3.dp) {
-                    Icon(
-                        Icons.Rounded.MyLocation,
-                        contentDescription = null,
-                        modifier = Modifier.padding(8.dp).size(24.dp),
-                        tint = MaterialTheme.colorScheme.primary,
+            if (!pickingLocation) {
+                Column(
+                    Modifier.align(Alignment.TopEnd).padding(
+                        top = if (tabletDocked) topInset + 12.dp else topInset + searchHeight + 16.dp,
+                        end = 13.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    MapTool("layers", lycorisString(R.string.tool_map_source, chinese), onMapSource, tintMonochrome = true)
+                    MapTool("nearby", lycorisString(R.string.tool_nearby, chinese), { onNearby(null) })
+                    MapTool("contribute", lycorisString(R.string.tool_contribute, chinese), onContribute, small = true)
+                }
+            }
+
+            if (pickingLocation || tabletDocked || stop != PanelStop.EXPANDED) {
+                MapTool(
+                    "locate", lycorisString(R.string.tool_locate, chinese), onLocate,
+                    Modifier.align(Alignment.BottomEnd).padding(
+                        end = 8.dp,
+                        bottom = if (pickingLocation) bottom + 96.dp else bottom + visibleDp + 20.dp,
+                    ),
+                    large = true,
+                    tintMonochrome = true,
+                )
+            }
+
+            if (mapSource in setOf(MapSource.OSM, MapSource.TIANDITU) && viewportHeight - bottom - visibleDp > topInset + 70.dp) {
+                Box(
+                    Modifier.align(Alignment.BottomStart)
+                        .padding(start = 8.dp, bottom = if (pickingLocation) bottom + 88.dp else bottom + visibleDp)
+                        .widthIn(max = (availableCanvasWidth - 82.dp).coerceAtLeast(1.dp))
+                        .heightIn(min = 48.dp)
+                        .clickable(role = Role.Button, onClick = onAttribution),
+                    contentAlignment = Alignment.BottomStart,
+                ) {
+                    Text(
+                        if (mapSource == MapSource.TIANDITU) lycorisString(R.string.map_attribution_tianditu, chinese)
+                        else lycorisString(R.string.map_attribution, chinese),
+                        Modifier.background(MaterialTheme.colorScheme.surface.copy(alpha = 0.88f)).padding(horizontal = 4.dp, vertical = 2.dp),
+                        style = LycorisTextStyles.Attribution,
+                        color = MaterialTheme.colorScheme.primary,
                     )
                 }
             }
-            Surface(
-                Modifier.align(Alignment.BottomCenter)
-                    .padding(horizontal = 16.dp, vertical = 16.dp)
-                    .padding(bottom = bottom),
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 4.dp,
-            ) {
-                Row(
-                    Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+
+            if (pickingLocation) {
+                val reticleDesc = lycorisString(R.string.picking_center_reticle, chinese)
+                Box(
+                    Modifier.align(Alignment.Center).size(44.dp).semantics { contentDescription = reticleDesc },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    OutlinedButton(onClick = onCancelPicking, shape = RoundedCornerShape(20.dp)) {
-                        Text(lycorisString(R.string.action_cancel, chinese))
+                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f), shadowElevation = 3.dp) {
+                        Icon(
+                            Icons.Rounded.MyLocation,
+                            contentDescription = null,
+                            modifier = Modifier.padding(8.dp).size(24.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
                     }
-                    Button(onClick = onConfirmCenter, shape = RoundedCornerShape(20.dp)) {
-                        Text(lycorisString(R.string.picking_use_center, chinese))
+                }
+                Surface(
+                    Modifier.align(Alignment.BottomCenter)
+                        .padding(horizontal = 16.dp, vertical = 16.dp)
+                        .padding(bottom = bottom),
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    shadowElevation = 4.dp,
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(onClick = onCancelPicking, shape = RoundedCornerShape(20.dp)) {
+                            Text(lycorisString(R.string.action_cancel, chinese))
+                        }
+                        Button(onClick = onConfirmCenter, shape = RoundedCornerShape(20.dp)) {
+                            Text(lycorisString(R.string.picking_use_center, chinese))
+                        }
                     }
                 }
             }
-        } else if (isExpandedWidth) {
-            Row(
-                Modifier.align(Alignment.TopStart).fillMaxHeight().padding(top = topInset + 8.dp, bottom = bottom + 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
+        }
+
+        if (tabletDocked) {
+            Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
                 NavigationRail(
-                    modifier = Modifier.fillMaxHeight().padding(start = 8.dp).clip(RoundedCornerShape(24.dp)),
+                    modifier = Modifier.fillMaxHeight().padding(top = topInset + 8.dp, bottom = bottom + 8.dp),
                     containerColor = MaterialTheme.colorScheme.surface,
                 ) {
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(8.dp))
                     MainSection.entries.forEach { item ->
                         val label = sectionLabel(item, chinese)
                         val icon = sectionIcon(item)
@@ -368,10 +379,12 @@ fun HomeScreen(
                     }
                 }
                 Surface(
-                    Modifier.width(sidePaneWidth).fillMaxHeight(),
+                    Modifier.width(368.dp).fillMaxHeight()
+                        .padding(top = topInset + 8.dp, bottom = bottom + 8.dp, end = 8.dp),
                     shape = RoundedCornerShape(26.dp),
                     color = MaterialTheme.colorScheme.surface,
-                    shadowElevation = 4.dp,
+                    tonalElevation = 1.dp,
+                    shadowElevation = 2.dp,
                 ) {
                     Column(Modifier.fillMaxSize()) {
                         SearchBar(
@@ -379,7 +392,7 @@ fun HomeScreen(
                             onVoice, accountAvatar, onAccount, chinese,
                             Modifier.padding(12.dp),
                         )
-                        LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
+                        LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag("panel-list")) {
                             panelHeaderItem(
                                 secondary = secondary,
                                 secondaryKey = secondaryKey,
@@ -399,57 +412,67 @@ fun HomeScreen(
                         }
                     }
                 }
-            }
-        } else {
-            Box(Modifier.fillMaxSize().padding(bottom = bottom).clipToBounds(), contentAlignment = Alignment.BottomCenter) {
-                MapPanel(
-                    maxPanel, middle.coerceAtMost(maxPanel), stop, pageKey,
-                    onStop = { value ->
-                        if (secondary && value == PanelStop.COLLAPSED) { onCloseSecondary(); stop = PanelStop.MIDDLE }
-                        else stop = value
-                    },
-                    onVisibleHeight = { visibleHeight = it },
-                ) {
-                    panelHeaderItem(
-                        secondary = secondary,
-                        secondaryKey = secondaryKey,
-                        secondaryTitle = secondaryTitle,
-                        onCloseSecondary = onCloseSecondary,
-                        chinese = chinese,
-                        section = section,
-                        onNearby = onNearby,
-                        radius = radius,
-                        mapSourceName = mapSourceName,
-                        searchType = searchType,
-                        onSetting = onSetting,
-                        onMeasureMiddle = { if (section != MainSection.BOOKMARKS) middleMeasured = it + with(density) { PanelGrabberHeight.toPx() } },
-                    )
-                    panelContent()
-                    item(key = "panel-footer", contentType = "spacing") { Spacer(Modifier.height(22.dp)) }
+                // Putting the map in weight(1f) keeps camera center, pins, logos, and compasses
+                // strictly inside the unobscured right pane.
+                BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
+                    mapCanvas(maxWidth)
                 }
             }
-            if (keyboardInset <= navInset) {
-                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(bottom = navInset)) {
-                    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).onSizeChanged { measuredNavHeight = it.height.toFloat() }, verticalAlignment = Alignment.CenterVertically) {
-                        MainSection.entries.forEach { item ->
-                            val label = sectionLabel(item, chinese)
-                            val icon = sectionIcon(item)
-                            Column(
-                                Modifier.weight(1f).selectable(section == item, role = Role.Tab, onClick = { focus.clearFocus(); onSection(item); stop = PanelStop.MIDDLE })
-                                    .padding(vertical = 6.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Box(
-                                    Modifier.size(56.dp, 32.dp).background(
-                                        if (section == item) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                                        RoundedCornerShape(16.dp),
-                                    ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    FigmaIcon(icon, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.onSurface)
+        } else {
+            Box(Modifier.fillMaxSize()) {
+                mapCanvas(this@BoxWithConstraints.maxWidth)
+                if (!pickingLocation) {
+                    Box(Modifier.fillMaxSize().padding(bottom = bottom).clipToBounds(), contentAlignment = Alignment.BottomCenter) {
+                        MapPanel(
+                            maxPanel, middle.coerceAtMost(maxPanel), stop, pageKey,
+                            onStop = { value ->
+                                if (secondary && value == PanelStop.COLLAPSED) { onCloseSecondary(); stop = PanelStop.MIDDLE }
+                                else stop = value
+                            },
+                            onVisibleHeight = { visibleHeight = it },
+                        ) {
+                            panelHeaderItem(
+                                secondary = secondary,
+                                secondaryKey = secondaryKey,
+                                secondaryTitle = secondaryTitle,
+                                onCloseSecondary = onCloseSecondary,
+                                chinese = chinese,
+                                section = section,
+                                onNearby = onNearby,
+                                radius = radius,
+                                mapSourceName = mapSourceName,
+                                searchType = searchType,
+                                onSetting = onSetting,
+                                onMeasureMiddle = { if (section != MainSection.BOOKMARKS) middleMeasured = it + with(density) { PanelGrabberHeight.toPx() } },
+                            )
+                            panelContent()
+                            item(key = "panel-footer", contentType = "spacing") { Spacer(Modifier.height(22.dp)) }
+                        }
+                    }
+                    if (keyboardInset <= navInset) {
+                        Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(bottom = navInset)) {
+                            Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).onSizeChanged { measuredNavHeight = it.height.toFloat() }, verticalAlignment = Alignment.CenterVertically) {
+                                MainSection.entries.forEach { item ->
+                                    val label = sectionLabel(item, chinese)
+                                    val icon = sectionIcon(item)
+                                    Column(
+                                        Modifier.weight(1f).selectable(section == item, role = Role.Tab, onClick = { focus.clearFocus(); onSection(item); stop = PanelStop.MIDDLE })
+                                            .padding(vertical = 6.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Box(
+                                            Modifier.size(56.dp, 32.dp).background(
+                                                if (section == item) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+                                                RoundedCornerShape(16.dp),
+                                            ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            FigmaIcon(icon, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.onSurface)
+                                        }
+                                        Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
                                 }
-                                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
@@ -513,7 +536,7 @@ private fun MapFilterBar(
     modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = modifier.horizontalScroll(rememberScrollState()),
+        modifier = modifier.testTag("map-filter-bar").horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

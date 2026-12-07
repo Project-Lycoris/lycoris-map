@@ -63,7 +63,8 @@ class HomePanelStabilityTest {
         repeat(2) { cycle ->
             // The real click target must be scrolled into view and shown before clicking; the
             // fixture density is forced, so a smaller CI pixel window can hide it otherwise.
-            compose.onNodeWithText("Nursing Rooms").performScrollTo().assertIsDisplayed().performClick()
+            compose.onNode(hasText("Nursing Rooms") and hasAnyAncestor(hasTestTag("panel-list")))
+                .performScrollTo().assertIsDisplayed().performClick()
             compose.waitForIdle()
             assertTrue(
                 "Nursing Rooms click did not enter Nearby; cycle=$cycle selected=$selected " +

@@ -68,38 +68,60 @@ enum ExternalNavigation {
     availableApps(for: point, language: language) { UIApplication.shared.canOpenURL($0) }
   }
 
+  private static let queryValueAllowed: CharacterSet = {
+    var set = CharacterSet.urlQueryAllowed
+    set.remove(charactersIn: "+&=#;")
+    return set
+  }()
+
   static func url(for app: NavigationApp, destination point: GeoPoint, title: String) -> URL? {
     let inMainland = MainlandCoverage.contains(point)
-    let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    let encodedName =
-      cleanTitle.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+    let cleanTitle = sanitizeTitle(title)
     switch app {
     case .apple:
       return nil
     case .amap:
       let target = inMainland ? GCJ02.forward(point) : point
-      return URL(
-        string:
-          "iosamap://path?sourceApplication=Lycoris&dlat=\(format(target.latitude))&dlon=\(format(target.longitude))&dname=\(encodedName)&dev=0&t=2"
-      )
+      var components = URLComponents()
+      components.scheme = "iosamap"
+      components.host = "path"
+      components.percentEncodedQueryItems = encodedQueryItems([
+        ("sourceApplication", "Lycoris"),
+        ("dlat", format(target.latitude)),
+        ("dlon", format(target.longitude)),
+        ("dname", cleanTitle),
+        ("dev", "0"),
+        ("t", "2"),
+      ])
+      return components.url
     case .baidu:
       let target = inMainland ? BD09.fromGCJ02(GCJ02.forward(point)) : point
       let coordType = inMainland ? "bd09ll" : "wgs84"
+      let baiduTitle = sanitizeBaiduTitle(cleanTitle)
       let rawDest =
-        cleanTitle.isEmpty
+        baiduTitle.isEmpty
         ? "\(format(target.latitude)),\(format(target.longitude))"
-        : "name:\(cleanTitle)|latlng:\(format(target.latitude)),\(format(target.longitude))"
-      let encodedDest =
-        rawDest.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? rawDest
-      return URL(
-        string:
-          "baidumap://map/direction?destination=\(encodedDest)&coord_type=\(coordType)&mode=walking&src=com.lycoris.maps"
-      )
+        : "name:\(baiduTitle)|latlng:\(format(target.latitude)),\(format(target.longitude))"
+      var components = URLComponents()
+      components.scheme = "baidumap"
+      components.host = "map"
+      components.path = "/direction"
+      components.percentEncodedQueryItems = encodedQueryItems([
+        ("destination", rawDest),
+        ("coord_type", coordType),
+        ("mode", "walking"),
+        ("src", "com.lycoris.maps"),
+      ])
+      return components.url
     case .google:
-      return URL(
-        string:
-          "comgooglemaps://?daddr=\(format(point.latitude)),\(format(point.longitude))&directionsmode=walking"
-      )
+      var components = URLComponents()
+      components.scheme = "comgooglemaps"
+      components.host = ""
+      components.percentEncodedQueryItems = encodedQueryItems([
+        ("daddr", "\(format(point.latitude)),\(format(point.longitude))"),
+        ("directionsmode", "walking"),
+      ])
+      return components.url
     }
   }
 
@@ -138,6 +160,33 @@ enum ExternalNavigation {
     UIApplication.shared.open(url, options: [:]) { success in
       Task { @MainActor in completion(success) }
     }
+  }
+
+  private static func encodedQueryItems(_ pairs: [(String, String)]) -> [URLQueryItem]? {
+    var items: [URLQueryItem] = []
+    items.reserveCapacity(pairs.count)
+    for (key, value) in pairs {
+      guard let encodedKey = key.addingPercentEncoding(withAllowedCharacters: queryValueAllowed),
+        let encodedValue = value.addingPercentEncoding(withAllowedCharacters: queryValueAllowed)
+      else { return nil }
+      items.append(URLQueryItem(name: encodedKey, value: encodedValue))
+    }
+    return items
+  }
+
+  private static func sanitizeTitle(_ title: String) -> String {
+    let stripped = title.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+    return String(String.UnicodeScalarView(stripped))
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private static func sanitizeBaiduTitle(_ title: String) -> String {
+    let replaced = title.map { ch -> Character in
+      ch == "|" || ch == ":" ? " " : ch
+    }
+    return String(replaced)
+      .split(whereSeparator: \.isWhitespace)
+      .joined(separator: " ")
   }
 
   private static func format(_ value: Double) -> String {

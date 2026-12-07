@@ -381,7 +381,11 @@ private struct AccountSubmissionsView: View {
     List {
       if store.libraryLoading && store.submissions.isEmpty {
         ProgressView()
-      } else if store.submissions.isEmpty {
+      }
+      if let message = store.libraryMessage {
+        Text(message)
+        Button("Try again") { store.reloadLibrary() }
+      } else if !store.libraryLoading && store.submissions.isEmpty {
         Text("No submissions yet.").foregroundStyle(.secondary)
       }
       ForEach(store.submissions) { submission in

@@ -31,9 +31,11 @@ struct MapScreen: View {
   @State private var screenCenter: GeoPoint?
   @State private var contributionIntent: ContributionIntent?
   @State private var queuedContribution: ContributionIntent?
+  @State private var queuedLink: PlaceLink?
   @State private var chooseLocationAfterDismiss = false
   @State private var contributionError: String?
   @State private var modal: MapModal?
+  @State private var filterBarHeight: CGFloat = 0
   @State private var pendingBookmark: Int64?
   @State private var bookmarkIntent = UUID()
   @State private var showsAccountError = false
@@ -163,17 +165,28 @@ struct MapScreen: View {
           onUnresolvedCoordinate: coordinateUnavailable,
           onViewport: { store.viewportChanged($0) },
           onSelect: { if !selectingLocation { selectPlace($0) } },
+          onSelectCluster: { places in
+            guard !selectingLocation, !places.isEmpty else { return }
+            isSearchFocused = false
+            modal = .cluster(places)
+          },
           onScreenCenter: { screenCenter = $0 }
         )
         .accessibilityIdentifier("map.canvas")
         .accessibilityHidden(!adaptive.usesSidebar && detent == .expanded && !selectingLocation)
 
         let filtersVisible =
-          !selectingLocation && (adaptive.usesSidebar || (detent != .expanded && !isSearchFocused))
+          !selectingLocation
+          && (adaptive.usesSidebar
+            || (detent != .expanded && !isSearchFocused && panelTop > layout.topInset + 90))
         let filterLeading =
           adaptive.usesSidebar
           ? adaptive.leadingOcclusion(contentVisible: sidebarContentVisible)
           : 0
+        let toolsOverlapTop =
+          adaptive.usesSidebar
+          || (toolsVisible
+            && panelTop - (selectedPlace == nil ? 240 : 210) < layout.topInset + 64)
         if filtersVisible {
           MapFilterBar(
             selectedCategories: store.selectedCategories,
@@ -182,7 +195,11 @@ struct MapScreen: View {
             onToggleOpenNow: { store.toggleOpenNow() },
             onClear: { store.clearFilters() }
           )
-          .frame(width: max(0, layout.viewport.width - filterLeading - (adaptive.usesSidebar ? 72 : 0)))
+          .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { filterBarHeight = $0 }
+          .frame(
+            width: max(0, layout.viewport.width - filterLeading - (toolsOverlapTop ? 72 : 0)),
+            alignment: .leading
+          )
           .offset(x: filterLeading, y: max(layout.topInset, 8) + 6)
         }
 
@@ -311,6 +328,25 @@ struct MapScreen: View {
           .padding(.bottom, max(layout.bottomInset, 16))
           .frame(width: layout.viewport.width, height: layout.viewport.height)
         }
+
+        if let failure = placeFailure, dismissedPlaceFailure != failure {
+          let noticeLeading = adaptive.usesSidebar && !selectingLocation ? filterLeading : 0
+          let noticeTrailing: CGFloat = adaptive.usesSidebar && !selectingLocation ? 72 : 0
+          let noticeY =
+            max(layout.topInset, 8) + 6
+            + (filtersVisible ? max(filterBarHeight, 52) + 6 : 0)
+          HStack(alignment: .top, spacing: 11) {
+            Text(failure.message).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+            Button("Close", systemImage: "xmark") { dismissedPlaceFailure = failure }.labelStyle(
+              .iconOnly)
+          }
+          .padding(16)
+          .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+          .padding(.horizontal, adaptive.usesSidebar ? 12 : 22)
+          .frame(width: max(0, layout.viewport.width - noticeLeading - noticeTrailing))
+          .offset(x: noticeLeading, y: noticeY)
+          .accessibilityIdentifier("places.error-notice")
+        }
       }
       .frame(width: layout.viewport.width, height: layout.viewport.height)
       .offset(y: -geometry.safeAreaInsets.top)
@@ -401,6 +437,9 @@ struct MapScreen: View {
           if let intent = queuedContribution {
             queuedContribution = nil
             beginContribution(intent)
+          } else if let link = queuedLink {
+            queuedLink = nil
+            modal = .link(link)
           } else if chooseLocationAfterDismiss {
             chooseLocationAfterDismiss = false
             enterLocationSelection(
@@ -410,6 +449,11 @@ struct MapScreen: View {
       ) { item in
         switch item {
         case .share(let place): PlaceShareSheet(place: place)
+        case .cluster(let places):
+          ClusterPlacesSheet(places: places, language: preferences.language) { chosen in
+            modal = nil
+            selectPlace(chosen)
+          }
         case .settingsHome: SettingsHomeSheet(preferences: preferences)
         case .settings(let destination):
           SettingsSheet(preferences: preferences, destination: destination)
@@ -446,17 +490,6 @@ struct MapScreen: View {
             chooseLocationAfterDismiss = true
             modal = nil
           }
-        }
-      }
-      .overlay(alignment: .top) {
-        if let failure = placeFailure, dismissedPlaceFailure != failure {
-          HStack(alignment: .top, spacing: 11) {
-            Text(failure.message).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
-            Button("Close", systemImage: "xmark") { dismissedPlaceFailure = failure }.labelStyle(
-              .iconOnly)
-          }.padding(16).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
-            .padding(.horizontal, 22).padding(.top, 8).accessibilityIdentifier(
-              "places.error-notice")
         }
       }
       .onChange(of: placeFailure) { _, _ in dismissedPlaceFailure = nil }
@@ -510,6 +543,9 @@ struct MapScreen: View {
         requestStartupLocation()
         if !store.isPreview {
           account.onMarkerDeleted = { [store] id in
+            if store.selectedPlace?.id == String(id) {
+              store.closeDetail()
+            }
             store.removeUnavailable(id)
           }
           mapCoordinates.resolveIfNeeded()
@@ -563,6 +599,7 @@ struct MapScreen: View {
           locationDraftID = nil
           pickedLocation = nil
           chooseLocationAfterDismiss = false
+          queuedLink = nil
           if case .contribution = modal { modal = nil }
         }
       }
@@ -573,6 +610,7 @@ struct MapScreen: View {
           pickedLocation = nil
           chooseLocationAfterDismiss = false
           queuedContribution = nil
+          queuedLink = nil
           if case .contribution = modal { modal = nil }
           if case .link = modal { modal = nil }
         }
@@ -846,8 +884,10 @@ struct MapScreen: View {
           Task {
             let deleted = await account.deleteMarker(id)
             if deleted {
-              store.closeDetail()
-              movePanel(to: .collapsed)
+              if self.selectedPlace?.id == String(id) || self.selectedPlace == nil {
+                store.closeDetail()
+                movePanel(to: .collapsed)
+              }
             } else {
               showsAccountError = account.message != nil
             }
@@ -1171,7 +1211,11 @@ struct MapScreen: View {
       return
     }
     if let url = PlaceLink.url(id: markerID), let link = PlaceLink(url: url) {
-      modal = .link(link)
+      if modal != nil {
+        queuedLink = link
+      } else {
+        modal = .link(link)
+      }
     }
   }
 
@@ -1357,9 +1401,40 @@ private enum ContributionIntent {
   case edit(Int64)
 }
 
+private struct ClusterPlacesSheet: View {
+  let places: [PlacePresentation]
+  let language: AppLanguage
+  let onSelect: (PlacePresentation) -> Void
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    NavigationStack {
+      List(places) { place in
+        PlaceRow(place: place) {
+          onSelect(place)
+        }
+        .listRowInsets(EdgeInsets())
+      }
+      .listStyle(.plain)
+      .navigationTitle(
+        String(format: String(appLocalized: "%lld places", language: language), Int64(places.count))
+      )
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Close") { dismiss() }
+        }
+      }
+    }
+    .presentationDetents([.medium, .large])
+    .presentationDragIndicator(.visible)
+  }
+}
+
 private enum MapModal: Identifiable {
   case account(AccountDestination)
   case share(PlacePresentation)
+  case cluster([PlacePresentation])
   case contribution(editID: Int64? = nil)
   case settings(SettingsDestination)
   case settingsHome
@@ -1369,6 +1444,7 @@ private enum MapModal: Identifiable {
     switch self {
     case .account: "account"
     case .share(let place): "share-\(place.id)"
+    case .cluster(let places): "cluster-\(places.map(\.id).joined(separator: "-"))"
     case .contribution(let id): "contribution-\(id.map(String.init) ?? "new")"
     case .settingsHome: "settings-home"
     case .settings(let destination): "settings-\(destination.rawValue)"

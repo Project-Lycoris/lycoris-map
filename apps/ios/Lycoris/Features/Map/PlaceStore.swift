@@ -203,7 +203,7 @@ final class PlaceStore {
           return
         }
         let reason = self.failureReason(error)
-        if (reason == .network || reason == .timeout), self.viewportMarkers.isEmpty,
+        if (reason == .network || reason == .timeout),
           let cache, let origin
         {
           let cached = await cache.loadPublicMarkers(

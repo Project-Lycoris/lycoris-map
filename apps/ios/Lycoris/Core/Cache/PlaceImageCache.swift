@@ -66,16 +66,21 @@ actor PlaceImageCache {
       guard let fallbackURL, fallbackURL != url else { throw error }
       let fallbackKey = cacheKey(for: fallbackURL)
       if let hit = memory.object(forKey: fallbackKey as NSString) {
+        storeMemory(hit, forKey: key)
         return hit
       }
-      if let diskImage = readDisk(forKey: fallbackKey) {
+      if let diskData = readDiskData(forKey: fallbackKey), let diskImage = UIImage(data: diskData) {
         storeMemory(diskImage, forKey: fallbackKey)
+        storeMemory(diskImage, forKey: key)
+        writeDisk(diskData, forKey: key)
         return diskImage
       }
       let data = try await fetchImageData(from: fallbackURL)
       guard let image = UIImage(data: data) else { throw PlaceFailure.invalidResponse }
       storeMemory(image, forKey: fallbackKey)
+      storeMemory(image, forKey: key)
       writeDisk(data, forKey: fallbackKey)
+      writeDisk(data, forKey: key)
       return image
     }
   }
@@ -103,11 +108,16 @@ actor PlaceImageCache {
     directory.appendingPathComponent("\(key).img")
   }
 
-  private func readDisk(forKey key: String) -> UIImage? {
+  private func readDiskData(forKey key: String) -> Data? {
     let url = diskURL(forKey: key)
-    guard let data = try? Data(contentsOf: url), let image = UIImage(data: data) else { return nil }
+    guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
     try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
-    return image
+    return data
+  }
+
+  private func readDisk(forKey key: String) -> UIImage? {
+    guard let data = readDiskData(forKey: key) else { return nil }
+    return UIImage(data: data)
   }
 
   private func writeDisk(_ data: Data, forKey key: String) {

@@ -259,6 +259,7 @@ fun LycorisRoot(model: HomeViewModel) {
                                         },
                                         onEdit = { model.edit(place) },
                                         canDelete = isOwner,
+                                        deleteBusy = account.busy,
                                         onDelete = { model.deletePlace(place.id) },
                                     )
                                 }
@@ -301,7 +302,9 @@ fun LycorisRoot(model: HomeViewModel) {
                         SecondaryPage.SUBMISSIONS -> submissionItems(
                             submissions = account.submissions,
                             loading = account.submissionsLoading,
-                            chinese = zh,
+                            failure = account.failure,
+                            language = preferences.language,
+                            onRetry = model::mySubmissions,
                             onOpenMarker = model::detail,
                         )
                         SecondaryPage.CONTRIBUTION -> item(key = "contribution-content", contentType = "form") {
@@ -388,14 +391,25 @@ fun LycorisRoot(model: HomeViewModel) {
 private fun LazyListScope.submissionItems(
     submissions: List<Submission>,
     loading: Boolean,
-    chinese: Boolean,
+    failure: com.lycoris.maps.core.network.ApiFailure?,
+    language: Language,
+    onRetry: () -> Unit,
     onOpenMarker: (Long) -> Unit,
 ) {
+    val chinese = language == Language.ZH
     if (loading && submissions.isEmpty()) {
         item(key = "submissions-loading") {
             LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 30.dp))
         }
-    } else if (submissions.isEmpty()) {
+    }
+    if (failure != null) {
+        item(key = "submissions-failure") {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 30.dp)) {
+                Text(failure.displayMessage(language), style = MaterialTheme.typography.bodyMedium)
+                TextButton(onRetry) { Text(lycorisString(R.string.action_retry, chinese)) }
+            }
+        }
+    } else if (!loading && submissions.isEmpty()) {
         item(key = "submissions-empty") {
             Text(
                 lycorisString(R.string.submissions_empty, chinese),

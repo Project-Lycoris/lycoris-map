@@ -82,7 +82,16 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
                     firstReady = false
                     val identity = account.epoch to user
                     if (identity == observedIdentity) return@collect
+                    val priorIdentity = observedIdentity
                     observedIdentity = identity
+                    if (priorIdentity != null) {
+                        saved["pickingLocation"] = false
+                        saved["repickDraftId"] = null
+                        saved["draftId"] = null
+                        if (user == null && page.value in setOf(SecondaryPage.CREATED, SecondaryPage.SUBMISSIONS, SecondaryPage.CONTRIBUTION)) {
+                            saved["page"] = null
+                        }
+                    }
                     if (user != null) viewModelScope.launch { accounts.refreshFavorites(preferences.value.language) }
                     val current = page.value
                     val returning = saved.get<SecondaryPage>("returnPage")
@@ -162,20 +171,20 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
 
     fun selectSection(value: MainSection) {
         beginNavigation()
-        abandonPendingAccountAction(); saved["page"] = null; saved["pickingLocation"] = false
+        abandonPendingAccountAction(); saved["page"] = null; saved["pickingLocation"] = false; saved["repickDraftId"] = null
         places.closeDetail(); saved["section"] = value
         if (value == MainSection.BOOKMARKS && accounts.state.value.user != null) viewModelScope.launch { accounts.refreshFavorites(preferences.value.language) }
     }
     fun setQuery(value: String) {
-        beginNavigation(); saved["pickingLocation"] = false
+        beginNavigation(); saved["pickingLocation"] = false; saved["repickDraftId"] = null
         saved["query"] = value
         if (value.isNotBlank()) { leaveAccountForNavigation(); saved["page"] = SecondaryPage.SEARCH; places.search(value, preferences.value.language) }
         else if (page.value == SecondaryPage.SEARCH) closeSecondary()
     }
-    fun search() { beginNavigation(); leaveAccountForNavigation(); saved["pickingLocation"] = false; saved["page"] = SecondaryPage.SEARCH; places.search(query.value, preferences.value.language, 0) }
+    fun search() { beginNavigation(); leaveAccountForNavigation(); saved["pickingLocation"] = false; saved["repickDraftId"] = null; saved["page"] = SecondaryPage.SEARCH; places.search(query.value, preferences.value.language, 0) }
     fun nearby(key: String?, latitude: Double? = null, longitude: Double? = null) {
         beginNavigation()
-        leaveAccountForNavigation(); saved["pickingLocation"] = false
+        leaveAccountForNavigation(); saved["pickingLocation"] = false; saved["repickDraftId"] = null
         val category = key?.let(PlaceCategory::fromWire) ?: nearbyCategory.value
         val lat = latitude ?: if (page.value == SecondaryPage.NEARBY) saved.get<Double>("nearbyLat") ?: camera.latitude else camera.latitude
         val lng = longitude ?: if (page.value == SecondaryPage.NEARBY) saved.get<Double>("nearbyLng") ?: camera.longitude else camera.longitude
@@ -185,11 +194,11 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
     }
     fun detail(id: Long) {
         retryUnverifiedSession()
-        beginNavigation(); leaveAccountForNavigation(); saved["pickingLocation"] = false; saved["allowInitialCenter"] = false; saved["page"] = SecondaryPage.DETAIL; saved["markerId"] = id; places.loadDetail(id, preferences.value.language)
+        beginNavigation(); leaveAccountForNavigation(); saved["pickingLocation"] = false; saved["repickDraftId"] = null; saved["allowInitialCenter"] = false; saved["page"] = SecondaryPage.DETAIL; saved["markerId"] = id; places.loadDetail(id, preferences.value.language)
     }
     fun account() {
         retryUnverifiedSession()
-        beginNavigation(); saved["pickingLocation"] = false
+        beginNavigation(); saved["pickingLocation"] = false; saved["repickDraftId"] = null
         if (page.value != SecondaryPage.ACCOUNT) saved["returnPage"] = page.value
         saved["page"] = SecondaryPage.ACCOUNT
     }
@@ -204,11 +213,16 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
         else { saved["repickDraftId"] = null; saved["page"] = null; saved["pickingLocation"] = true }
     }
     fun repickLocation(id: String) {
-        beginNavigation()
+        val navigation = beginNavigation()
         leaveAccountForNavigation(); saved["allowInitialCenter"] = false
-        saved["repickDraftId"] = id
-        saved["page"] = null
-        saved["pickingLocation"] = true
+        action {
+            container.contributions.flushFields(id)
+            if (navigationGeneration == navigation) {
+                saved["repickDraftId"] = id
+                saved["page"] = null
+                saved["pickingLocation"] = true
+            }
+        }
     }
     fun cancelPicking() {
         beginNavigation()

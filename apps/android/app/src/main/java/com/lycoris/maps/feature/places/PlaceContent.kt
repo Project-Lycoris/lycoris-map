@@ -30,10 +30,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -167,12 +172,15 @@ fun PlaceDetailContent(
     onShare: () -> Unit,
     onEdit: () -> Unit,
     canDelete: Boolean = false,
+    deleteBusy: Boolean = false,
     onDelete: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     var copiedCoordinates by remember(place.id) { mutableStateOf(false) }
     var confirmDelete by remember(place.id) { mutableStateOf(false) }
+    var deleteRequested by remember(place.id) { mutableStateOf(false) }
     var lightboxPlace by remember(place.id) { mutableStateOf<Marker?>(null) }
+    LaunchedEffect(deleteBusy) { if (!deleteBusy) deleteRequested = false }
 
     LaunchedEffect(copiedCoordinates) {
         if (copiedCoordinates) {
@@ -221,12 +229,12 @@ fun PlaceDetailContent(
             )
         }
         Row(
-            Modifier.clip(RoundedCornerShape(12.dp)).clickable(role = Role.Button) {
+            Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp)).clickable(role = Role.Button) {
                 val coords = String.format(Locale.ROOT, "%.6f, %.6f", place.lat, place.lng)
                 context.getSystemService(ClipboardManager::class.java)
                     ?.setPrimaryClip(ClipData.newPlainText("coordinates", coords))
                 copiedCoordinates = true
-            }.padding(vertical = 4.dp, horizontal = 2.dp),
+            }.padding(vertical = 8.dp, horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -239,6 +247,7 @@ fun PlaceDetailContent(
             Text(
                 if (copiedCoordinates) lycorisString(R.string.coordinates_copied, chinese)
                 else String.format(Locale.ROOT, "%.5f, %.5f", place.lat, place.lng),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -272,7 +281,8 @@ fun PlaceDetailContent(
         if (canDelete && onDelete != null) {
             OutlinedButton(
                 onClick = { confirmDelete = true },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                enabled = !deleteBusy && !deleteRequested,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 shape = RoundedCornerShape(22.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
             ) {
@@ -289,7 +299,10 @@ fun PlaceDetailContent(
             title = { Text(lycorisString(R.string.confirm_delete_place_title, chinese)) },
             text = { Text(lycorisString(R.string.confirm_delete_place_body, chinese)) },
             confirmButton = {
-                TextButton(onClick = { confirmDelete = false; onDelete() }) {
+                TextButton(
+                    onClick = { confirmDelete = false; deleteRequested = true; onDelete() },
+                    enabled = !deleteBusy && !deleteRequested,
+                ) {
                     Text(lycorisString(R.string.action_delete_place, chinese), color = MaterialTheme.colorScheme.error)
                 }
             },
@@ -320,17 +333,28 @@ private fun PhotoLightboxDialog(
 ) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         Box(
             Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.94f))
+                .onSizeChanged { containerSize = it }
                 .pointerInput(Unit) {
                     detectTransformGestures { _, pan, zoom, _ ->
                         val next = (scale * zoom).coerceIn(1f, 4f)
                         scale = next
-                        offset = if (next > 1f) offset + pan else Offset.Zero
+                        if (next > 1f && containerSize.width > 0 && containerSize.height > 0) {
+                            val maxX = containerSize.width * (next - 1f) / 2f
+                            val maxY = containerSize.height * (next - 1f) / 2f
+                            offset = Offset(
+                                (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                (offset.y + pan.y).coerceIn(-maxY, maxY),
+                            )
+                        } else {
+                            offset = Offset.Zero
+                        }
                     }
                 }
                 .pointerInput(Unit) {
@@ -357,12 +381,17 @@ private fun PhotoLightboxDialog(
                 detail = true,
                 chinese = chinese,
                 contentScale = ContentScale.Fit,
+                backgroundColor = Color.Transparent,
+                errorTextColor = Color.White,
             )
-            IconButton(
-                onClick = onDismiss,
+            Surface(
                 modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(12.dp),
+                shape = androidx.compose.foundation.shape.CircleShape,
+                color = Color.Black.copy(alpha = 0.55f),
             ) {
-                Icon(Icons.Rounded.Close, lycorisString(R.string.action_close, chinese), tint = Color.White)
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, lycorisString(R.string.action_close, chinese), tint = Color.White)
+                }
             }
         }
     }
@@ -396,6 +425,8 @@ fun PlacePhoto(
     detail: Boolean,
     chinese: Boolean,
     contentScale: ContentScale = ContentScale.Crop,
+    backgroundColor: Color = MaterialTheme.colorScheme.secondaryContainer,
+    errorTextColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
 ) {
     val context = LocalContext.current
     val resource = clients.resolveImage(place.markImage, if (detail) ImageVariant.DETAIL else ImageVariant.THUMB, place.publiclyVisible) ?: return
@@ -411,10 +442,10 @@ fun PlacePhoto(
             .diskCachePolicy(if (private) CachePolicy.DISABLED else CachePolicy.ENABLED).build(),
         imageLoader = loader,
         contentDescription = description,
-        modifier = modifier.background(MaterialTheme.colorScheme.secondaryContainer),
+        modifier = modifier.background(backgroundColor),
         contentScale = contentScale,
         loading = { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp) } },
-        error = { Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) { Text(unavailableText, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) } },
+        error = { Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) { Text(unavailableText, color = errorTextColor, style = MaterialTheme.typography.bodySmall) } },
     )
 }
 

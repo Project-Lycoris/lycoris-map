@@ -10,11 +10,14 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.Transaction
 import com.lycoris.maps.core.model.GeoBounds
 import com.lycoris.maps.core.model.Language
 import com.lycoris.maps.core.model.Marker
 import com.lycoris.maps.core.network.LycorisJson
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -31,12 +34,15 @@ interface OfflineReadCache {
     suspend fun removePublicMarker(origin: String, id: Long)
 
     fun privateGeneration(): Long
-    /** Synchronously rotates the private generation so prior in-flight writes are rejected immediately. */
-    fun advancePrivateGeneration(): Long
+    /**
+     * Synchronously invalidates prior-process rows and all current-process rows <= returned value,
+     * so concurrent in-flight writes from an older session cannot land after logout/account switch.
+     */
+    fun beginPrivateInvalidation(): Long
     suspend fun saveFavorites(origin: String, ownerPublicId: String, language: Language, markers: List<Marker>, generation: Long)
     suspend fun loadFavorites(origin: String, ownerPublicId: String, language: Language): List<Marker>
     suspend fun removeFavorite(origin: String, ownerPublicId: String, id: Long)
-    /** Deletes all private cache rows belonging to generations <= [upToGeneration]. */
+    suspend fun pruneOtherOwners(origin: String, activeOwnerPublicId: String)
     suspend fun clearPrivateUpTo(upToGeneration: Long)
     suspend fun clearAllPrivate()
 }
@@ -62,7 +68,10 @@ data class CachedPublicPlaceEntity(
 @Entity(
     tableName = "cached_favorite_places",
     primaryKeys = ["origin", "ownerPublicId", "language", "markerId"],
-    indices = [Index(value = ["origin", "ownerPublicId", "language"]), Index(value = ["cacheGeneration"])],
+    indices = [
+        Index(value = ["origin", "ownerPublicId", "language"]),
+        Index(value = ["cacheInstance", "cacheGeneration"]),
+    ],
 )
 data class CachedFavoritePlaceEntity(
     val origin: String,
@@ -70,6 +79,7 @@ data class CachedFavoritePlaceEntity(
     val language: String,
     val markerId: Long,
     val sortOrder: Int,
+    val cacheInstance: String,
     val cacheGeneration: Long,
     val payload: String,
     val savedAt: Long,
@@ -111,14 +121,23 @@ interface OfflineCacheDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertFavorites(items: List<CachedFavoritePlaceEntity>)
 
+    @Transaction
+    suspend fun replaceFavorites(origin: String, owner: String, language: String, items: List<CachedFavoritePlaceEntity>) {
+        deleteFavoritesForScope(origin, owner, language)
+        if (items.isNotEmpty()) upsertFavorites(items)
+    }
+
     @Query("SELECT * FROM cached_favorite_places WHERE origin = :origin AND ownerPublicId = :owner AND language = :language ORDER BY sortOrder ASC")
     suspend fun queryFavorites(origin: String, owner: String, language: String): List<CachedFavoritePlaceEntity>
 
     @Query("DELETE FROM cached_favorite_places WHERE origin = :origin AND ownerPublicId = :owner AND markerId = :id")
     suspend fun deleteFavorite(origin: String, owner: String, id: Long)
 
-    @Query("DELETE FROM cached_favorite_places WHERE cacheGeneration <= :upToGeneration")
-    suspend fun deleteFavoritesUpTo(upToGeneration: Long)
+    @Query("DELETE FROM cached_favorite_places WHERE origin = :origin AND ownerPublicId != :activeOwner")
+    suspend fun deleteOtherOwners(origin: String, activeOwner: String)
+
+    @Query("DELETE FROM cached_favorite_places WHERE cacheInstance != :instanceId OR cacheGeneration <= :upToGeneration")
+    suspend fun deleteFavoritesInvalidated(instanceId: String, upToGeneration: Long)
 
     @Query("DELETE FROM cached_favorite_places")
     suspend fun clearAllFavorites()
@@ -126,7 +145,7 @@ interface OfflineCacheDao {
 
 @Database(
     entities = [CachedPublicPlaceEntity::class, CachedFavoritePlaceEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class OfflineCacheDatabase : RoomDatabase() {
@@ -144,8 +163,11 @@ abstract class OfflineCacheDatabase : RoomDatabase() {
 class RoomOfflineReadCache(
     private val dao: OfflineCacheDao,
     private val maxPublicPerScope: Int = 500,
+    private val instanceId: String = UUID.randomUUID().toString(),
 ) : OfflineReadCache {
     private val privateGen = AtomicLong(0L)
+    private val invalidatedPriorInstances = AtomicBoolean(false)
+    private val invalidatedUpTo = AtomicLong(-1L)
     private val privateGate = Mutex()
 
     override suspend fun savePublicMarkers(origin: String, language: Language, markers: List<Marker>) {
@@ -196,7 +218,12 @@ class RoomOfflineReadCache(
 
     override fun privateGeneration(): Long = privateGen.get()
 
-    override fun advancePrivateGeneration(): Long = privateGen.incrementAndGet()
+    override fun beginPrivateInvalidation(): Long {
+        invalidatedPriorInstances.set(true)
+        val upTo = privateGen.getAndIncrement()
+        invalidatedUpTo.accumulateAndGet(upTo, ::maxOf)
+        return upTo
+    }
 
     override suspend fun saveFavorites(
         origin: String,
@@ -207,24 +234,23 @@ class RoomOfflineReadCache(
     ) {
         if (origin.isBlank() || ownerPublicId.isBlank()) return
         privateGate.withLock {
-            if (privateGen.get() != generation) return
+            if (privateGen.get() != generation || generation <= invalidatedUpTo.get()) return
             val now = System.currentTimeMillis()
             runCatching {
-                dao.deleteFavoritesForScope(origin, ownerPublicId, language.tag)
-                if (markers.isNotEmpty()) {
-                    dao.upsertFavorites(markers.mapIndexed { index, marker ->
-                        CachedFavoritePlaceEntity(
-                            origin = origin,
-                            ownerPublicId = ownerPublicId,
-                            language = language.tag,
-                            markerId = marker.id,
-                            sortOrder = index,
-                            cacheGeneration = generation,
-                            payload = LycorisJson.encodeToString(marker),
-                            savedAt = now,
-                        )
-                    })
+                val items = markers.mapIndexed { index, marker ->
+                    CachedFavoritePlaceEntity(
+                        origin = origin,
+                        ownerPublicId = ownerPublicId,
+                        language = language.tag,
+                        markerId = marker.id,
+                        sortOrder = index,
+                        cacheInstance = instanceId,
+                        cacheGeneration = generation,
+                        payload = LycorisJson.encodeToString(marker),
+                        savedAt = now,
+                    )
                 }
+                dao.replaceFavorites(origin, ownerPublicId, language.tag, items)
             }
         }
     }
@@ -233,9 +259,13 @@ class RoomOfflineReadCache(
         if (origin.isBlank() || ownerPublicId.isBlank()) return emptyList()
         return privateGate.withLock {
             runCatching {
-                val activeGen = privateGen.get()
+                val priorInvalidated = invalidatedPriorInstances.get()
+                val cutoff = invalidatedUpTo.get()
                 dao.queryFavorites(origin, ownerPublicId, language.tag)
-                    .filter { it.cacheGeneration == activeGen }
+                    .filter { row ->
+                        if (row.cacheInstance == instanceId) row.cacheGeneration > cutoff
+                        else !priorInvalidated
+                    }
                     .mapNotNull { decodeMarker(it.payload) }
                     .filter { it.hasValidLocation && !it.deactivated }
                     .distinctBy { it.id }
@@ -250,16 +280,23 @@ class RoomOfflineReadCache(
         }
     }
 
+    override suspend fun pruneOtherOwners(origin: String, activeOwnerPublicId: String) {
+        if (origin.isBlank() || activeOwnerPublicId.isBlank()) return
+        privateGate.withLock {
+            runCatching { dao.deleteOtherOwners(origin, activeOwnerPublicId) }
+        }
+    }
+
     override suspend fun clearPrivateUpTo(upToGeneration: Long) {
         privateGate.withLock {
-            runCatching { dao.deleteFavoritesUpTo(upToGeneration) }
+            runCatching { dao.deleteFavoritesInvalidated(instanceId, upToGeneration) }
         }
     }
 
     override suspend fun clearAllPrivate() {
-        privateGen.incrementAndGet()
+        val upTo = beginPrivateInvalidation()
         privateGate.withLock {
-            runCatching { dao.clearAllFavorites() }
+            runCatching { dao.deleteFavoritesInvalidated(instanceId, upTo) }
         }
     }
 
