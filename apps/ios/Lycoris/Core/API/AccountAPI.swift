@@ -29,6 +29,7 @@ struct AccountFailure: Error, Equatable, Sendable {
     case 40022: return String(appLocalized: "Enter a valid email address.")
     case 42931: return String(appLocalized: "Too many incorrect codes. Try again in one hour.")
     case 42932: return String(appLocalized: "Please wait before requesting another code.")
+    case 42933: return String(appLocalized: "Too many sign-in attempts. Try again later.")
     case 50321:
       return String(appLocalized: "Email verification is temporarily unavailable. Try again later.")
     default: break
@@ -132,17 +133,25 @@ struct AccountAPI: AccountServing {
       try cookieVault?.save(from: storage)
     }
     guard (200..<300).contains(response.statusCode) else {
+      let decoded = try? JSONDecoder().decode(ServiceErrorBody.self, from: data)
+      let headerRetry = response.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
       throw AccountFailure(
         status: response.statusCode,
-        code: (try? JSONDecoder().decode(ServiceCode.self, from: data))?.code,
+        code: decoded?.code,
         requestID: response.value(forHTTPHeaderField: "X-Request-ID"),
-        retryAfterSeconds: response.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init))
+        retryAfterSeconds: headerRetry ?? decoded?.data?.retryAfterSeconds)
     }
     return data
   }
 }
 
-private struct ServiceCode: Decodable { let code: Int }
+private struct ServiceErrorBody: Decodable {
+  let code: Int?
+  let data: RetryAfterData?
+}
+private struct RetryAfterData: Decodable {
+  let retryAfterSeconds: Int?
+}
 private struct AccountEnvelope: Decodable {
   let code: Int
   let data: AccountUser?
@@ -165,6 +174,22 @@ extension AccountServing {
     else { throw AccountFailure(status: 502) }
     var seen = Set<Int64>()
     return markers.filter { seen.insert($0.id).inserted }
+  }
+
+  /// Contributor's own submissions (markers, edits, images). Returns `nil` when the
+  /// server returns 404 (endpoint not shipped yet).
+  func submissions(language: String) async throws -> [Submission]? {
+    do {
+      let data = try await send(
+        AccountRequest(path: "api/markers/me/submissions", query: ["lang": language]))
+      guard let items = try? JSONDecoder().decode([Submission].self, from: data) else {
+        throw AccountFailure(status: 502)
+      }
+      var seen = Set<String>()
+      return items.filter { seen.insert($0.id).inserted }
+    } catch let failure as AccountFailure where failure.status == 404 {
+      return nil
+    }
   }
 }
 

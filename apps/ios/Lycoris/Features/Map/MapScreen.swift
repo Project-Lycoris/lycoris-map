@@ -21,7 +21,7 @@ struct MapScreen: View {
   @State private var connectivity = ConnectivityMonitor()
   @State private var mapCoordinates: MapCoordinateResolver
   @State private var showsCoordinateError = false
-  @State private var account = AccountStore()
+  @State private var account: AccountStore
   @State private var contribution = ContributionStore()
   @State private var measuredDetail: (id: String, height: CGFloat)?
   @State private var selectingLocation = false
@@ -44,6 +44,7 @@ struct MapScreen: View {
   @State private var metadataNow = Date()
   @State private var showsLocationError = false
   @State private var showsNavigationError = false
+  @State private var pendingNavigation: PendingNavigation?
   private var selectedPlace: PlacePresentation? {
     account.selectedMarker.map { store.presentation($0) } ?? store.selectedPlace
   }
@@ -54,13 +55,14 @@ struct MapScreen: View {
     return nil
   }
   private var mapPlaces: [PlacePresentation] {
+    let base = store.filteredMapPlaces(at: metadataNow, preserving: selectedPlace?.id)
     if account.detailState == .failed(.unavailable), let removed = account.selectedMarker {
-      return store.mapPlaces.filter { $0.id != String(removed.id) }
+      return base.filter { $0.id != String(removed.id) }
     }
     guard let selected = account.selectedMarker.map({ store.presentation($0) }) else {
-      return store.mapPlaces
+      return base
     }
-    return store.mapPlaces.filter { $0.id != selected.id } + [selected]
+    return base.filter { $0.id != selected.id } + [selected]
   }
   @State private var showsUnavailableAction = false
   private let bookmarks: [PlacePresentation]
@@ -81,7 +83,11 @@ struct MapScreen: View {
     initialPlace: PlacePresentation? = nil, isPreview: Bool = false
   ) {
     _detent = State(initialValue: initialDetent)
-    _store = State(initialValue: PlaceStore(isPreview: isPreview, initialPlace: initialPlace))
+    let cache: OfflinePlaceCache? = isPreview ? nil : .shared
+    _store = State(
+      initialValue: PlaceStore(
+        isPreview: isPreview, initialPlace: initialPlace, offlineCache: cache))
+    _account = State(initialValue: AccountStore(offlineCache: cache))
     #if LYCORIS_LOCAL_TESTS
       // Hermetic fixture runs have an explicit datum. Live provider calibration is
       // verified separately, not allowed to make fixture tests depend on Apple search.
@@ -148,7 +154,8 @@ struct MapScreen: View {
           rightInset: adaptive.usesSidebar ? 80 : 10,
           appearance: preferences.mapAppearance,
           coordinateSpace: mapCoordinates.space,
-          places: mapPlaces, language: preferences.language, focus: store.focus,
+          places: mapPlaces, selectedPlaceID: selectedPlace?.id,
+          language: preferences.language, focus: store.focus,
           showsUserLocation: showsUserLocation, isActive: isActive, animated: !reduceMotion,
           isSelectingLocation: selectingLocation, selectedLocation: pickedLocation,
           metadataNow: metadataNow,
@@ -160,6 +167,24 @@ struct MapScreen: View {
         )
         .accessibilityIdentifier("map.canvas")
         .accessibilityHidden(!adaptive.usesSidebar && detent == .expanded && !selectingLocation)
+
+        let filtersVisible =
+          !selectingLocation && (adaptive.usesSidebar || (detent != .expanded && !isSearchFocused))
+        let filterLeading =
+          adaptive.usesSidebar
+          ? adaptive.leadingOcclusion(contentVisible: sidebarContentVisible)
+          : 0
+        if filtersVisible {
+          MapFilterBar(
+            selectedCategories: store.selectedCategories,
+            openNowOnly: store.openNowOnly,
+            onToggleCategory: { store.toggleCategory($0) },
+            onToggleOpenNow: { store.toggleOpenNow() },
+            onClear: { store.clearFilters() }
+          )
+          .frame(width: max(0, layout.viewport.width - filterLeading - (adaptive.usesSidebar ? 72 : 0)))
+          .offset(x: filterLeading, y: max(layout.topInset, 8) + 6)
+        }
 
         MapTools(
           spacing: selectedPlace == nil ? 23 : 10,
@@ -261,11 +286,11 @@ struct MapScreen: View {
                 pickedLocation = nil
                 if contribution.draft?.editable == true { modal = .contribution() }
               }
-              .buttonStyle(.glass).controlSize(.large)
+              .lycorisGlassButtonStyle().controlSize(.large)
               .accessibilityIdentifier("contribution.cancel-location")
               Spacer()
               Button("Current location", systemImage: "location", action: locate)
-                .buttonStyle(.glass).controlSize(.large).labelStyle(.iconOnly)
+                .lycorisGlassButtonStyle().controlSize(.large).labelStyle(.iconOnly)
             }
             Spacer()
             VStack(spacing: 12) {
@@ -346,8 +371,26 @@ struct MapScreen: View {
             ? "You can browse the map without location access. To use your location, enable it in Settings and try again."
             : "Could not get your location. You can try again or browse around the map center.")
       }
-      .alert("Could not open Apple Maps", isPresented: $showsNavigationError) {
+      .alert("Could not open navigation app", isPresented: $showsNavigationError) {
         Button("OK", role: .cancel) {}
+      }
+      .confirmationDialog(
+        "Navigate with",
+        isPresented: Binding(
+          get: { pendingNavigation != nil },
+          set: { if !$0 { pendingNavigation = nil } }
+        ),
+        titleVisibility: .visible
+      ) {
+        if let nav = pendingNavigation {
+          ForEach(nav.apps) { app in
+            Button(app.title(language: preferences.language)) {
+              pendingNavigation = nil
+              launchNavigation(app, place: nav.place)
+            }
+          }
+          Button("Cancel", role: .cancel) { pendingNavigation = nil }
+        }
       }
       .sheet(
         item: $modal,
@@ -396,6 +439,7 @@ struct MapScreen: View {
                 contributionError = String(appLocalized: "Could not read the saved contribution.")
               }
             }, onAuthenticated: resumeAuthenticatedAction,
+            onOpenSubmission: openSubmissionMarker,
             onSelect: selectAccountPlace)
         case .contribution(let editID):
           ContributionSheet(store: contribution, editID: editID) {
@@ -465,6 +509,9 @@ struct MapScreen: View {
         applyPreferences()
         requestStartupLocation()
         if !store.isPreview {
+          account.onMarkerDeleted = { [store] id in
+            store.removeUnavailable(id)
+          }
           mapCoordinates.resolveIfNeeded()
           connectivity.start()
           contribution.connect(account)
@@ -768,6 +815,11 @@ struct MapScreen: View {
     -> some View
   {
     if let selectedPlace {
+      let selectedID = Int64(selectedPlace.id)
+      let isOwner =
+        account.user != nil
+        && (selectedPlace.userPublicId == account.user?.publicId
+          || selectedID.map { id in account.created.contains { $0.id == id } } == true)
       PlaceDetailView(
         place: selectedPlace, bottomInset: bottomInset,
         state: account.selectedMarker == nil ? store.detailState : account.detailState,
@@ -786,8 +838,22 @@ struct MapScreen: View {
           }
         },
         onNavigate: { navigate(selectedPlace) },
-        onEdit: { if let id = Int64(selectedPlace.id) { beginContribution(.edit(id)) } },
-        isBookmarked: Int64(selectedPlace.id).map(account.isBookmarked) ?? false,
+        onEdit: { if let id = selectedID { beginContribution(.edit(id)) } },
+        canDelete: isOwner && !store.isPreview,
+        deleteBusy: account.isBusy,
+        onDelete: {
+          guard let id = selectedID else { return }
+          Task {
+            let deleted = await account.deleteMarker(id)
+            if deleted {
+              store.closeDetail()
+              movePanel(to: .collapsed)
+            } else {
+              showsAccountError = account.message != nil
+            }
+          }
+        },
+        isBookmarked: selectedID.map(account.isBookmarked) ?? false,
         bookmarkBusy: account.isBusy || account.bookmarkStatusLoading,
         onBookmark: { bookmark(selectedPlace) },
         authenticatedPhoto: account.selectedMarker != nil,
@@ -1078,18 +1144,34 @@ struct MapScreen: View {
       return
     }
     guard let point = place.point else { return }
-    guard let coordinate = mapCoordinates.space.coordinate(for: point) else {
+    let apps = ExternalNavigation.installedApps(for: point, language: preferences.language)
+    if apps.count <= 1, let app = apps.first {
+      launchNavigation(app, place: place)
+    } else if !apps.isEmpty {
+      pendingNavigation = PendingNavigation(place: place, apps: apps)
+    }
+  }
+
+  private func launchNavigation(_ app: NavigationApp, place: PlacePresentation) {
+    guard let point = place.point else { return }
+    if app == .apple, mapCoordinates.space.coordinate(for: point) == nil {
       coordinateUnavailable()
       return
     }
-    let item = MKMapItem(
-      location: CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude),
-      address: nil)
-    item.name = place.title
-    if !item.openInMaps(launchOptions: [
-      MKLaunchOptionsDirectionsModeKey: MKLaunchOptionsDirectionsModeWalking
-    ]) {
-      showsNavigationError = true
+    ExternalNavigation.open(
+      app, destination: point, title: place.title, coordinateSpace: mapCoordinates.space
+    ) { opened in
+      if !opened { showsNavigationError = true }
+    }
+  }
+
+  private func openSubmissionMarker(_ markerID: Int64) {
+    if let existing = (account.created + account.bookmarks).first(where: { $0.id == markerID }) {
+      selectAccountPlace(existing)
+      return
+    }
+    if let url = PlaceLink.url(id: markerID), let link = PlaceLink(url: url) {
+      modal = .link(link)
     }
   }
 
@@ -1263,6 +1345,11 @@ struct MapScreen: View {
     voiceTask = nil
     voice.stop()
   }
+}
+
+private struct PendingNavigation {
+  let place: PlacePresentation
+  let apps: [NavigationApp]
 }
 
 private enum ContributionIntent {

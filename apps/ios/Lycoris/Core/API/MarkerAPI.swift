@@ -26,6 +26,10 @@ struct Marker: Codable, Equatable, Sendable {
   var photos: [MarkerPhoto]? = nil
   /// True when the server returned a category value unknown to this app version.
   var hasUnknownCategory: Bool? = nil
+  var createdAt: String? = nil
+  var updatedAt: String? = nil
+  var deactivated: Bool? = nil
+  var userPublicId: String? = nil
   var facilityCategories: [PlaceCategory] {
     let raw = categories.flatMap { $0.isEmpty ? nil : $0 } ?? [category]
     var seen = Set<PlaceCategory>()
@@ -47,6 +51,7 @@ extension Marker {
     case openTimeStart, openTimeEnd, markImage, contentLanguage
     case isPublic, reviewStatus, venueType, hoursTimezone
     case categories, openingHoursNote, photos, hasUnknownCategory
+    case createdAt, updatedAt, deactivated, userPublicId
   }
 
   init(from decoder: any Decoder) throws {
@@ -86,6 +91,55 @@ extension Marker {
     photos = try container.decodeIfPresent([MarkerPhoto].self, forKey: .photos)
     let storedUnknown = try container.decodeIfPresent(Bool.self, forKey: .hasUnknownCategory)
     hasUnknownCategory = (storedUnknown == true || unknown) ? true : nil
+    createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
+    updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
+    deactivated = try container.decodeIfPresent(Bool.self, forKey: .deactivated)
+    userPublicId = try container.decodeIfPresent(String.self, forKey: .userPublicId)
+  }
+}
+
+struct Submission: Codable, Equatable, Identifiable, Sendable {
+  let kind: String
+  let recordId: Int64
+  let markerId: Int64?
+  let markerTitle: String
+  let status: String
+  let reviewNote: String?
+  let createdAt: String
+  let reviewedAt: String?
+  let imageUrl: String?
+
+  var id: String { "\(kind)-\(recordId)" }
+
+  private enum CodingKeys: String, CodingKey {
+    case kind
+    case recordId = "id"
+    case markerId, markerTitle, status, reviewNote, createdAt, reviewedAt, imageUrl
+  }
+}
+
+enum SubmissionReason {
+  private static let knownShortcuts: Set<String> = [
+    "Information is inaccurate",
+    "Duplicate place",
+    "Wrong location",
+    "Inappropriate photo",
+    "Unrelated to accessibility or friendly facilities",
+    "Proposal is out of date; ask the contributor to resubmit from the latest content",
+  ]
+
+  /// Renders a stored rejection note: known English shortcut segments separated by ` · `
+  /// are translated for the viewer's language while custom free text stays untouched.
+  static func localized(_ note: String, language: AppLanguage = .current()) -> String {
+    note
+      .components(separatedBy: " · ")
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+      .map { segment in
+        guard knownShortcuts.contains(segment) else { return segment }
+        return String(appLocalized: String.LocalizationValue(segment), language: language)
+      }
+      .joined(separator: " · ")
   }
 }
 

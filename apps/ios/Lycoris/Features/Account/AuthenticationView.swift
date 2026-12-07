@@ -54,6 +54,10 @@ private struct CredentialForm: View {
       ? store.verificationLockedUntil : .distantPast
   }
   private var locked: Bool { verification && max(localLock, serverLock) > now }
+  private var loginLocked: Bool { !verification && store.loginLockedUntil > now }
+  private var loginLockSeconds: Int {
+    max(0, Int(ceil(store.loginLockedUntil.timeIntervalSince(now))))
+  }
   private var seconds: Int {
     max(
       0,
@@ -136,7 +140,11 @@ private struct CredentialForm: View {
           HStack {
             Spacer(minLength: 0)
             if unavailable { ProgressView() }
-            Text(resetting ? "Reset Password" : registering ? "Register" : "Login")
+            if loginLocked {
+              Text("Try again in \(loginLockSeconds)s")
+            } else {
+              Text(resetting ? "Reset Password" : registering ? "Register" : "Login")
+            }
             Spacer(minLength: 0)
           }
         }
@@ -207,7 +215,9 @@ private struct CredentialForm: View {
 
   private var canSubmit: Bool {
     let identity = username.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !identity.isEmpty || resetting, !password.isEmpty, !locked, !usernameRejected else {
+    guard !identity.isEmpty || resetting, !password.isEmpty, !locked, !loginLocked,
+      !usernameRejected
+    else {
       return false
     }
     if !verification { return true }

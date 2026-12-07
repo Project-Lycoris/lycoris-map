@@ -26,6 +26,11 @@ struct PlacePresentation: Identifiable, Equatable, Sendable {
   var openingHoursNote: String? = nil
   var categories: [PlaceCategory] = []
   var imageURLs: [URL] = []
+  var fallbackImageURLs: [URL: URL] = [:]
+  var updatedAt: String? = nil
+  var userPublicId: String? = nil
+  var isPublic: Bool? = nil
+  var reviewStatus: String? = nil
 
   var point: GeoPoint? { GeoPoint(latitude: latitude, longitude: longitude) }
   var hasPhoto: Bool { photoAsset != nil || imageURL != nil || !imageURLs.isEmpty }
@@ -39,6 +44,15 @@ struct PlacePresentation: Identifiable, Equatable, Sendable {
       start: rawStart, end: rawEnd, timeZone: hoursTimezone, now: now)
   }
 
+  func formattedUpdatedDate(language: AppLanguage) -> String? {
+    guard let updatedAt, let date = Self.parseISO8601(updatedAt) else { return nil }
+    let formatter = DateFormatter()
+    formatter.locale = language.locale
+    formatter.dateStyle = .medium
+    formatter.timeStyle = .none
+    return formatter.string(from: date)
+  }
+
   init(marker: Marker, origin: GeoPoint?, located: Bool, baseURL: URL?) {
     id = String(marker.id)
     title = marker.title
@@ -48,13 +62,31 @@ struct PlacePresentation: Identifiable, Equatable, Sendable {
     longitude = marker.lng
     description = marker.description ?? ""
     photoAsset = nil
-    imageURL = Self.imageURL(marker.markImage, baseURL: baseURL)
-    imageURLs = (marker.photos ?? []).compactMap { Self.imageURL($0.url, baseURL: baseURL) }
+    let publiclyVisible =
+      marker.isPublic != false
+      && (marker.reviewStatus == nil || marker.reviewStatus == "APPROVED")
+    var fallbacks: [URL: URL] = [:]
+    func resolveImage(_ rawPath: String?) -> URL? {
+      let preferred = Self.imageURL(
+        rawPath, baseURL: baseURL, variant: .detail, isPublic: publiclyVisible)
+      let original = Self.imageURL(rawPath, baseURL: baseURL)
+      if let preferred, let original, preferred != original {
+        fallbacks[preferred] = original
+      }
+      return preferred ?? original
+    }
+    imageURL = resolveImage(marker.markImage)
+    imageURLs = (marker.photos ?? []).compactMap { resolveImage($0.url) }
     if imageURLs.isEmpty, let imageURL { imageURLs = [imageURL] }
+    fallbackImageURLs = fallbacks
     categories = marker.facilityCategories
     openingHoursNote = marker.openingHoursNote
     rawStart = marker.openTimeStart
     rawEnd = marker.openTimeEnd
+    updatedAt = marker.updatedAt
+    userPublicId = marker.userPublicId
+    isPublic = marker.isPublic
+    reviewStatus = marker.reviewStatus
     openingHours =
       marker.openingHoursNote?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
       ? String(appLocalized: "See opening hours note")
@@ -101,7 +133,8 @@ struct PlacePresentation: Identifiable, Equatable, Sendable {
     }
     if start == end { return String(appLocalized: "Open 24 hours") }
     if end < start {
-      return String(format: String(appLocalized: "%@–%@ (next day)", table: "OpeningHours"), start, end)
+      return String(
+        format: String(appLocalized: "%@–%@ (next day)", table: "OpeningHours"), start, end)
     }
     return "\(start)–\(end)"
   }
@@ -112,6 +145,38 @@ struct PlacePresentation: Identifiable, Equatable, Sendable {
       ![".", ".."].contains(String(path.split(separator: "/").last ?? ""))
     else { return nil }
     return URL(string: path, relativeTo: baseURL)?.absoluteURL
+  }
+
+  /// Resolves an upload path with CDN variant routing for approved public photos.
+  /// Production public photos route through `https://lycoris-map.com` with `?variant=thumb|detail`;
+  /// private or non-production photos stay on `baseURL`.
+  static func imageURL(
+    _ path: String?, baseURL: URL?, variant: PlaceImageVariant, isPublic: Bool
+  ) -> URL? {
+    guard let original = imageURL(path, baseURL: baseURL), let baseURL else { return nil }
+    guard isPublic else { return original }
+    let isProductionAPI =
+      baseURL.scheme?.lowercased() == "https"
+      && baseURL.port == nil
+      && ["api.lycoris-map.com", "lycoris-map.com"].contains(baseURL.host?.lowercased() ?? "")
+    let targetOrigin = isProductionAPI ? URL(string: "https://lycoris-map.com")! : baseURL
+    guard var components = URLComponents(url: targetOrigin, resolvingAgainstBaseURL: false) else {
+      return original
+    }
+    components.path = original.path
+    if variant != .original {
+      components.queryItems = [URLQueryItem(name: "variant", value: variant.rawValue)]
+    }
+    return components.url ?? original
+  }
+
+  static func parseISO8601(_ raw: String) -> Date? {
+    let withFraction = ISO8601DateFormatter()
+    withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let parsed = withFraction.date(from: raw) { return parsed }
+    let standard = ISO8601DateFormatter()
+    standard.formatOptions = [.withInternetDateTime]
+    return standard.date(from: raw)
   }
 
   /// Share only the identifier. The receiving app rechecks access to the place.

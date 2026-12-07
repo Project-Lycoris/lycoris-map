@@ -45,10 +45,7 @@ struct PlaceLinkSheet: View {
       }
       if !account.hasVerifiedIdentity { await account.restore() }
       // A cold launch can already be restoring the session.
-      for _ in 0..<150 where account.isChecking {
-        if Task.isCancelled { return }
-        try? await Task.sleep(for: .milliseconds(100))
-      }
+      await account.waitForIdle()
       guard !Task.isCancelled else { return }
       guard let owner = account.user?.publicId else {
         failure = PlaceFailure.unavailable.message

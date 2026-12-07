@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Public photos load without cookies; private photos arrive from the account-scoped store.
+/// Public photos load without cookies via `PlaceImageCache`; private photos arrive from the account-scoped store.
 struct PlacePhoto: View {
   let place: PlacePresentation
   var authenticated = false
@@ -9,18 +9,38 @@ struct PlacePhoto: View {
   var loadPrivatePhoto: ((URL) async throws -> Data)? = nil
   @State private var loadedImage: UIImage?
   @State private var failed = false
+  @State private var showsLightbox = false
+
+  private var resolvedImage: UIImage? {
+    if let asset = place.photoAsset { return UIImage(named: asset) }
+    if authenticated && loadPrivatePhoto == nil {
+      return data.flatMap(UIImage.init(data:))
+    }
+    return loadedImage
+  }
 
   var body: some View {
     Group {
       if let asset = place.photoAsset {
-        Image(asset).resizable().aspectRatio(353.0 / 198, contentMode: .fit)
-          .accessibilityLabel("Place photo")
-      } else if let loadedImage = authenticated && loadPrivatePhoto == nil
-        ? data.flatMap(UIImage.init(data:)) : loadedImage
-      {
-        Rectangle().fill(.clear).aspectRatio(353.0 / 198, contentMode: .fit)
-          .overlay { Image(uiImage: loadedImage).resizable().scaledToFill() }.clipped()
-          .accessibilityLabel("Place photo")
+        Button {
+          showsLightbox = true
+        } label: {
+          Image(asset).resizable().aspectRatio(353.0 / 198, contentMode: .fit)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Place photo")
+        .accessibilityHint("Double tap to view full screen")
+      } else if let displayImage = resolvedImage {
+        Button {
+          showsLightbox = true
+        } label: {
+          Rectangle().fill(.clear).aspectRatio(353.0 / 198, contentMode: .fit)
+            .overlay { Image(uiImage: displayImage).resizable().scaledToFill() }.clipped()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Place photo")
+        .accessibilityHint("Double tap to view full screen")
+        .accessibilityIdentifier("place.photo")
       } else if place.imageURL != nil {
         Rectangle().fill(.quaternary).aspectRatio(353.0 / 198, contentMode: .fit)
           .overlay {
@@ -34,6 +54,11 @@ struct PlacePhoto: View {
       }
     }
     .clipShape(RoundedRectangle(cornerRadius: 16))
+    .fullScreenCover(isPresented: $showsLightbox) {
+      if let image = resolvedImage {
+        PhotoLightboxView(image: image, title: place.title)
+      }
+    }
     .task(id: PhotoRequest(url: place.imageURL, authenticated: authenticated)) {
       loadedImage = nil
       failed = false
@@ -46,7 +71,8 @@ struct PlacePhoto: View {
           guard let image = UIImage(data: bytes) else { throw PlaceFailure.invalidResponse }
           loadedImage = image
         } else {
-          loadedImage = try await PlaceImageLoader.load(url)
+          let fallback = place.fallbackImageURLs[url]
+          loadedImage = try await PlaceImageLoader.load(url, fallbackURL: fallback)
         }
       } catch {
         if !Task.isCancelled { failed = true }
@@ -60,16 +86,82 @@ struct PlacePhoto: View {
   }
 }
 
+/// Full-screen zoomable lightbox for inspecting place photos closely.
+struct PhotoLightboxView: View {
+  let image: UIImage
+  let title: String
+  @Environment(\.dismiss) private var dismiss
+  @State private var scale: CGFloat = 1
+  @State private var lastScale: CGFloat = 1
+
+  var body: some View {
+    NavigationStack {
+      ZStack {
+        Color.black.ignoresSafeArea()
+        Image(uiImage: image)
+          .resizable()
+          .scaledToFit()
+          .scaleEffect(scale)
+          .gesture(
+            MagnifyGesture()
+              .onChanged { value in
+                scale = min(max(1, lastScale * value.magnification), 4)
+              }
+              .onEnded { _ in
+                lastScale = scale
+              }
+          )
+          .onTapGesture(count: 2) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+              if scale > 1.2 {
+                scale = 1
+                lastScale = 1
+              } else {
+                scale = 2.5
+                lastScale = 2.5
+              }
+            }
+          }
+          .accessibilityLabel(title)
+      }
+      .navigationTitle(title)
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbarBackground(.black.opacity(0.6), for: .navigationBar)
+      .toolbarColorScheme(.dark, for: .navigationBar)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Close") { dismiss() }
+            .accessibilityIdentifier("place.photo.close")
+        }
+      }
+    }
+  }
+}
+
 @MainActor
 struct PlaceImageLoader {
-  static func load(_ url: URL, session injectedSession: URLSession? = nil) async throws -> UIImage {
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.httpShouldSetCookies = false
-    configuration.httpCookieStorage = nil
-    configuration.urlCredentialStorage = nil
-    configuration.timeoutIntervalForRequest = 15
-    let session = injectedSession ?? URLSession(configuration: configuration)
-    defer { if injectedSession == nil { session.finishTasksAndInvalidate() } }
+  static func load(
+    _ url: URL,
+    fallbackURL: URL? = nil,
+    session injectedSession: URLSession? = nil,
+    cache: PlaceImageCache? = nil
+  ) async throws -> UIImage {
+    if let cache {
+      return try await cache.load(url: url, fallbackURL: fallbackURL)
+    }
+    if injectedSession == nil {
+      return try await PlaceImageCache.shared.load(url: url, fallbackURL: fallbackURL)
+    }
+    do {
+      return try await fetchDirect(url, session: injectedSession!)
+    } catch {
+      if Task.isCancelled || error is CancellationError { throw error }
+      guard let fallbackURL, fallbackURL != url else { throw error }
+      return try await fetchDirect(fallbackURL, session: injectedSession!)
+    }
+  }
+
+  private static func fetchDirect(_ url: URL, session: URLSession) async throws -> UIImage {
     let (data, response) = try await session.data(from: url)
     try Task.checkCancellation()
     guard (response as? HTTPURLResponse)?.statusCode == 200,

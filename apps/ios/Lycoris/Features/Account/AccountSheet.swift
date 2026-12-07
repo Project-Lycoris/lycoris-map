@@ -1,7 +1,7 @@
 import PhotosUI
 import SwiftUI
 
-enum AccountDestination: Hashable { case profile, password, bookmarks, created }
+enum AccountDestination: Hashable { case profile, password, bookmarks, created, submissions }
 
 struct AccountSheet: View {
   @Bindable var store: AccountStore
@@ -9,6 +9,7 @@ struct AccountSheet: View {
   var contributions: ContributionStore? = nil
   var onDraft: (UUID) -> Void = { _ in }
   var onAuthenticated: () -> Void = {}
+  var onOpenSubmission: (Int64) -> Void = { _ in }
   let onSelect: (Marker) -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var path: [AccountDestination] = []
@@ -44,6 +45,11 @@ struct AccountSheet: View {
         ) { marker in
           dismiss()
           onSelect(marker)
+        }
+      case .submissions:
+        AccountSubmissionsView(store: store) { markerID in
+          dismiss()
+          onOpenSubmission(markerID)
         }
       }
     }.toolbar {
@@ -132,6 +138,10 @@ private struct ProfileView: View {
       Section {
         NavigationLink("Change password", value: AccountDestination.password)
         NavigationLink("My Places", value: AccountDestination.created)
+        if store.submissionsSupported {
+          NavigationLink("My Submissions", value: AccountDestination.submissions)
+            .accessibilityIdentifier("profile.submissions")
+        }
         NavigationLink("Bookmarks", value: AccountDestination.bookmarks)
         Button("Log out", role: .destructive) { Task { await store.logout() } }
           .accessibilityIdentifier("profile.logout")
@@ -248,6 +258,7 @@ struct AccountPlacesView: View {
   var contributions: ContributionStore? = nil
   var onDraft: (UUID) -> Void = { _ in }
   let onSelect: (Marker) -> Void
+  @State private var pendingDeleteMarker: Marker?
   private var places: [Marker] { created ? store.created : store.bookmarks }
   var body: some View {
     List {
@@ -312,7 +323,12 @@ struct AccountPlacesView: View {
           }
         }.listRowInsets(EdgeInsets())
           .swipeActions {
-            if !created {
+            if created {
+              Button("Delete place", role: .destructive) {
+                pendingDeleteMarker = marker
+              }
+              .disabled(store.isBusy)
+            } else {
               Button("Remove bookmark", role: .destructive) {
                 Task { await store.toggleBookmark(marker.id) }
               }
@@ -320,6 +336,23 @@ struct AccountPlacesView: View {
             }
           }
       }
+    }
+    .confirmationDialog(
+      "Delete this place?",
+      isPresented: Binding(
+        get: { pendingDeleteMarker != nil },
+        set: { if !$0 { pendingDeleteMarker = nil } }
+      ),
+      titleVisibility: .visible
+    ) {
+      Button("Delete place", role: .destructive) {
+        guard let target = pendingDeleteMarker else { return }
+        pendingDeleteMarker = nil
+        Task { _ = await store.deleteMarker(target.id) }
+      }
+      Button("Cancel", role: .cancel) { pendingDeleteMarker = nil }
+    } message: {
+      Text("This removes the place from public listings and your places list.")
     }
     .navigationTitle(created ? "My Places" : "Bookmarks").navigationBarTitleDisplayMode(.inline)
     .onAppear {
@@ -336,5 +369,107 @@ struct AccountPlacesView: View {
     case "REJECTED": String(appLocalized: "Rejected")
     default: String(appLocalized: "Unknown review status")
     }
+  }
+}
+
+private struct AccountSubmissionsView: View {
+  @Environment(\.lycorisAppLanguage) private var appLanguage
+  @Bindable var store: AccountStore
+  let onOpenMarker: (Int64) -> Void
+
+  var body: some View {
+    List {
+      if store.libraryLoading && store.submissions.isEmpty {
+        ProgressView()
+      } else if store.submissions.isEmpty {
+        Text("No submissions yet.").foregroundStyle(.secondary)
+      }
+      ForEach(store.submissions) { submission in
+        Group {
+          if let markerId = submission.markerId, markerId > 0 {
+            Button {
+              onOpenMarker(markerId)
+            } label: {
+              rowContent(submission)
+            }
+            .buttonStyle(.plain)
+          } else {
+            rowContent(submission)
+          }
+        }
+        .accessibilityIdentifier("submission.row.\(submission.id)")
+      }
+    }
+    .navigationTitle("My Submissions").navigationBarTitleDisplayMode(.inline)
+    .refreshable { await store.loadLibrary() }
+  }
+
+  private func rowContent(_ submission: Submission) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Text(kindTitle(submission.kind))
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+        Text(submission.markerTitle)
+          .font(.body.weight(.semibold))
+          .foregroundStyle(.primary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      HStack(spacing: 10) {
+        statusBadge(submission.status)
+        if let formatted = formattedDate(submission.createdAt) {
+          Text(formatted).font(.caption).foregroundStyle(.secondary)
+        }
+      }
+      if submission.status == "REJECTED",
+        let note = submission.reviewNote?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !note.isEmpty
+      {
+        Text(SubmissionReason.localized(note, language: appLanguage))
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .padding(.vertical, 4)
+  }
+
+  private func kindTitle(_ kind: String) -> String {
+    switch kind {
+    case "marker": String(appLocalized: "New place", language: appLanguage)
+    case "edit": String(appLocalized: "Content changes", language: appLanguage)
+    case "image": String(appLocalized: "Photo submission", language: appLanguage)
+    default: kind
+    }
+  }
+
+  private func statusBadge(_ status: String) -> some View {
+    let (label, symbol, tint): (String, String, Color) =
+      switch status {
+      case "APPROVED":
+        (String(appLocalized: "Approved", language: appLanguage), "checkmark.circle.fill", .green)
+      case "REJECTED":
+        (String(appLocalized: "Not approved", language: appLanguage), "xmark.circle.fill", .red)
+      default:
+        (String(appLocalized: "Pending review", language: appLanguage), "clock.fill", .orange)
+      }
+    return Label {
+      Text(label).foregroundStyle(.primary)
+    } icon: {
+      Image(systemName: symbol).foregroundStyle(tint)
+    }
+    .font(.caption.weight(.medium))
+    .padding(.horizontal, 8)
+    .padding(.vertical, 3)
+    .background(tint.opacity(0.14), in: Capsule())
+  }
+
+  private func formattedDate(_ raw: String) -> String? {
+    guard let date = PlacePresentation.parseISO8601(raw) else { return nil }
+    let formatter = DateFormatter()
+    formatter.locale = appLanguage.locale
+    formatter.dateStyle = .medium
+    formatter.timeStyle = .none
+    return formatter.string(from: date)
   }
 }

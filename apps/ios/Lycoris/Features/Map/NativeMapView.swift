@@ -10,6 +10,7 @@ struct NativeMapView: UIViewRepresentable {
   var appearance: MapAppearance = .explore
   var coordinateSpace: MapCoordinateSpace = .wgs84
   var places: [PlacePresentation] = []
+  var selectedPlaceID: String? = nil
   var language: AppLanguage = .current()
   var focus: MapFocus? = nil
   var showsUserLocation = false
@@ -80,6 +81,7 @@ struct NativeMapView: UIViewRepresentable {
   func updateUIView(_ map: MKMapView, context: Context) {
     let coordinator = context.coordinator
     let spaceChanged = coordinator.parent.coordinateSpace != coordinateSpace
+    let selectionChanged = coordinator.parent.selectedPlaceID != selectedPlaceID
     if spaceChanged {
       coordinator.prepareForCoordinateSpaceChange(on: map)
     }
@@ -88,16 +90,21 @@ struct NativeMapView: UIViewRepresentable {
     coordinator.placementDoubleTap?.isEnabled = isSelectingLocation
     coordinator.updateSelectedLocation(on: map)
     let minuteChanged = coordinator.metadataMinute != Self.minute(of: metadataNow)
-    if coordinator.language != language || minuteChanged {
+    if coordinator.language != language || minuteChanged || selectionChanged {
       coordinator.language = language
       coordinator.metadataMinute = Self.minute(of: metadataNow)
-      // Refresh existing pins so the localized category label and the real-time
-      // opening status follow the app language and the shared minute clock.
+      // Refresh existing pins so the localized category label, real-time
+      // opening status, and selection highlight stay up to date.
       for annotation in map.annotations {
-        guard let pin = annotation as? PlaceAnnotation,
+        if let pin = annotation as? PlaceAnnotation,
           let view = map.view(for: pin)
-        else { continue }
-        coordinator.configure(view, for: pin)
+        {
+          coordinator.configure(view, for: pin)
+        } else if let cluster = annotation as? MKClusterAnnotation,
+          let view = map.view(for: cluster)
+        {
+          coordinator.configureCluster(view, for: cluster)
+        }
       }
     }
     if coordinator.appearance != appearance {
@@ -383,6 +390,7 @@ struct NativeMapView: UIViewRepresentable {
           as? DirectionalUserLocationView
           ?? DirectionalUserLocationView(annotation: annotation, reuseIdentifier: "user-location")
         view.annotation = annotation
+        view.clusteringIdentifier = nil
         return view
       }
       if annotation is LocationAnnotation {
@@ -391,11 +399,20 @@ struct NativeMapView: UIViewRepresentable {
           as? MKMarkerAnnotationView
           ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: "selected-location")
         view.annotation = annotation
+        view.clusteringIdentifier = nil
         view.canShowCallout = false
         view.displayPriority = .required
         view.zPriority = .max
         view.accessibilityLabel = String(appLocalized: "Selected location")
         view.accessibilityIdentifier = "contribution.location-pin"
+        return view
+      }
+      if let cluster = annotation as? MKClusterAnnotation {
+        let view =
+          mapView.dequeueReusableAnnotationView(withIdentifier: "place-cluster")
+          ?? MKAnnotationView(annotation: annotation, reuseIdentifier: "place-cluster")
+        view.annotation = cluster
+        configureCluster(view, for: cluster)
         return view
       }
       guard let pin = annotation as? PlaceAnnotation else { return nil }
@@ -408,10 +425,16 @@ struct NativeMapView: UIViewRepresentable {
     }
 
     func configure(_ view: MKAnnotationView, for pin: PlaceAnnotation) {
+      let isSelected = parent.selectedPlaceID == pin.place.id
       view.image = UIImage(named: pin.place.category.pinAsset)
       // The 43pt asset includes a shadow below its tip at y=39. Anchor the tip,
       // not the image bottom, to the geographic point.
       view.centerOffset = CGPoint(x: 0, y: -17.5)
+      view.clusteringIdentifier =
+        (parent.isSelectingLocation || isSelected) ? nil : "lycoris.place"
+      view.displayPriority = isSelected ? .required : .defaultHigh
+      view.zPriority = isSelected ? .defaultSelected : .defaultUnselected
+      view.transform = isSelected ? CGAffineTransform(scaleX: 1.18, y: 1.18) : .identity
       view.accessibilityLabel = PlaceAccessibility.placeLabel(
         pin.place, language: language, now: parent.metadataNow)
       view.accessibilityIdentifier = "map.pin.\(pin.place.id)"
@@ -419,7 +442,55 @@ struct NativeMapView: UIViewRepresentable {
       view.isAccessibilityElement = !parent.isSelectingLocation
     }
 
+    func configureCluster(_ view: MKAnnotationView, for cluster: MKClusterAnnotation) {
+      let count = cluster.memberAnnotations.count
+      view.clusteringIdentifier = nil
+      view.image = Self.clusterBadge(count: count)
+      view.centerOffset = .zero
+      view.displayPriority = .required
+      view.zPriority = .defaultSelected
+      view.isEnabled = !parent.isSelectingLocation
+      view.isAccessibilityElement = !parent.isSelectingLocation
+      view.accessibilityLabel = String(
+        format: String(appLocalized: "%lld places", language: language), Int64(count))
+      view.accessibilityIdentifier = "map.cluster.\(count)"
+    }
+
+    private static func clusterBadge(count: Int) -> UIImage {
+      let size = CGSize(width: 40, height: 40)
+      let renderer = UIGraphicsImageRenderer(size: size)
+      return renderer.image { _ in
+        let circle = CGRect(origin: .zero, size: size).insetBy(dx: 2, dy: 2)
+        UIColor(red: 77 / 255, green: 53 / 255, blue: 81 / 255, alpha: 1).setFill()
+        let path = UIBezierPath(ovalIn: circle)
+        path.fill()
+        UIColor.white.setStroke()
+        path.lineWidth = 2.5
+        path.stroke()
+        let label = count > 99 ? "99+" : "\(count)"
+        let attributes: [NSAttributedString.Key: Any] = [
+          .font: UIFont.systemFont(ofSize: count > 99 ? 11 : 13, weight: .bold),
+          .foregroundColor: UIColor.white,
+        ]
+        let textSize = label.size(withAttributes: attributes)
+        let textRect = CGRect(
+          x: (size.width - textSize.width) / 2,
+          y: (size.height - textSize.height) / 2,
+          width: textSize.width,
+          height: textSize.height
+        )
+        label.draw(in: textRect, withAttributes: attributes)
+      }
+    }
+
     func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
+      if let cluster = view.annotation as? MKClusterAnnotation {
+        if !parent.isSelectingLocation {
+          mapView.showAnnotations(cluster.memberAnnotations, animated: parent.animated)
+        }
+        mapView.deselectAnnotation(cluster, animated: false)
+        return
+      }
       guard let pin = view.annotation as? PlaceAnnotation else { return }
       if !parent.isSelectingLocation { parent.onSelect(pin.place) }
       mapView.deselectAnnotation(pin, animated: false)

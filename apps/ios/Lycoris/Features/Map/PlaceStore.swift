@@ -14,10 +14,14 @@ final class PlaceStore {
 
   let isPreview: Bool
   private let api: any MarkerServing
+  private let offlineCache: OfflinePlaceCache?
   private(set) var viewport: MapViewport?
   private(set) var viewportMarkers: [Marker] = []
   private var unfilteredResults: [Marker] = []
   private(set) var searchType: SearchType = .all
+  private(set) var selectedCategories: Set<PlaceCategory> = []
+  private(set) var openNowOnly = false
+  var hasActiveMapFilters: Bool { !selectedCategories.isEmpty || openNowOnly }
   var results: [Marker] {
     // Search returns the complete set. Derive from the latest preference so a response
     // already in flight also respects category changes, without another network request.
@@ -86,13 +90,51 @@ final class PlaceStore {
 
   init(
     api: any MarkerServing = MarkerAPI(), isPreview: Bool = false,
-    initialPlace: PlacePresentation? = nil, language: String? = nil
+    initialPlace: PlacePresentation? = nil, language: String? = nil,
+    offlineCache: OfflinePlaceCache? = nil
   ) {
     self.api = api
+    self.offlineCache = offlineCache
     self.isPreview = isPreview
     self.selectedPlace = initialPlace
     self.language =
       language ?? AppLanguage.current().rawValue
+  }
+
+  func toggleCategory(_ category: PlaceCategory) {
+    if selectedCategories.contains(category) {
+      selectedCategories.remove(category)
+    } else {
+      selectedCategories.insert(category)
+    }
+  }
+
+  func toggleOpenNow() {
+    openNowOnly.toggle()
+  }
+
+  func clearFilters() {
+    selectedCategories.removeAll()
+    openNowOnly = false
+  }
+
+  func filteredMapPlaces(at now: Date, preserving preservedID: String? = nil) -> [PlacePresentation]
+  {
+    let base = mapPlaces
+    guard hasActiveMapFilters else { return base }
+    let keepID = preservedID ?? selectedPlace?.id
+    return base.filter { place in
+      if let keepID, place.id == keepID { return true }
+      if !selectedCategories.isEmpty {
+        let placeCategories = place.categories.isEmpty ? [place.category] : place.categories
+        guard placeCategories.contains(where: selectedCategories.contains) else { return false }
+      }
+      if openNowOnly {
+        let status = place.openingStatus(at: now)
+        guard status == .open || status == .closingSoon else { return false }
+      }
+      return true
+    }
   }
 
   var mapPlaces: [PlacePresentation] {
@@ -136,6 +178,8 @@ final class PlaceStore {
     viewportState = .loading
     let language = language
     let network = networkGeneration
+    let cache = offlineCache
+    let origin = api.baseURL
     viewportTask = Task { [weak self, api] in
       do {
         if debounce { try await Task.sleep(for: .milliseconds(250)) }
@@ -146,15 +190,29 @@ final class PlaceStore {
         try Task.checkCancellation()
         guard let self, generation == self.viewportGeneration else { return }
         var seen = Set<Int64>()
-        self.viewportMarkers = markers.filter { seen.insert($0.id).inserted }
+        let unique = markers.filter { seen.insert($0.id).inserted }
+        self.viewportMarkers = unique
         self.viewportState = .loaded
+        if let cache, let origin {
+          await cache.savePublicMarkers(unique, origin: origin, language: language)
+        }
       } catch {
         guard !Task.isCancelled, let self, generation == self.viewportGeneration else { return }
         if self.isAutoRetryableError(error), network != self.networkGeneration {
           self.viewportChanged(viewport, debounce: false)
           return
         }
-        self.viewportState = .failed(self.failureReason(error))
+        let reason = self.failureReason(error)
+        if (reason == .network || reason == .timeout), self.viewportMarkers.isEmpty,
+          let cache, let origin
+        {
+          let cached = await cache.loadPublicMarkers(
+            in: viewport.bounds, origin: origin, language: language)
+          if !Task.isCancelled, generation == self.viewportGeneration, !cached.isEmpty {
+            self.viewportMarkers = cached
+          }
+        }
+        self.viewportState = .failed(reason)
       }
     }
   }
@@ -248,6 +306,8 @@ final class PlaceStore {
     detailState = .loading
     let language = language
     let network = networkGeneration
+    let cache = offlineCache
+    let origin = api.baseURL
     detailTask = Task { [weak self, api] in
       do {
         let marker = try await api.detail(id: id, language: language)
@@ -256,6 +316,9 @@ final class PlaceStore {
         self.selectedMarker = marker
         self.selectedPlace = self.presentation(marker)
         self.detailState = .loaded
+        if let cache, let origin {
+          await cache.savePublicMarkers([marker], origin: origin, language: language)
+        }
       } catch {
         guard !Task.isCancelled, let self, generation == self.detailGeneration else { return }
         if self.isAutoRetryableError(error), network != self.networkGeneration {
@@ -263,6 +326,15 @@ final class PlaceStore {
           return
         }
         let failure = self.failureReason(error)
+        if (failure == .network || failure == .timeout), self.selectedMarker == nil,
+          let cache, let origin,
+          let cached = await cache.loadPublicMarker(id: id, origin: origin, language: language)
+        {
+          if !Task.isCancelled, generation == self.detailGeneration {
+            self.selectedMarker = cached
+            self.selectedPlace = self.presentation(cached)
+          }
+        }
         self.detailState = .failed(failure)
         if failure == .unavailable {
           self.removeUnavailable(id)
@@ -279,6 +351,9 @@ final class PlaceStore {
     browseGeneration = UUID()
     viewportMarkers.removeAll { $0.id == id }
     unfilteredResults.removeAll { $0.id == id }
+    if let cache = offlineCache, let origin = api.baseURL {
+      Task { await cache.removePublicMarker(id: id, origin: origin) }
+    }
     viewportState = .idle
     resultsState = .loaded
     if let viewport { viewportChanged(viewport, debounce: false) }

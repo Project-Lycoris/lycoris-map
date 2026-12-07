@@ -3,6 +3,7 @@ import SwiftUI
 struct PlaceDetailView: View {
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+  @Environment(\.lycorisAppLanguage) private var appLanguage
   @Environment(\.lycorisMetadataNow) private var metadataNow
   let place: PlacePresentation
   let bottomInset: CGFloat
@@ -11,6 +12,9 @@ struct PlaceDetailView: View {
   var onShare: () -> Void = {}
   var onNavigate: () -> Void = {}
   var onEdit: () -> Void = {}
+  var canDelete = false
+  var deleteBusy = false
+  var onDelete: (() -> Void)? = nil
   var isBookmarked = false
   var bookmarkBusy = false
   var onBookmark: (() -> Void)? = nil
@@ -22,6 +26,8 @@ struct PlaceDetailView: View {
   var onContentHeight: (CGFloat) -> Void = { _ in }
   let onUnavailableAction: () -> Void
   @State private var photoIndex = 0
+  @State private var copiedCoordinates = false
+  @State private var confirmsDelete = false
   @AccessibilityFocusState private var titleFocused: Bool
   @ScaledMetric(relativeTo: .body) private var buttonHeight: CGFloat = 48
 
@@ -65,7 +71,7 @@ struct PlaceDetailView: View {
           }
         }
 
-        if !hasFailed, place.categories.count > 1 {
+        if !hasFailed, !place.categories.isEmpty {
           ViewThatFits(in: .horizontal) {
             HStack { facilityTags }
             VStack(alignment: .leading) { facilityTags }
@@ -87,6 +93,47 @@ struct PlaceDetailView: View {
 
           if let reference = place.distanceReference {
             Text(reference).font(.caption).foregroundStyle(.secondary)
+          }
+          if let updated = place.formattedUpdatedDate(language: appLanguage) {
+            Text(
+              String(
+                format: String(appLocalized: "Updated %@", language: appLanguage),
+                updated)
+            )
+            .font(.caption).foregroundStyle(.secondary)
+            .accessibilityIdentifier("place.updated")
+          }
+          if place.point != nil {
+            Button {
+              let coords = String(format: "%.6f, %.6f", place.latitude, place.longitude)
+              UIPasteboard.general.string = coords
+              copiedCoordinates = true
+              AccessibilityNotification.Announcement(
+                String(appLocalized: "Coordinates copied", language: appLanguage)
+              ).post()
+              Task {
+                try? await Task.sleep(for: .seconds(2))
+                copiedCoordinates = false
+              }
+            } label: {
+              HStack(spacing: 6) {
+                Image(systemName: copiedCoordinates ? "checkmark" : "doc.on.doc")
+                Text(
+                  copiedCoordinates
+                    ? String(appLocalized: "Coordinates copied", language: appLanguage)
+                    : String(format: "%.5f, %.5f", place.latitude, place.longitude)
+                )
+              }
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .padding(.vertical, 4)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+              String(appLocalized: "Copy coordinates", language: appLanguage)
+            )
+            .accessibilityIdentifier("place.copy-coordinates")
           }
           if let note = place.openingHoursNote, !note.isEmpty {
             Text(note).font(.subheadline).fixedSize(horizontal: false, vertical: true)
@@ -122,12 +169,12 @@ struct PlaceDetailView: View {
             actionLabel(
               "Share", image: "PlaceShare", size: 20, identifier: "place.share", action: onShare
             )
-            .buttonStyle(.glass)
+            .lycorisGlassButtonStyle()
             actionLabel(
               "Navigate", image: "PlaceNavigate", size: 24, identifier: "place.navigate",
               action: onNavigate
             )
-            .buttonStyle(.glassProminent)
+            .lycorisGlassButtonStyle(prominent: true)
             Button(action: onBookmark ?? onUnavailableAction) {
               Group {
                 if isBookmarked {
@@ -148,6 +195,25 @@ struct PlaceDetailView: View {
             )
             .accessibilityIdentifier("place.bookmark").disabled(bookmarkBusy)
           }
+          if canDelete, let onDelete {
+            Button(role: .destructive) {
+              confirmsDelete = true
+            } label: {
+              Label("Delete place", systemImage: "trash")
+                .font(.subheadline.weight(.medium))
+                .frame(maxWidth: .infinity, minHeight: 40)
+            }
+            .buttonStyle(.bordered)
+            .disabled(deleteBusy)
+            .accessibilityIdentifier("place.delete")
+            .confirmationDialog("Delete this place?", isPresented: $confirmsDelete, titleVisibility: .visible)
+            {
+              Button("Delete place", role: .destructive, action: onDelete)
+              Button("Cancel", role: .cancel) {}
+            } message: {
+              Text("This removes the place from public listings and your places list.")
+            }
+          }
         }
       }
       .padding(.horizontal, 11)
@@ -165,6 +231,8 @@ struct PlaceDetailView: View {
     .task(id: place.id) {
       titleFocused = true
       photoIndex = 0
+      copiedCoordinates = false
+      confirmsDelete = false
     }
   }
 
