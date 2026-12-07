@@ -1923,6 +1923,39 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .fetch_one(&retry_pool)
     .await
     .unwrap();
+    // P2-R15：即便 base_content 的 category/categories/venue_type 与当前 v2 点位完全一致，但 title 已过期且
+    // base_marker_version=3 > m.version=2，步骤 1.5 也必须无条件置空 base_marker_version 与 base_content，
+    // 防止点位升级到 v3 后凭版本相等绕过完整快照比对。
+    let higher_ver_matching_cat_old_title_base = json!({
+        "category": "baby_room",
+        "categories": ["baby_room"],
+        "opening_hours_note": Value::Null,
+        "title": "过期的历史旧标题",
+        "description": Value::Null,
+        "source_language": "zh",
+        "lat": format!("{:016x}", 31.242_f64.to_bits()),
+        "lng": format!("{:016x}", 121.482_f64.to_bits()),
+        "is_public": true,
+        "is_active": true,
+        "open_time_start": Value::Null,
+        "open_time_end": Value::Null,
+        "venue_type": Value::Null,
+        "deactivated": false,
+        "last_deactivated_version": 0,
+    });
+    let retry_higher_ver_matching_cat_old_title_prop_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.242, 121.482, '合法类别v2点位', 'baby_room', ARRAY['baby_room'],
+            '类别重合但标题过期的高基线v3提案', true, true, 3, $3, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(valid_v2_marker_id)
+    .bind(&owner_str)
+    .bind(&higher_ver_matching_cat_old_title_base)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
     up_to_20.run(&retry_pool).await.unwrap();
 
     // 锁住第 1,001 条提案并给 0021 设置短 lock_timeout：
@@ -2109,6 +2142,7 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     for prop_id in [
         retry_higher_ver_trunc_prop_id,
         retry_higher_ver_null_base_prop_id,
+        retry_higher_ver_matching_cat_old_title_prop_id,
     ] {
         let row = after_v3_pending
             .iter()

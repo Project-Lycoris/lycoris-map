@@ -1492,6 +1492,9 @@ it('keeps the rejected marker version disabled after a failed 409 conflict refre
     await act(async () => {
         await vi.advanceTimersByTimeAsync(5000)
     })
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+    })
     vi.useRealTimers()
 
     // Cached v1 row is restored after the failed refresh, but all moderation actions stay blocked.
@@ -1583,6 +1586,84 @@ it('classifies permanently stale proposals (null baseMarkerVersion + baseContent
 
     expect(screen.getByText(/Skipped 1 out-of-date proposals/)).toBeInTheDocument()
     expect(screen.queryByText(/unverified proposals/)).not.toBeInTheDocument()
+})
+
+it('clears a checked v7 marker snapshot on Modify-and-approve 409 so bulk actions cannot resend v7', async () => {
+    vi.mocked(api.readPendingMarkers)
+        .mockResolvedValueOnce([pendingMarker({ id: 1, title: 'Bulk checked v7', version: 7 })])
+        .mockResolvedValue([pendingMarker({ id: 1, title: 'Bulk checked v8', version: 8 })])
+    vi.mocked(api.moderate).mockRejectedValueOnce(new ApiError(409, 'stale'))
+    mount()
+    await screen.findByRole('heading', { name: 'Bulk checked v7' })
+    const checkbox = screen.getByRole('checkbox', { name: 'Select Bulk checked v7' })
+    fireEvent.click(checkbox)
+    expect(checkbox).toBeChecked()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Modify and approve' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Approve with changes' }))
+    await screen.findByText('The item changed. Review the refreshed list.')
+    await screen.findByRole('heading', { name: 'Bulk checked v8' })
+
+    expect(screen.getByRole('checkbox', { name: 'Select Bulk checked v8' })).not.toBeChecked()
+    expect(screen.queryByRole('region', { name: 'Bulk actions' })).not.toBeInTheDocument()
+})
+
+it('blocks retrying a legacy 0013 edit proposal after a 409 and failed refresh until refresh succeeds', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits)
+        .mockResolvedValueOnce([
+            editProposal({
+                id: 62,
+                markerId: 9,
+                markerTitle: 'Legacy 0013 edit',
+                baseMarkerVersion: null,
+            }),
+        ])
+        .mockRejectedValueOnce(new Error('list refresh failed'))
+        .mockResolvedValue([
+            editProposal({
+                id: 62,
+                markerId: 9,
+                markerTitle: 'Legacy 0013 edit refreshed',
+                baseMarkerVersion: null,
+            }),
+        ])
+    vi.mocked(api.moderate)
+        .mockRejectedValueOnce(new ApiError(409, 'stale'))
+        .mockResolvedValueOnce(undefined)
+    mount('/admin?item=edit-62')
+    await screen.findByRole('heading', { name: 'Current place title' }, { timeout: 1000 })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled(), {
+        timeout: 1000,
+    })
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+    })
+    vi.useRealTimers()
+
+    // Conflict refresh failed, so the cached legacy edit must remain blocked from retry/bulk.
+    await screen.findByRole('heading', { name: 'Current place title' }, { timeout: 1000 })
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeDisabled()
+    fireEvent.keyDown(window, { key: 'a' })
+    expect(api.moderate).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Legacy 0013 edit' }))
+    const bulk = screen.getByRole('region', { name: 'Bulk actions' })
+    fireEvent.click(within(bulk).getByRole('button', { name: 'Approve' }))
+    expect(api.batchModerate).not.toHaveBeenCalled()
+
+    // Manual Refresh succeeds, updating listSuccessGeneration and re-enabling approval.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled(), {
+        timeout: 1500,
+    })
 })
 
 it('disables an already-open Modify and approve form if a refresh reports the underlying marker REJECTED', async () => {

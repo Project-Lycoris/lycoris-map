@@ -30,6 +30,7 @@ export function PlaceActions({
     const ui = useUi()
     const [status, setStatus] = useState<{ id: number; text: string } | null>(null)
     const [menuOpen, setMenuOpen] = useState(false)
+    const shareable = Number.isSafeInteger(place.id) && place.id > 0
     const share = async () => {
         try {
             const url = placeShareUrl(window.location.origin, place.id, language)
@@ -46,7 +47,11 @@ export function PlaceActions({
     return (
         <>
             <div className="place-actions">
-                <DesignButton className="share-button" onClick={() => void share()}>
+                <DesignButton
+                    className="share-button"
+                    disabled={!shareable}
+                    onClick={() => void share()}
+                >
                     <span>{ui.text('Share')}</span>
                     <FigmaIcon name={mobile ? 'mobileShare' : 'share'} />
                 </DesignButton>

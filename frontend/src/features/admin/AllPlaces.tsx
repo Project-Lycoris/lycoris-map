@@ -374,7 +374,9 @@ export function AllPlaces() {
                                 decide(selected, 'reject', reason, expectedVersion)
                             }
                             onApprove={() => decide(selected, 'approve')}
-                            onEdit={() => setEditing(true)}
+                            onEdit={() => {
+                                if (!selectedVersionConflicted) setEditing(true)
+                            }}
                             onCloseEdit={() => setEditing(false)}
                             onSaved={commit}
                             onToggleActive={toggleActive}
@@ -522,7 +524,10 @@ function AllPlaceDetail({
                         {ui.message('Reject')}
                     </DesignButton>
                 )}
-                <DesignButton onClick={onEdit} disabled={!!marker.deactivated}>
+                <DesignButton
+                    onClick={onEdit}
+                    disabled={!!marker.deactivated || versionConflicted}
+                >
                     {ui.message('Edit')}
                 </DesignButton>
                 <DesignButton

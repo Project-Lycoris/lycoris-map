@@ -56,6 +56,7 @@ export function ReviewQueue() {
         [overlayOpen, setOverlayOpen] = useState(false),
         [help, setHelp] = useState(false)
 
+    const listSuccessGeneration = useRef(0)
     const query = useQuery({
         queryKey: [...work.prefix, 'review', ui.language],
         gcTime: 0,
@@ -67,6 +68,7 @@ export function ReviewQueue() {
                     api.readEdits(s),
                     api.readImages(s),
                 ])
+                listSuccessGeneration.current += 1
                 return [
                     ...markers.map(markerItem),
                     ...edits.map(editItem),
@@ -113,6 +115,9 @@ export function ReviewQueue() {
     const [conflictedEditVersions, setConflictedEditVersions] = useState<Map<string, number>>(
         () => new Map(),
     )
+    const [conflictedLegacyEditsAt, setConflictedLegacyEditsAt] = useState<Map<string, number>>(
+        () => new Map(),
+    )
     const refetchingListVersions = useRef<Map<string, number>>(new Map())
     const refetchingDetailVersions = useRef<Map<string, number>>(new Map())
     const staleKeys = new Set<string>()
@@ -126,6 +131,12 @@ export function ReviewQueue() {
             const rejectedVersion = conflictedMarkerVersions.get(item.marker.id)
             if (rejectedVersion !== undefined && item.marker.version <= rejectedVersion) {
                 conflictedMarkerKeys.add(item.key)
+                blockedApproveKeys.add(item.key)
+            }
+        } else if (item.kind === 'edit' && item.edit.currentMarkerVersion == null) {
+            const rejectedGen = conflictedLegacyEditsAt.get(item.key)
+            if (rejectedGen !== undefined && listSuccessGeneration.current <= rejectedGen) {
+                verifyingKeys.add(item.key)
                 blockedApproveKeys.add(item.key)
             }
         }
@@ -308,7 +319,8 @@ export function ReviewQueue() {
                 const next = new Map(previous)
                 for (const item of items) {
                     if (item.kind !== 'edit') continue
-                    const seenVersion = item.edit.currentMarkerVersion ?? 0
+                    if (item.edit.currentMarkerVersion == null) continue
+                    const seenVersion = item.edit.currentMarkerVersion
                     const existing = next.get(item.key)
                     if (existing === undefined || seenVersion > existing) {
                         next.set(item.key, seenVersion)
@@ -316,6 +328,27 @@ export function ReviewQueue() {
                     }
                 }
                 return changed ? next : previous
+            })
+            setConflictedLegacyEditsAt((previous) => {
+                let changed = false
+                const next = new Map(previous)
+                const currentGen = listSuccessGeneration.current
+                for (const item of items) {
+                    if (item.kind !== 'edit') continue
+                    if (item.edit.currentMarkerVersion != null) continue
+                    const existing = next.get(item.key)
+                    if (existing === undefined || currentGen > existing) {
+                        next.set(item.key, currentGen)
+                        changed = true
+                    }
+                }
+                return changed ? next : previous
+            })
+            setChecked((previous) => {
+                if (!items.some((item) => previous.has(item.key))) return previous
+                const next = new Map(previous)
+                for (const item of items) next.delete(item.key)
+                return next
             })
             resetVerdictTrackers()
             if (!shouldRefresh) return
@@ -441,12 +474,21 @@ export function ReviewQueue() {
     const selectedItems = filtered
         .map((item) => checked.get(item.key))
         .filter((item): item is ReviewItem => item !== undefined)
+    const isCapturedMarkerConflicted = (item: ReviewItem) =>
+        item.kind === 'marker' &&
+        (conflictedMarkerVersions.get(item.marker.id) ?? -Infinity) >= item.marker.version
     const bulk = (decision: 'approve' | 'reject', reason?: string) => {
         if (!selectedItems.length) return
         const items =
             decision === 'approve'
-                ? selectedItems.filter((item) => !blockedApproveKeys.has(item.key))
-                : selectedItems.filter((item) => !conflictedMarkerKeys.has(item.key))
+                ? selectedItems.filter(
+                      (item) =>
+                          !blockedApproveKeys.has(item.key) && !isCapturedMarkerConflicted(item),
+                  )
+                : selectedItems.filter(
+                      (item) =>
+                          !conflictedMarkerKeys.has(item.key) && !isCapturedMarkerConflicted(item),
+                  )
         const skipped =
             decision === 'approve'
                 ? selectedItems.filter((item) => staleKeys.has(item.key)).length
@@ -454,7 +496,9 @@ export function ReviewQueue() {
         const skippedUnverified =
             decision === 'approve'
                 ? selectedItems.filter(
-                      (item) => !staleKeys.has(item.key) && blockedApproveKeys.has(item.key),
+                      (item) =>
+                          !staleKeys.has(item.key) &&
+                          (blockedApproveKeys.has(item.key) || isCapturedMarkerConflicted(item)),
                   ).length
                 : selectedItems.length - items.length
         if (items.length) {

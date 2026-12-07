@@ -131,7 +131,7 @@ it('keeps sharing unchanged alongside the navigation chooser', async () => {
     expect(screen.getByRole('button', { name: 'Navigate' })).toBeInTheDocument()
 })
 
-it('shares signed imported marker IDs and reports a caught error for unsafe IDs', async () => {
+it('disables sharing for non-positive imported IDs so broken cross-platform share links are not emitted', () => {
     measuredLayout()
     const writeText = vi.fn(async () => {})
     vi.stubGlobal('navigator', { clipboard: { writeText } })
@@ -140,18 +140,17 @@ it('shares signed imported marker IDs and reports a caught error for unsafe IDs'
             <PlaceActions place={syntheticPlace({ id: 0, title: 'Zero place' })} language="en" />
         </UiLanguage>,
     )
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }))
-    expect(await screen.findByText('Link copied.')).toBeInTheDocument()
-    expect(writeText).toHaveBeenLastCalledWith(`${window.location.origin}/maps?markerId=0&lang=en`)
+    expect(screen.getByRole('button', { name: 'Share' })).toBeDisabled()
+    expect(writeText).not.toHaveBeenCalled()
 
     rerender(
         <UiLanguage language="en">
             <PlaceActions
-                place={syntheticPlace({ id: Number.NaN, title: 'Bad place' })}
+                place={syntheticPlace({ id: -7, title: 'Negative place' })}
                 language="en"
             />
         </UiLanguage>,
     )
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }))
-    expect(await screen.findByText('Could not share this link. Try again.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Share' })).toBeDisabled()
+    expect(writeText).not.toHaveBeenCalled()
 })

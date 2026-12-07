@@ -609,10 +609,12 @@ it('keeps All Places approve/reject disabled after a failed 409 conflict refresh
     await screen.findByRole('heading', { name: 'Cached v1' })
     expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled()
 
     await act(async () => {
         await client.invalidateQueries()
     })
     await screen.findByRole('heading', { name: 'Refreshed v2' })
     await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled()
 })

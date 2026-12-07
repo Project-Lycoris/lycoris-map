@@ -7,10 +7,11 @@
 --      （`'pending'`/`'approved'`/`'rejected'` -> 全大写），同时在步骤 1b 规范化 `marker_image_proposals.status`，
 --      确保步骤 1.5 与步骤 3 能准确匹配所有 `PENDING` 提案且 0017/0018/0022 CHECK 校验全部通过；
 --   3. 步骤 1.5 在修改任何 `map_markers` 行之前，先按 `p.id` 分批（`LIMIT 1000 FOR UPDATE OF p`，不锁 `map_markers`）
---      把指向待修复点位且版本不一致、或历史导入 `base_marker_version > m.version`（含 0008 留空 `base_content IS NULL`
---      的行）且快照与当前点位不符的 `PENDING` 提案同时置空 `base_content` 与 `base_marker_version`：彻底杜绝步骤 2
---      裁剪点位后（乃至中断窗口内、旧 0013 实例上，以及后续点位版本号推进追上历史导入 `base_marker_version > m.version`
---      时）原本已过期的提案（含原混合大小写 `'pending'`）被误审批；
+--      把以下两类升级前即已过期的 `PENDING` 提案同时置空 `base_content` 与 `base_marker_version`：
+--      (a) 所有 `p.base_marker_version > m.version` 的历史异常导入行（无论 `base_content` 是否为空或局部字段是否恰好重合，
+--          防止后续点位编辑递增版本号追上 `base_marker_version` 后绕过完整快照比对被误审批）；
+--      (b) 指向待修复点位、`p.base_marker_version < m.version` 且快照为空或与当前点位不符的行（防止步骤 2 裁剪点位后
+--          在中断窗口、旧 0013 实例或迁移完成后因裁剪重合而被误审批）；
 --   4. 步骤 2 分批锁行清洗 `map_markers.categories`/`venue_type` 并规范化可识别的混合大小写 `review_status`
 --      （重排首位与锁定主类别不一致时先保留 `l.category` 再截断），仅对类别/场所实际变动的点位在同一事务内
 --      将修复映射原子写入持久化暂存表 `public._lycoris_0021_marker_repairs`；
@@ -201,10 +202,9 @@ BEGIN
     END LOOP;
 
     -- 1.5 在修改 map_markers 之前，先锁定并置空升级前即已过期的 PENDING 提案 base_content 与 base_marker_version：
-    --     涵盖两类高风险提案：
-    --     (a) 指向待修复点位且 `base_marker_version <> m.version` 且快照为空或与点位不符的提案（防止步骤 2 裁剪碰撞）；
-    --     (b) 任意历史导入 `base_marker_version > m.version`（含 0008 留空 `base_content IS NULL`）且快照不符的提案
-    --         （防止后续点位编辑递增版本号追上 `base_marker_version` 后凭版本号相等被误审批）。
+    --     (a) 任意历史导入 `base_marker_version > m.version` 的提案无条件失效（不可能由正常递增版本号产生，
+    --         即便局部类别快照重合，其标题/描述等其余字段仍可能过期，绝不可在后续点位升至该版本时凭版本相等绕过校验）；
+    --     (b) 指向待修复点位且 `base_marker_version < m.version` 且快照为空或类别/场所不符的提案（防止步骤 2 裁剪碰撞）。
     last_id := NULL;
     LOOP
         IF last_id IS NULL THEN
@@ -216,25 +216,29 @@ BEGIN
                 JOIN public.map_markers m ON m.id = p.marker_id
                 WHERE p.status = 'PENDING'
                   AND p.base_marker_version IS NOT NULL
-                  AND p.base_marker_version <> m.version
                   AND (
                       p.base_marker_version > m.version
-                      OR cardinality(m.categories) = 0
-                      OR cardinality(m.categories) > 4
-                      OR array_ndims(m.categories) IS DISTINCT FROM 1
-                      OR array_lower(m.categories, 1) IS DISTINCT FROM 1
-                      OR CASE
-                          WHEN array_ndims(m.categories) = 1 THEN array_position(m.categories, NULL) IS NOT NULL
-                          ELSE true
-                      END
-                  )
-                  AND (
-                      p.base_content IS NULL
-                      OR NOT (
-                          p.base_content->'categories' = to_jsonb(m.categories)
-                          AND (p.base_content->>'category') IS NOT DISTINCT FROM m.category::text
-                          AND p.base_content ? 'venue_type'
-                          AND (p.base_content->>'venue_type') IS NOT DISTINCT FROM m.venue_type::text
+                      OR (
+                          p.base_marker_version < m.version
+                          AND (
+                              cardinality(m.categories) = 0
+                              OR cardinality(m.categories) > 4
+                              OR array_ndims(m.categories) IS DISTINCT FROM 1
+                              OR array_lower(m.categories, 1) IS DISTINCT FROM 1
+                              OR CASE
+                                  WHEN array_ndims(m.categories) = 1 THEN array_position(m.categories, NULL) IS NOT NULL
+                                  ELSE true
+                              END
+                          )
+                          AND (
+                              p.base_content IS NULL
+                              OR NOT (
+                                  p.base_content->'categories' = to_jsonb(m.categories)
+                                  AND (p.base_content->>'category') IS NOT DISTINCT FROM m.category::text
+                                  AND p.base_content ? 'venue_type'
+                                  AND (p.base_content->>'venue_type') IS NOT DISTINCT FROM m.venue_type::text
+                              )
+                          )
                       )
                   )
                 ORDER BY p.id
@@ -251,25 +255,29 @@ BEGIN
                 WHERE p.id > last_id
                   AND p.status = 'PENDING'
                   AND p.base_marker_version IS NOT NULL
-                  AND p.base_marker_version <> m.version
                   AND (
                       p.base_marker_version > m.version
-                      OR cardinality(m.categories) = 0
-                      OR cardinality(m.categories) > 4
-                      OR array_ndims(m.categories) IS DISTINCT FROM 1
-                      OR array_lower(m.categories, 1) IS DISTINCT FROM 1
-                      OR CASE
-                          WHEN array_ndims(m.categories) = 1 THEN array_position(m.categories, NULL) IS NOT NULL
-                          ELSE true
-                      END
-                  )
-                  AND (
-                      p.base_content IS NULL
-                      OR NOT (
-                          p.base_content->'categories' = to_jsonb(m.categories)
-                          AND (p.base_content->>'category') IS NOT DISTINCT FROM m.category::text
-                          AND p.base_content ? 'venue_type'
-                          AND (p.base_content->>'venue_type') IS NOT DISTINCT FROM m.venue_type::text
+                      OR (
+                          p.base_marker_version < m.version
+                          AND (
+                              cardinality(m.categories) = 0
+                              OR cardinality(m.categories) > 4
+                              OR array_ndims(m.categories) IS DISTINCT FROM 1
+                              OR array_lower(m.categories, 1) IS DISTINCT FROM 1
+                              OR CASE
+                                  WHEN array_ndims(m.categories) = 1 THEN array_position(m.categories, NULL) IS NOT NULL
+                                  ELSE true
+                              END
+                          )
+                          AND (
+                              p.base_content IS NULL
+                              OR NOT (
+                                  p.base_content->'categories' = to_jsonb(m.categories)
+                                  AND (p.base_content->>'category') IS NOT DISTINCT FROM m.category::text
+                                  AND p.base_content ? 'venue_type'
+                                  AND (p.base_content->>'venue_type') IS NOT DISTINCT FROM m.venue_type::text
+                              )
+                          )
                       )
                   )
                 ORDER BY p.id
