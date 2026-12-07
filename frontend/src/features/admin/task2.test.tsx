@@ -1179,3 +1179,70 @@ it('aborts a queued session 2 Confirm at lock dispatch time when session 1 retur
         within(screen.getByRole('region', { name: 'Edit place content' })).getByLabelText(/Title/i),
     ).toHaveValue('Queued draft')
 })
+
+it('disables Approve while saving and seeds the updated version from PATCH so immediate Approve sends v8 without 409', async () => {
+    const markerV7 = adminMarker({
+        id: 18,
+        title: 'Seeded place v7',
+        version: 7,
+        reviewStatus: 'PENDING',
+        deactivated: false,
+    })
+    let resolveRefetch!: (value: api.AdminMarkerPage) => void
+    vi.mocked(api.searchMarkers)
+        .mockResolvedValueOnce(page([markerV7]))
+        .mockImplementationOnce(
+            () =>
+                new Promise((resolve) => {
+                    resolveRefetch = resolve
+                }),
+        )
+        .mockResolvedValue(page([{ ...markerV7, title: 'Seeded place v8', version: 8 }]))
+    let resolveSave!: (value: api.AdminMarker) => void
+    vi.mocked(api.editMarker).mockImplementationOnce(
+        () =>
+            new Promise((resolve) => {
+                resolveSave = resolve
+            }),
+    )
+    mount('/admin/all?markerId=18')
+    await screen.findByRole('heading', { name: 'Seeded place v7' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Confirm' }),
+    )
+    await waitFor(() => expect(api.editMarker).toHaveBeenCalledTimes(1))
+    // Approve must be disabled while the save is in flight.
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+
+    // Save returns v8 while the background searchMarkers refetch is still pending.
+    await act(async () => {
+        resolveSave({ ...markerV7, title: 'Seeded place v8', version: 8 })
+        await Promise.resolve()
+        await Promise.resolve()
+    })
+    await screen.findByRole('heading', { name: 'Seeded place v8' })
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled()
+
+    // Clicking Approve immediately (before searchMarkers refetch resolves) must use v8.
+    vi.useFakeTimers()
+    try {
+        fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+        await act(async () => {
+            resolveRefetch(page([{ ...markerV7, title: 'Seeded place v8', version: 8 }]))
+            await vi.advanceTimersByTimeAsync(5000)
+        })
+    } finally {
+        vi.useRealTimers()
+    }
+    expect(api.moderate).toHaveBeenCalledWith(
+        'markers',
+        18,
+        'approve',
+        'zh',
+        expect.any(AbortSignal),
+        { reason: undefined, expectedVersion: 8 },
+    )
+})

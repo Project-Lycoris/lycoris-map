@@ -62,6 +62,44 @@ the changed services with this stack's
 `compose.yml` and `/opt/lycoris/private/deploy.env`. Do not deploy against the retired
 Korea stack or copy its historical database over new Shanghai writes.
 
+### Pre-flight constraint audit before `--migrate` (migrations 0014–0022)
+
+Migration `0021` normalizes case for recognized values and repairs category arrays,
+and migration `0022` runs `VALIDATE CONSTRAINT` across six tables after `0021` has
+already committed. Before running `--migrate` against production, run the read-only
+pre-flight check below and confirm every query returns **zero rows** (if any unexpected
+value appears, inspect and clean it up before migrating):
+
+```sql
+-- 1. users.role (allowed case-insensitively: USER, ADMIN)
+SELECT DISTINCT role FROM public.users
+ WHERE role IS NULL OR upper(role COLLATE "C") NOT IN ('USER', 'ADMIN');
+
+-- 2. map_markers.review_status (allowed after 0021 case normalization: PENDING, APPROVED, REJECTED)
+SELECT DISTINCT review_status FROM public.map_markers
+ WHERE review_status IS NULL OR upper(review_status COLLATE "C") NOT IN ('PENDING', 'APPROVED', 'REJECTED');
+
+-- 3. marker_edit_proposals.status (allowed after 0021 case normalization)
+SELECT DISTINCT status FROM public.marker_edit_proposals
+ WHERE status IS NULL OR upper(status COLLATE "C") NOT IN ('PENDING', 'APPROVED', 'REJECTED');
+
+-- 4. marker_image_proposals.status (allowed after 0021 case normalization)
+SELECT DISTINCT status FROM public.marker_image_proposals
+ WHERE status IS NULL OR upper(status COLLATE "C") NOT IN ('PENDING', 'APPROVED', 'REJECTED');
+
+-- 5. moderation_events.target_kind (exact lowercase required: marker, edit, image, user)
+SELECT DISTINCT target_kind FROM public.moderation_events
+ WHERE target_kind IS NULL OR target_kind NOT IN ('marker', 'edit', 'image', 'user');
+
+-- 6. marker_image_uploads staged_bytes invariant
+SELECT upload_id, status, received_bytes, octet_length(staged_bytes) AS staged_len
+  FROM public.marker_image_uploads
+ WHERE NOT (
+       (status = 'UPLOADING' AND (octet_length(staged_bytes) = 0 OR octet_length(staged_bytes) = received_bytes))
+    OR (status <> 'UPLOADING' AND octet_length(staged_bytes) = 0)
+ );
+```
+
 ### Mixed-version rolling upgrade (`RESUMABLE_UPLOAD_CHUNKS_ENABLED`)
 
 On single-instance in-place cutover (stop the old container, run `--migrate`, then

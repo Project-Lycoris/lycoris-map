@@ -3423,3 +3423,217 @@ it('preserves settled normal chunk outcomes when cancelConflicted prunes the fin
         skippedUnverified: 1,
     })
 })
+
+it('acts on all checked items across filters during bulk approval instead of silently dropping hidden checked items', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        pendingMarker({ id: 1, title: 'Marker one', version: 2 }),
+        pendingMarker({ id: 2, title: 'Marker two', version: 3 }),
+    ])
+    vi.mocked(api.readImages).mockResolvedValue([imageProposal({ id: 5, markerTitle: 'Photo five' })])
+    vi.mocked(api.batchModerate).mockImplementation(async (items) => ({
+        results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
+    }))
+    mount()
+    await screen.findByRole('heading', { name: 'Marker one' })
+
+    // Filter to New place and check both markers.
+    fireEvent.click(screen.getByRole('button', { name: /^New place \(2\)$/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /Select all filtered/ }))
+
+    // Switch filter to Photo submission and check the image; banner reports all 3 selected items.
+    fireEvent.click(screen.getByRole('button', { name: /^Photo submission \(1\)$/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /Select all filtered/ }))
+    const bulk = screen.getByRole('region', { name: 'Bulk actions' })
+    expect(within(bulk).getByText('3 selected')).toBeInTheDocument()
+
+    vi.useFakeTimers()
+    try {
+        fireEvent.click(within(bulk).getByRole('button', { name: 'Approve' }))
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(5000)
+        })
+    } finally {
+        vi.useRealTimers()
+    }
+    expect(api.batchModerate).toHaveBeenCalledTimes(1)
+    const sent = vi.mocked(api.batchModerate).mock.calls[0]![0]
+    expect(sent).toHaveLength(3)
+    expect(sent.map((item) => `${item.kind}-${item.id}`).sort()).toEqual([
+        'image-5',
+        'marker-1',
+        'marker-2',
+    ])
+})
+
+it('does not steal selection or wipe an active reject draft when an earlier background decision fails', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        pendingMarker({ id: 1, title: 'Place A', version: 1 }),
+        pendingMarker({ id: 2, title: 'Place B', version: 1 }),
+    ])
+    vi.mocked(api.moderate).mockRejectedValueOnce(new ApiError(503, 'unavailable'))
+    mount()
+    await screen.findByRole('heading', { name: 'Place A' })
+
+    vi.useFakeTimers()
+    try {
+        // Approve Place A; selection automatically advances to Place B.
+        fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+        expect(screen.getByRole('heading', { name: 'Place B' })).toBeInTheDocument()
+
+        // Start typing a Reject reason on Place B during Place A's 5s undo window.
+        fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+        const textarea = screen.getByLabelText('Reason (optional)')
+        fireEvent.change(textarea, { target: { value: 'Draft reason for B' } })
+
+        // Place A's background approval fires and fails with 503.
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(5000)
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+
+        // Place A reappears in the queue list, while selection and typed draft stay on Place B.
+        expect(screen.getByRole('button', { name: /Place A/ })).toBeInTheDocument()
+        expect(screen.getByRole('heading', { name: 'Place B' })).toBeInTheDocument()
+        expect(screen.getByLabelText('Reason (optional)')).toHaveValue('Draft reason for B')
+    } finally {
+        vi.useRealTimers()
+    }
+})
+
+it('confirms a single keepalive moderation on 2xx headers even if the response body stalls until timeout', async () => {
+    vi.useFakeTimers()
+    const item = markerItem(pendingMarker({ id: 88, title: 'Stalled 2xx single', version: 2 }))
+    const cancelSpy = vi.fn().mockResolvedValue(undefined)
+    const fetcher = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body: { cancel: cancelSpy },
+        text: () => new Promise<string>(() => {}),
+    })
+    vi.stubGlobal('fetch', fetcher)
+    const committed: number[] = []
+    const restored: number[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: (items) => restored.push(...items.map((entry) => entry.id)),
+            onCommit: (items) => {
+                committed.push(...items.map((entry) => entry.id))
+            },
+        })
+        return null
+    }
+    try {
+        render(<Host />)
+        await act(async () => {
+            queueApi.schedule({ items: [item], decision: 'approve' })
+        })
+        await act(async () => {
+            window.dispatchEvent(new Event('pagehide'))
+            await Promise.resolve()
+        })
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(KEEPALIVE_RESPONSE_TIMEOUT_MS)
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        expect(cancelSpy).toHaveBeenCalledTimes(1)
+        expect(committed).toEqual([88])
+        expect(restored).toEqual([])
+        expect(queueApi.entries).toHaveLength(0)
+    } finally {
+        vi.useRealTimers()
+        vi.unstubAllGlobals()
+    }
+})
+
+it('flushes pending decisions via keepalive when document visibilitychange transitions to hidden', async () => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetcher)
+    const item = markerItem(pendingMarker({ id: 91, title: 'Mobile background', version: 4 }))
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: (fn) => fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: () => undefined,
+            onCommit: () => undefined,
+        })
+        return null
+    }
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    try {
+        render(<Host />)
+        await act(async () => {
+            queueApi.schedule({ items: [item], decision: 'approve' })
+        })
+        Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            value: 'hidden',
+        })
+        await act(async () => {
+            document.dispatchEvent(new Event('visibilitychange'))
+            await Promise.resolve()
+            await Promise.resolve()
+        })
+        expect(fetcher).toHaveBeenCalledTimes(1)
+        expect(fetcher).toHaveBeenCalledWith(
+            '/api/admin/v2/markers/91/approve?lang=zh',
+            expect.objectContaining({ keepalive: true }),
+        )
+    } finally {
+        if (originalVisibility) {
+            Object.defineProperty(document, 'visibilityState', originalVisibility)
+        } else {
+            delete (document as unknown as Record<string, unknown>).visibilityState
+        }
+        vi.unstubAllGlobals()
+    }
+})
+
+it('preserves user selection if the reviewer navigates to another row while approveWithChanges is in flight', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        pendingMarker({ id: 1, title: 'Mod A', version: 1 }),
+        pendingMarker({ id: 2, title: 'Mod B', version: 1 }),
+        pendingMarker({ id: 3, title: 'Mod C', version: 1 }),
+    ])
+    let resolveModerate!: () => void
+    vi.mocked(api.moderate).mockImplementationOnce(
+        () =>
+            new Promise<void>((resolve) => {
+                resolveModerate = resolve
+            }),
+    )
+    mount()
+    await screen.findByRole('heading', { name: 'Mod A' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Modify and approve' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Approve with changes' }))
+    await waitFor(() => expect(api.moderate).toHaveBeenCalledTimes(1))
+
+    // Reviewer clicks Mod C while Mod A's request is still in flight.
+    fireEvent.click(screen.getByRole('button', { name: /Mod C/ }))
+    await screen.findByRole('heading', { name: 'Mod C' })
+
+    // When Mod A finishes, selection must remain on Mod C instead of jumping to Mod B.
+    await act(async () => {
+        resolveModerate()
+        await Promise.resolve()
+        await Promise.resolve()
+    })
+    expect(screen.getByRole('heading', { name: 'Mod C' })).toBeInTheDocument()
+})
+
+it('accepts nullable baseContentCurrent in editSchema', () => {
+    const parsed = api.editSchema.parse(
+        editProposal({ id: 99, baseMarkerVersion: null, baseContentCurrent: null }),
+    )
+    expect(parsed.baseContentCurrent).toBeNull()
+})

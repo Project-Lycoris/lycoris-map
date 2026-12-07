@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router'
 import { DesignButton } from '@/shared/ui/design-primitives'
 import { ApiError } from '@/shared/api/ApiError'
+import type { Marker } from '@/shared/api/markers'
 import { markerTextSchema, type MarkerText } from '@/shared/api/markerWrites'
 import { FacilityTags } from '@/features/places/FacilityTags'
 import { VenueTag } from '@/features/places/VenueTag'
@@ -473,7 +474,31 @@ export function AllPlaces() {
                                     setEditSession(null)
                                 }
                             }}
-                            onSaved={(markerId) => {
+                            onSaved={(markerId, updated) => {
+                                if (updated && updated.id === markerId) {
+                                    client.setQueriesData<api.AdminMarkerPage>(
+                                        { queryKey: [...work.prefix, 'all-search'] },
+                                        (page) => {
+                                            if (!page) return page
+                                            let changed = false
+                                            const nextItems = page.items.map((item) => {
+                                                if (
+                                                    item.id === markerId &&
+                                                    updated.version >= item.version
+                                                ) {
+                                                    changed = true
+                                                    return {
+                                                        ...item,
+                                                        ...updated,
+                                                        reviewNote: item.reviewNote,
+                                                    }
+                                                }
+                                                return item
+                                            })
+                                            return changed ? { ...page, items: nextItems } : page
+                                        },
+                                    )
+                                }
                                 if (selectedIdRef.current === markerId) setRejecting(false)
                                 void commit()
                             }}
@@ -554,13 +579,14 @@ function AllPlaceDetail({
     onApprove: () => void
     onEdit: () => void
     onCloseEdit: (markerId: number, sessionId: number) => void
-    onSaved: (markerId: number) => void
+    onSaved: (markerId: number, updated?: Marker) => void
     onEditConflict: (marker: api.AdminMarker, sessionId: number) => void
     onToggleActive: (marker: api.AdminMarker, action: 'disable' | 'restore') => Promise<unknown>
 }) {
     const ui = useAdminUi()
     const [confirmAction, setConfirmAction] = useState<'disable' | 'restore' | null>(null)
     const [error, setError] = useState('')
+    const [savingEdit, setSavingEdit] = useState(false)
     const editSessionIdRef = useRef<number | null>(editSession?.id ?? null)
     editSessionIdRef.current = editSession?.id ?? null
     useEffect(() => {
@@ -637,7 +663,7 @@ function AllPlaceDetail({
                             setError('')
                             onApprove()
                         }}
-                        disabled={versionConflicted}
+                        disabled={versionConflicted || savingEdit}
                     >
                         {ui.message('Approve')}
                     </DesignButton>
@@ -693,8 +719,9 @@ function AllPlaceDetail({
                     conflictedMarkerVersion={conflictedMarkerVersion}
                     isVersionConflicted={isVersionConflicted}
                     onConflictSync={onVersionConflictSync}
+                    onSavingChange={setSavingEdit}
                     close={() => onCloseEdit(marker.id, editSession.id)}
-                    saved={() => onSaved(marker.id)}
+                    saved={(updated) => onSaved(marker.id, updated)}
                     onConflict={(message, baseVersion) => {
                         if (editSessionIdRef.current === editSession.id) {
                             setConfirmAction(null)
@@ -750,6 +777,7 @@ export function AllPlaceEditor({
     conflictedMarkerVersion,
     isVersionConflicted,
     onConflictSync,
+    onSavingChange,
     close,
     saved,
     onConflict,
@@ -758,8 +786,9 @@ export function AllPlaceEditor({
     conflictedMarkerVersion?: number | undefined
     isVersionConflicted?: ((version: number) => boolean) | undefined
     onConflictSync?: ((baseVersion: number) => void) | undefined
+    onSavingChange?: ((saving: boolean) => void) | undefined
     close: () => void
-    saved?: () => void
+    saved?: (updated?: Marker) => void
     onConflict?: (message: string, baseVersion: number) => void
 }) {
     const ui = useAdminUi(),
@@ -773,6 +802,12 @@ export function AllPlaceEditor({
     isVersionConflictedRef.current = isVersionConflicted
     const onConflictSyncRef = useRef(onConflictSync)
     onConflictSyncRef.current = onConflictSync
+    const onSavingChangeRef = useRef(onSavingChange)
+    onSavingChangeRef.current = onSavingChange
+    useEffect(() => {
+        onSavingChangeRef.current?.(saving)
+    }, [saving])
+    useEffect(() => () => onSavingChangeRef.current?.(false), [])
     const baseConflicted =
         conflictedMarkerVersion !== undefined && baseVersion <= conflictedMarkerVersion
     useEffect(() => {
@@ -851,7 +886,7 @@ export function AllPlaceEditor({
                                     .then((result) => {
                                         setPending(null)
                                         if (abortedByConflict || result === null) return
-                                        saved?.()
+                                        saved?.(result)
                                         close()
                                     })
                                     .catch((reason: unknown) => {

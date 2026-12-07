@@ -226,6 +226,11 @@ function interpretSingleKeepalive(
     items: ReviewItem[],
     result: KeepaliveFetchResult,
 ): KeepaliveChunkOutcome {
+    // Single-item moderation endpoints never embed failures inside a 2xx response,
+    // so 2xx headers confirm the mutation even if the response body stalls on a surviving page.
+    if (result.response?.ok) {
+        return { okItems: items, failedItems: [], conflictItems: [], failures: [] }
+    }
     if (!result.bodyComplete) {
         return {
             okItems: [],
@@ -235,9 +240,6 @@ function interpretSingleKeepalive(
                 'The outcome could not be confirmed. Refresh and inspect the item before trying again.',
             ],
         }
-    }
-    if (result.response?.ok) {
-        return { okItems: items, failedItems: [], conflictItems: [], failures: [] }
     }
     const apiError = result.response
         ? new ApiError(result.response.status, result.bodyText || `HTTP ${result.response.status}`)
@@ -479,7 +481,7 @@ export function useUndoQueue({
     language: Language
     /** Originating administrator publicId sent via X-Lycoris-Actor on keepalive flushes. */
     actorPublicId?: string | undefined
-    onRestore: (items: ReviewItem[]) => void
+    onRestore: (items: ReviewItem[], options?: { select?: boolean }) => void
     onCommit: (items: ReviewItem[]) => Promise<unknown> | void
     onConflict?: (items: ReviewItem[], shouldRefresh: boolean) => Promise<unknown> | void
 }) {
@@ -943,7 +945,7 @@ export function useUndoQueue({
                 keepaliveOutcomes.current.delete(id)
                 reconcileKeepaliveOnly(entry, priorKeepalive)
             }
-            onRestoreRef.current(entry.items)
+            onRestoreRef.current(entry.items, { select: true })
             return true
         },
         [drop, reconcileKeepaliveOnly],
@@ -1085,6 +1087,9 @@ export function useUndoQueue({
     useEffect(() => {
         mountedRef.current = true
         const hide = () => flush(true)
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === 'hidden') flush(true)
+        }
         const reportUnsentBytes = () => {
             if (!isCurrentRef.current()) return 0
             const unsent: QueueEntry[] = []
@@ -1101,16 +1106,18 @@ export function useUndoQueue({
             return unsent.length ? pendingKeepaliveBytes(unsent) : 0
         }
         window.addEventListener('pagehide', hide)
+        document.addEventListener('visibilitychange', handleVisibilityChange)
         const unregisterBeforeUnload = registerUnsentReporter(reportUnsentBytes)
         detachListenersRef.current = () => {
             window.removeEventListener('pagehide', hide)
+            document.removeEventListener('visibilitychange', handleVisibilityChange)
             unregisterBeforeUnload()
         }
         return () => {
             mountedRef.current = false
             flush(false)
-            // Keep pagehide/beforeunload active until any in-flight flush waiting
-            // for the session lock has actually dispatched every item.
+            // Keep pagehide/visibilitychange/beforeunload active until any in-flight flush
+            // waiting for the session lock has actually dispatched every item.
             maybeDetachListeners()
         }
     }, [flush, maybeDetachListeners])

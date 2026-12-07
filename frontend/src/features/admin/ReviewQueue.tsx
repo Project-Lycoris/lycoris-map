@@ -290,14 +290,36 @@ export function ReviewQueue() {
         return sort === 'oldest' ? searched : searched.reverse()
     }, [queue, search, filter, sort])
 
-    const restore = useCallback((items: ReviewItem[]) => {
-        setRemoved((previous) => {
-            const next = new Set(previous)
-            for (const item of items) next.delete(item.key)
-            return next
-        })
-        setSelected((previous) => items[0]?.key ?? previous)
-    }, [])
+    const searchRef = useRef(search)
+    searchRef.current = search
+    const filterRef = useRef(filter)
+    filterRef.current = filter
+    const filteredRef = useRef(filtered)
+    filteredRef.current = filtered
+    const selectedRef = useRef(selected)
+    selectedRef.current = selected
+
+    const restore = useCallback(
+        (items: ReviewItem[], options?: { select?: boolean }) => {
+            setRemoved((previous) => {
+                const next = new Set(previous)
+                for (const item of items) next.delete(item.key)
+                return next
+            })
+            setSelected((previous) => {
+                // Only take over selection on explicit user undo or when nothing is selected;
+                // background failure/conflict restores must not remount an active detail form.
+                if (!options?.select && previous !== null) return previous
+                const first = items[0]
+                if (!first) return previous
+                const visibleInFilter =
+                    itemMatches(first, searchRef.current) &&
+                    (filterRef.current === 'all' || first.kind === filterRef.current)
+                return visibleInFilter ? first.key : previous
+            })
+        },
+        [],
+    )
     const commit = useCallback(
         (items: ReviewItem[]) => {
             setChecked((previous) => {
@@ -457,10 +479,15 @@ export function ReviewQueue() {
 
     const selectedItem = filtered.find((item) => item.key === selected) ?? null
 
-    const removeAndSelectNext = (items: ReviewItem[]) => {
+    const removeAndSelectNext = (
+        items: ReviewItem[],
+        options?: { onlyIfSelected?: string },
+    ) => {
         const keys = new Set(items.map((item) => item.key))
-        const index = filtered.findIndex((item) => item.key === selected)
-        const remaining = filtered.filter((item) => !keys.has(item.key))
+        const currentFiltered = filteredRef.current
+        const currentSelected = selectedRef.current
+        const index = currentFiltered.findIndex((item) => item.key === currentSelected)
+        const remaining = currentFiltered.filter((item) => !keys.has(item.key))
         const next = remaining[Math.min(Math.max(index, 0), Math.max(remaining.length - 1, 0))]
         setRemoved((previous) => new Set([...previous, ...keys]))
         setChecked((previous) => {
@@ -469,7 +496,9 @@ export function ReviewQueue() {
             for (const key of keys) nextChecked.delete(key)
             return nextChecked
         })
-        setSelected(next?.key ?? null)
+        if (options?.onlyIfSelected === undefined || currentSelected === options.onlyIfSelected) {
+            setSelected(next?.key ?? null)
+        }
     }
 
     const approve = (item: ReviewItem) => {
@@ -524,12 +553,18 @@ export function ReviewQueue() {
             }
             throw error
         }
-        removeAndSelectNext([item])
+        removeAndSelectNext([item], { onlyIfSelected: item.key })
         commit([item])
     }
-    const selectedItems = filtered
-        .map((item) => checked.get(item.key))
-        .filter((item): item is ReviewItem => item !== undefined)
+    // Include every checked item still in the queue (matching the banner's `checked.size`),
+    // even if the reviewer switched filters or search after checking earlier items.
+    const selectedItems = useMemo(() => {
+        const items = queue
+            .map((item) => checked.get(item.key))
+            .filter((item): item is ReviewItem => item !== undefined)
+        items.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id - b.id)
+        return sort === 'oldest' ? items : items.reverse()
+    }, [queue, checked, sort])
     const isCapturedMarkerConflicted = (item: ReviewItem) =>
         item.kind === 'marker' &&
         (conflictedMarkerVersions.get(item.marker.id) ?? -Infinity) >= item.marker.version
