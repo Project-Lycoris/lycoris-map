@@ -158,7 +158,12 @@ export function useUndoQueue({
 
     const execute = useCallback(
         async (entry: QueueEntry) => {
-            if (entry.status !== 'pending') return
+            if (
+                entry.status !== 'pending' ||
+                !entries.current.includes(entry) ||
+                !entry.items.length
+            )
+                return
             timers.current.delete(entry.id)
             entry.status = 'sending'
             bump()
@@ -422,6 +427,48 @@ export function useUndoQueue({
         [bump],
     )
 
+    const cancelConflicted = useCallback(
+        (predicate: (item: ReviewItem) => boolean) => {
+            const restored: ReviewItem[] = []
+            let changed = false
+            const nextEntries: QueueEntry[] = []
+            for (const entry of entries.current) {
+                if (entry.status !== 'pending') {
+                    nextEntries.push(entry)
+                    continue
+                }
+                const kept: ReviewItem[] = []
+                for (const item of entry.items) {
+                    if (predicate(item)) {
+                        restored.push(item)
+                        changed = true
+                    } else {
+                        kept.push(item)
+                    }
+                }
+                if (kept.length === 0) {
+                    const timer = timers.current.get(entry.id)
+                    if (timer !== undefined) window.clearTimeout(timer)
+                    timers.current.delete(entry.id)
+                    entry.items = []
+                    changed = true
+                } else {
+                    if (kept.length !== entry.items.length) {
+                        entry.skippedUnverified += entry.items.length - kept.length
+                        entry.items = kept
+                    }
+                    nextEntries.push(entry)
+                }
+            }
+            if (changed) {
+                entries.current = nextEntries
+                bump()
+            }
+            if (restored.length) onRestore(restored)
+        },
+        [bump, onRestore],
+    )
+
     return {
         entries: entries.current,
         version,
@@ -429,6 +476,7 @@ export function useUndoQueue({
         report,
         undo,
         undoLatest,
+        cancelConflicted,
         dismiss: drop,
         flush,
     }

@@ -213,3 +213,56 @@ it('parses repaired legacy edit proposals with imported markerId 0 and unknown s
     expect(edits[0]!.category).toBe('baby_room')
     expect(edits[0]!.categories).toEqual(['baby_room', 'self_definition'])
 })
+
+it('sends status-preserving admin edits to the dedicated /content endpoint so 0013 fails closed', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+        json({
+            id: 7,
+            version: 2,
+            lat: 31.2,
+            lng: 121.4,
+            category: 'accessible_toilet',
+            categories: ['accessible_toilet'],
+            title: 'Fixed rejected place',
+            description: null,
+            sourceLanguage: 'zh',
+            contentLanguage: 'zh',
+            isPublic: true,
+            username: 'alice',
+            userPublicId: null,
+            clientRequestId: null,
+            isActive: true,
+            openTimeStart: '08:00',
+            openTimeEnd: '22:00',
+            reviewStatus: 'REJECTED',
+            lastEditedBy: 'admin',
+            lastEditedByPublicId: 'A',
+            lastEditedByOwner: false,
+            markImage: null,
+            createdAt: '2026-10-18T06:50:15Z',
+            updatedAt: '2026-10-18T06:55:15Z',
+        }),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    const updated = await api.editMarker(
+        7,
+        {
+            title: 'Fixed rejected place',
+            category: 'accessible_toilet',
+            categories: ['accessible_toilet'],
+            openingHoursNote: '',
+            venueType: null,
+            description: '',
+            isPublic: true,
+            openTimeStart: '08:00',
+            openTimeEnd: '22:00',
+            language: 'zh',
+        },
+        new AbortController().signal,
+    )
+    expect(updated.reviewStatus).toBe('REJECTED')
+    expect(fetcher).toHaveBeenCalledWith(
+        '/api/admin/markers/7/content?lang=zh',
+        expect.objectContaining({ method: 'PATCH' }),
+    )
+})

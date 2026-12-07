@@ -1017,6 +1017,29 @@ async fn admin_pending_all_reject_and_translation_invalidation() {
         0
     );
 
+    // 显式状态保留编辑路由 `/content`：编辑已驳回点位时必须保留 REJECTED 状态与拒绝理由。
+    let rejected_edited = patch(
+        &env,
+        &format!("/api/admin/markers/{pending_id}/content"),
+        json!({
+            "language": "zh",
+            "title": "驳回后勘误标题",
+        }),
+        Some(admin.as_str()),
+    )
+    .await;
+    assert_eq!(
+        rejected_edited.status,
+        StatusCode::OK,
+        "{}",
+        rejected_edited.text()
+    );
+    let rejected_edited_json = rejected_edited.json();
+    assert_marker_shape(&rejected_edited_json);
+    assert_eq!(rejected_edited_json["title"], "驳回后勘误标题");
+    assert_eq!(rejected_edited_json["reviewStatus"], "REJECTED");
+    assert_eq!(rejected_edited_json["version"], json!(2));
+
     // 管理员写译文：原文不变；`?lang=en` 读到译文，`?lang=zh` 读原文。
     let translated = patch(
         &env,

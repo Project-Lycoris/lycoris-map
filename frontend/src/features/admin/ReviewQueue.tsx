@@ -118,6 +118,12 @@ export function ReviewQueue() {
     const [conflictedLegacyEditsAt, setConflictedLegacyEditsAt] = useState<Map<string, number>>(
         () => new Map(),
     )
+    const [conflictedNullBaseEditKeys, setConflictedNullBaseEditKeys] = useState<Set<string>>(
+        () => new Set(),
+    )
+    const cancelConflictedRef = useRef<((predicate: (item: ReviewItem) => boolean) => void) | null>(
+        null,
+    )
     const refetchingListVersions = useRef<Map<string, number>>(new Map())
     const refetchingDetailVersions = useRef<Map<string, number>>(new Map())
     const staleKeys = new Set<string>()
@@ -133,11 +139,21 @@ export function ReviewQueue() {
                 conflictedMarkerKeys.add(item.key)
                 blockedApproveKeys.add(item.key)
             }
-        } else if (item.kind === 'edit' && item.edit.currentMarkerVersion == null) {
-            const rejectedGen = conflictedLegacyEditsAt.get(item.key)
-            if (rejectedGen !== undefined && listSuccessGeneration.current <= rejectedGen) {
-                verifyingKeys.add(item.key)
+        } else if (item.kind === 'edit') {
+            if (
+                item.edit.baseMarkerVersion === null &&
+                conflictedNullBaseEditKeys.has(item.key)
+            ) {
+                // Both 0013 and post-0016 always return 409 when base_marker_version is NULL;
+                // once a 409 confirms it, keep the proposal permanently stale across refreshes.
+                staleKeys.add(item.key)
                 blockedApproveKeys.add(item.key)
+            } else if (item.edit.currentMarkerVersion == null) {
+                const rejectedGen = conflictedLegacyEditsAt.get(item.key)
+                if (rejectedGen !== undefined && listSuccessGeneration.current <= rejectedGen) {
+                    verifyingKeys.add(item.key)
+                    blockedApproveKeys.add(item.key)
+                }
             }
         }
     }
@@ -301,14 +317,30 @@ export function ReviewQueue() {
     )
     const handleConflict = useCallback(
         (items: ReviewItem[], shouldRefresh: boolean) => {
+            const batchMarkerMaxVersions = new Map<number, number>()
+            const batchEditMaxVersions = new Map<string, number | null>()
+            for (const item of items) {
+                if (item.kind === 'marker') {
+                    const existing = batchMarkerMaxVersions.get(item.marker.id)
+                    if (existing === undefined || item.marker.version > existing)
+                        batchMarkerMaxVersions.set(item.marker.id, item.marker.version)
+                } else if (item.kind === 'edit') {
+                    const seenVersion = item.edit.currentMarkerVersion ?? null
+                    const existing = batchEditMaxVersions.get(item.key)
+                    if (existing === undefined) {
+                        batchEditMaxVersions.set(item.key, seenVersion)
+                    } else if (seenVersion === null || (existing !== null && seenVersion > existing)) {
+                        batchEditMaxVersions.set(item.key, seenVersion)
+                    }
+                }
+            }
             setConflictedMarkerVersions((previous) => {
                 let changed = false
                 const next = new Map(previous)
-                for (const item of items) {
-                    if (item.kind !== 'marker') continue
-                    const existing = next.get(item.marker.id)
-                    if (existing === undefined || item.marker.version > existing) {
-                        next.set(item.marker.id, item.marker.version)
+                for (const [markerId, version] of batchMarkerMaxVersions) {
+                    const existing = next.get(markerId)
+                    if (existing === undefined || version > existing) {
+                        next.set(markerId, version)
                         changed = true
                     }
                 }
@@ -329,6 +361,19 @@ export function ReviewQueue() {
                 }
                 return changed ? next : previous
             })
+            setConflictedNullBaseEditKeys((previous) => {
+                let changed = false
+                const next = new Set(previous)
+                for (const item of items) {
+                    if (item.kind !== 'edit') continue
+                    if (item.edit.baseMarkerVersion !== null) continue
+                    if (!next.has(item.key)) {
+                        next.add(item.key)
+                        changed = true
+                    }
+                }
+                return changed ? next : previous
+            })
             setConflictedLegacyEditsAt((previous) => {
                 let changed = false
                 const next = new Map(previous)
@@ -336,6 +381,7 @@ export function ReviewQueue() {
                 for (const item of items) {
                     if (item.kind !== 'edit') continue
                     if (item.edit.currentMarkerVersion != null) continue
+                    if (item.edit.baseMarkerVersion === null) continue
                     const existing = next.get(item.key)
                     if (existing === undefined || currentGen > existing) {
                         next.set(item.key, currentGen)
@@ -343,6 +389,22 @@ export function ReviewQueue() {
                     }
                 }
                 return changed ? next : previous
+            })
+            cancelConflictedRef.current?.((queued) => {
+                if (queued.kind === 'marker') {
+                    const maxVersion = batchMarkerMaxVersions.get(queued.marker.id)
+                    return maxVersion !== undefined && queued.marker.version <= maxVersion
+                }
+                if (queued.kind === 'edit') {
+                    if (!batchEditMaxVersions.has(queued.key)) return false
+                    const maxVersion = batchEditMaxVersions.get(queued.key)
+                    return (
+                        maxVersion == null ||
+                        queued.edit.currentMarkerVersion == null ||
+                        queued.edit.currentMarkerVersion <= maxVersion
+                    )
+                }
+                return false
             })
             setChecked((previous) => {
                 if (!items.some((item) => previous.has(item.key))) return previous
@@ -368,6 +430,7 @@ export function ReviewQueue() {
         onCommit: commit,
         onConflict: handleConflict,
     })
+    cancelConflictedRef.current = undo.cancelConflicted
 
     useEffect(() => {
         if (selected && filtered.some((item) => item.key === selected)) return
@@ -880,6 +943,11 @@ export function ReviewQueue() {
                         verifying={selectedItem ? verifyingKeys.has(selectedItem.key) : false}
                         versionConflicted={
                             selectedItem ? conflictedMarkerKeys.has(selectedItem.key) : false
+                        }
+                        permanentlyStale={
+                            selectedItem?.kind === 'edit' &&
+                            selectedItem.edit.baseMarkerVersion === null &&
+                            conflictedNullBaseEditKeys.has(selectedItem.key)
                         }
                     />
                 </div>

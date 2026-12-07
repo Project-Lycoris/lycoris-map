@@ -193,7 +193,7 @@ export async function batchModerate(items: BatchRequestItem[], signal: AbortSign
 export async function editMarker(value: number, text: MarkerText, signal: AbortSignal) {
     const payload = markerTextSchema.parse(text)
     return markerSchema.parse(
-        await request(`${prefix}/${id.parse(value)}`, {
+        await request(`${prefix}/${id.parse(value)}/content`, {
             method: 'PATCH',
             json: payload,
             query: { lang: payload.language },

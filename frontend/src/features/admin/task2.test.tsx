@@ -618,3 +618,117 @@ it('keeps All Places approve/reject disabled after a failed 409 conflict refresh
     await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
     expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled()
 })
+
+it('closes an already-open All Places editor when Approve conflicts and refresh fails', async () => {
+    vi.mocked(api.searchMarkers)
+        .mockResolvedValueOnce(
+            page([
+                adminMarker({
+                    id: 2,
+                    title: 'Open editor v1',
+                    version: 1,
+                    reviewStatus: 'PENDING',
+                }),
+            ]),
+        )
+        .mockRejectedValueOnce(new Error('search refresh failed'))
+        .mockResolvedValue(
+            page([
+                adminMarker({
+                    id: 2,
+                    title: 'Open editor v2',
+                    version: 2,
+                    reviewStatus: 'PENDING',
+                }),
+            ]),
+        )
+    vi.mocked(api.moderate).mockRejectedValueOnce(new ApiError(409, 'stale'))
+    mount('/admin/all?markerId=2')
+    await screen.findByRole('heading', { name: 'Open editor v1' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    expect(screen.getByRole('region', { name: 'Edit place content' })).toBeInTheDocument()
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    vi.useRealTimers()
+
+    await screen.findByRole('heading', { name: 'Open editor v1' })
+    expect(screen.queryByRole('region', { name: 'Edit place content' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled()
+    expect(api.editMarker).not.toHaveBeenCalled()
+
+    await act(async () => {
+        await client.invalidateQueries()
+    })
+    await screen.findByRole('heading', { name: 'Open editor v2' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled())
+})
+
+it('clears the stale Save confirmation, closes the editor, and refreshes when PATCH returns 409', async () => {
+    vi.mocked(api.searchMarkers)
+        .mockResolvedValueOnce(
+            page([
+                adminMarker({
+                    id: 5,
+                    title: 'Active place v1',
+                    version: 1,
+                    deactivated: false,
+                }),
+            ]),
+        )
+        .mockResolvedValue(
+            page([
+                adminMarker({
+                    id: 5,
+                    title: 'Active place v1',
+                    version: 2,
+                    deactivated: true,
+                }),
+            ]),
+        )
+    vi.mocked(api.editMarker).mockRejectedValueOnce(new ApiError(409, '点位已停用'))
+    mount('/admin/all?markerId=5')
+    await screen.findByRole('heading', { name: 'Active place v1' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Edited title' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    const confirm = screen.getByRole('alertdialog')
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Confirm' }))
+
+    await screen.findByText('The item changed. Review the refreshed list.')
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Edit place content' })).not.toBeInTheDocument()
+    await waitFor(() => expect(api.searchMarkers).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled())
+    expect(screen.getByRole('button', { name: 'Restore' })).toBeInTheDocument()
+})
+
+it('dismisses the confirmation and reports server update required on empty 404 from a 0013 instance', async () => {
+    vi.mocked(api.searchMarkers).mockResolvedValue(
+        page([
+            adminMarker({
+                id: 6,
+                title: 'Rejected place',
+                reviewStatus: 'REJECTED',
+                deactivated: false,
+            }),
+        ]),
+    )
+    vi.mocked(api.editMarker).mockRejectedValueOnce(new ApiError(404, 'HTTP 404'))
+    mount('/admin/all?markerId=6')
+    await screen.findByRole('heading', { name: 'Rejected place' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Confirm' }),
+    )
+
+    await screen.findByText('Server update required')
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+})

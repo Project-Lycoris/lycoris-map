@@ -1956,6 +1956,50 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
     .fetch_one(&retry_pool)
     .await
     .unwrap();
+    // P2-R16：模拟 0013 实例在 0021 步骤 1.5 分批扫描间隙，已把原本 v2 的点位编辑升级至 v3（标题已变），
+    // 使原先 base_marker_version=3、base_content 带旧标题的提案在 0021 扫描时恰好满足 base_marker_version = m.version；
+    // 步骤 1.5a 必须识别完整 base_content 快照不符并置空其基线，防止 0013 或后续审批凭版本号相等放过。
+    let raced_v3_marker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO map_markers (lat, lng, category, categories, title, source_language, is_public, is_active,
+            review_status, username, user_public_id, last_edited_by_owner, version, deactivated, last_deactivated_version, created_at, updated_at)
+         VALUES (31.243, 121.483, 'baby_room', ARRAY['baby_room'], '0013并发升级后新标题', 'zh', true, true,
+            'APPROVED', 'legacy-u', $1, false, 3, false, 0, now(), now())
+         RETURNING id",
+    )
+    .bind(&owner_str)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
+    let raced_v3_old_title_base = json!({
+        "category": "baby_room",
+        "categories": ["baby_room"],
+        "opening_hours_note": Value::Null,
+        "title": "0013并发升级前旧标题",
+        "description": Value::Null,
+        "source_language": "zh",
+        "lat": format!("{:016x}", 31.243_f64.to_bits()),
+        "lng": format!("{:016x}", 121.483_f64.to_bits()),
+        "is_public": true,
+        "is_active": true,
+        "open_time_start": Value::Null,
+        "open_time_end": Value::Null,
+        "venue_type": Value::Null,
+        "deactivated": false,
+        "last_deactivated_version": 0,
+    });
+    let retry_raced_v3_prop_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.243, 121.483, '0013并发升级前旧标题', 'baby_room', ARRAY['baby_room'],
+            '0013分批并发升v3后被步骤1.5a捕获的旧快照提案', true, true, 3, $3, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(raced_v3_marker_id)
+    .bind(&owner_str)
+    .bind(&raced_v3_old_title_base)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
     up_to_20.run(&retry_pool).await.unwrap();
 
     // 锁住第 1,001 条提案并给 0021 设置短 lock_timeout：
@@ -2143,6 +2187,7 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         retry_higher_ver_trunc_prop_id,
         retry_higher_ver_null_base_prop_id,
         retry_higher_ver_matching_cat_old_title_prop_id,
+        retry_raced_v3_prop_id,
     ] {
         let row = after_v3_pending
             .iter()
@@ -2160,6 +2205,67 @@ async fn upgrade_from_populated_0013_preserves_in_flight_upload_and_backfills_re
         assert!(
             matches!(res, Err(WriteError::Conflict(_))),
             "点位版本递增至 3 后，原 base_marker_version=3 提案 {prop_id} 仍必须返回 409，实际: {res:?}"
+        );
+    }
+    // P2-R16 运行时守卫验证（不依赖 0021 清理）：
+    // 1) base_marker_version == m.version(3) 但 base_content 标题过期 -> list_pending_edits 与审批均必须拒绝（409）；
+    // 2) base_marker_version(4) > m.version(3) 即使 base_content 恰好与当前 v3 内容一致 -> 也必须拒绝（409）。
+    let runtime_equal_ver_obsolete_prop_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.242, 121.482, '过期的历史旧标题', 'baby_room', ARRAY['baby_room'],
+            '运行时版本相等但快照过期提案', true, true, 3, $3, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(valid_v2_marker_id)
+    .bind(&owner_str)
+    .bind(&higher_ver_matching_cat_old_title_base)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
+    let mut matching_v3_base = higher_ver_matching_cat_old_title_base.clone();
+    matching_v3_base["title"] = json!("迁移后管理员新标题");
+    let runtime_future_ver_matching_prop_id: i64 = sqlx::query_scalar(
+        "INSERT INTO marker_edit_proposals (marker_id, marker_lat, marker_lng, marker_title, category, categories, title,
+            is_public, is_active, base_marker_version, base_content, status, proposer_username, proposer_public_id, proposer_is_owner, created_at)
+         VALUES ($1, 31.242, 121.482, '迁移后管理员新标题', 'baby_room', ARRAY['baby_room'],
+            '运行时未来版本号提案', true, true, 4, $3, 'PENDING', 'legacy-u', $2, true, now())
+         RETURNING id",
+    )
+    .bind(valid_v2_marker_id)
+    .bind(&owner_str)
+    .bind(&matching_v3_base)
+    .fetch_one(&retry_pool)
+    .await
+    .unwrap();
+    let runtime_pending = retry_write
+        .pending_edit_proposals(&check_admin)
+        .await
+        .unwrap();
+    for (prop_id, label) in [
+        (
+            runtime_equal_ver_obsolete_prop_id,
+            "版本相等但 base_content 过期",
+        ),
+        (
+            runtime_future_ver_matching_prop_id,
+            "base_marker_version > m.version",
+        ),
+    ] {
+        let row = runtime_pending
+            .iter()
+            .find(|p| p.id == prop_id)
+            .expect("应能查到运行时验证提案");
+        assert!(
+            !row.base_content_current,
+            "{label} 的提案在列表接口必须返回 base_content_current=false"
+        );
+        let res = retry_write
+            .approve_edit_proposal(&check_admin, prop_id)
+            .await;
+        assert!(
+            matches!(res, Err(WriteError::Conflict(_))),
+            "{label} 的提案审批必须返回 409 Conflict，实际: {res:?}"
         );
     }
     let retry_approved = retry_write

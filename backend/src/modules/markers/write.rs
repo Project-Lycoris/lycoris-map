@@ -689,11 +689,16 @@ impl MarkerWriteService {
                 "关联点位已驳回，无法直接通过修改提案".to_string(),
             ));
         }
-        if proposal.base_marker_version.is_none()
-            || (proposal.base_marker_version != Some(marker.version)
-                && proposal.base_content.as_ref()
-                    != Some(&content_snapshot(&mut tx, &marker).await?))
+        // 只要存在 base_content 快照，就必须校验内容与当前点位一致（不可因版本号巧合相等而放过过期快照）；
+        // 同时拒绝历史异常导入的 future version（base_marker_version > marker.version）。
+        let baseline_current = match (proposal.base_marker_version, proposal.base_content.as_ref())
         {
+            (None, _) => false,
+            (Some(base_version), _) if base_version > marker.version => false,
+            (Some(_), Some(base)) => base == &content_snapshot(&mut tx, &marker).await?,
+            (Some(base_version), None) => base_version == marker.version,
+        };
+        if !baseline_current {
             return Err(WriteError::Conflict(MSG_STALE_VERSION.to_string()));
         }
 

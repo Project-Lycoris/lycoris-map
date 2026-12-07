@@ -69,6 +69,8 @@ pub fn router() -> Router<AppState> {
             "/api/admin/markers/{id}",
             patch(admin_update).delete(admin_delete),
         )
+        // 显式保留审核状态的内容编辑路由：0013 实例无此路由会返回 404，防止混部滚动升级期间误把 REJECTED/PENDING 自动发布。
+        .route("/api/admin/markers/{id}/content", patch(admin_update))
         .route(
             "/api/admin/markers/edit-proposals/{id}/approve",
             post(admin_approve_proposal),

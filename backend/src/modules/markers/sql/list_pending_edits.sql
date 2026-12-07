@@ -7,9 +7,9 @@ SELECT
     coalesce(
         upper(m.review_status COLLATE "C") <> 'REJECTED'
         AND p.base_marker_version IS NOT NULL
-        AND (
-            p.base_marker_version = m.version
-            OR p.base_content = jsonb_build_object(
+        AND p.base_marker_version <= m.version
+        AND CASE
+            WHEN p.base_content IS NOT NULL THEN p.base_content = jsonb_build_object(
                 'category', m.category,
                 'categories', to_jsonb(m.categories),
                 'opening_hours_note', m.opening_hours_note,
@@ -26,7 +26,8 @@ SELECT
                 'deactivated', m.deactivated,
                 'last_deactivated_version', m.last_deactivated_version
             )
-        ),
+            ELSE p.base_marker_version = m.version
+        END,
         false
     ) AS "base_content_current!"
 FROM marker_edit_proposals p

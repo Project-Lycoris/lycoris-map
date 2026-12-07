@@ -1608,30 +1608,79 @@ it('clears a checked v7 marker snapshot on Modify-and-approve 409 so bulk action
     expect(screen.queryByRole('region', { name: 'Bulk actions' })).not.toBeInTheDocument()
 })
 
-it('blocks retrying a legacy 0013 edit proposal after a 409 and failed refresh until refresh succeeds', async () => {
+it('keeps an explicit baseMarkerVersion=null 0013 edit permanently stale after 409 even when refresh succeeds', async () => {
     vi.mocked(api.readPendingMarkers).mockResolvedValue([])
     vi.mocked(api.readEdits)
         .mockResolvedValueOnce([
             editProposal({
                 id: 62,
                 markerId: 9,
-                markerTitle: 'Legacy 0013 edit',
+                markerTitle: 'Legacy null-base 0013 edit',
                 baseMarkerVersion: null,
+            }),
+        ])
+        .mockResolvedValue([
+            editProposal({
+                id: 62,
+                markerId: 9,
+                markerTitle: 'Legacy null-base 0013 edit refreshed',
+                baseMarkerVersion: null,
+            }),
+        ])
+    vi.mocked(api.moderate).mockRejectedValueOnce(new ApiError(409, 'stale'))
+    mount('/admin?item=edit-62')
+    await screen.findByRole('heading', { name: 'Current place title' }, { timeout: 1000 })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled(), {
+        timeout: 1000,
+    })
+
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+    })
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+    })
+    vi.useRealTimers()
+
+    // Even after conflict refresh succeeds, an explicit null baseMarkerVersion will always 409
+    // on both 0013 and post-0016 servers, so Approve must stay permanently disabled.
+    await screen.findByRole('heading', { name: 'Current place title' }, { timeout: 1000 })
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeDisabled()
+    expect(screen.getAllByText('Out of date').length).toBeGreaterThan(0)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(api.readEdits).toHaveBeenCalledTimes(3), { timeout: 1500 })
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeDisabled()
+})
+
+it('blocks retrying a legacy edit without baseMarkerVersion after a 409 and failed refresh until refresh succeeds', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([])
+    vi.mocked(api.readEdits)
+        .mockResolvedValueOnce([
+            editProposal({
+                id: 63,
+                markerId: 9,
+                markerTitle: 'Legacy omitted-base edit',
+                baseMarkerVersion: undefined,
             }),
         ])
         .mockRejectedValueOnce(new Error('list refresh failed'))
         .mockResolvedValue([
             editProposal({
-                id: 62,
+                id: 63,
                 markerId: 9,
-                markerTitle: 'Legacy 0013 edit refreshed',
-                baseMarkerVersion: null,
+                markerTitle: 'Legacy omitted-base edit refreshed',
+                baseMarkerVersion: undefined,
             }),
         ])
     vi.mocked(api.moderate)
         .mockRejectedValueOnce(new ApiError(409, 'stale'))
         .mockResolvedValueOnce(undefined)
-    mount('/admin?item=edit-62')
+    mount('/admin?item=edit-63')
     await screen.findByRole('heading', { name: 'Current place title' }, { timeout: 1000 })
     await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled(), {
         timeout: 1000,
@@ -1654,7 +1703,7 @@ it('blocks retrying a legacy 0013 edit proposal after a 409 and failed refresh u
     fireEvent.keyDown(window, { key: 'a' })
     expect(api.moderate).toHaveBeenCalledTimes(1)
 
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Legacy 0013 edit' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Legacy omitted-base edit' }))
     const bulk = screen.getByRole('region', { name: 'Bulk actions' })
     fireEvent.click(within(bulk).getByRole('button', { name: 'Approve' }))
     expect(api.batchModerate).not.toHaveBeenCalled()
@@ -1664,6 +1713,54 @@ it('blocks retrying a legacy 0013 edit proposal after a 409 and failed refresh u
     await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled(), {
         timeout: 1500,
     })
+})
+
+it('cancels a queued bulk Approve for v7 if an in-flight Modify and approve returns 409 during the undo window', async () => {
+    vi.mocked(api.readPendingMarkers)
+        .mockResolvedValueOnce([pendingMarker({ id: 1, title: 'Queued conflict v7', version: 7 })])
+        .mockResolvedValue([pendingMarker({ id: 1, title: 'Queued conflict v8', version: 8 })])
+    let rejectModify!: (reason: unknown) => void
+    vi.mocked(api.moderate).mockImplementationOnce(
+        () =>
+            new Promise<void>((_, reject) => {
+                rejectModify = reject
+            }),
+    )
+    mount()
+    await screen.findByRole('heading', { name: 'Queued conflict v7' })
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Queued conflict v7' }))
+
+    vi.useFakeTimers()
+    try {
+        // Start Modify and approve (stays in flight)
+        fireEvent.click(screen.getByRole('button', { name: 'Modify and approve' }))
+        fireEvent.click(screen.getByRole('button', { name: 'Approve with changes' }))
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(0)
+        })
+        expect(api.moderate).toHaveBeenCalledTimes(1)
+
+        // Schedule bulk Approve while Modify and approve is still in flight
+        const bulk = screen.getByRole('region', { name: 'Bulk actions' })
+        fireEvent.click(within(bulk).getByRole('button', { name: 'Approve' }))
+
+        // 409 arrives inside the 5s undo window and must cancel the queued v7 bulk entry.
+        await act(async () => {
+            rejectModify(new ApiError(409, 'stale'))
+            await vi.advanceTimersByTimeAsync(0)
+        })
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(5000)
+        })
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(0)
+        })
+    } finally {
+        vi.useRealTimers()
+    }
+
+    expect(api.batchModerate).not.toHaveBeenCalled()
+    await screen.findByRole('heading', { name: 'Queued conflict v8' })
 })
 
 it('disables an already-open Modify and approve form if a refresh reports the underlying marker REJECTED', async () => {

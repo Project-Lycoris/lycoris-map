@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router'
 import { DesignButton } from '@/shared/ui/design-primitives'
+import { ApiError } from '@/shared/api/ApiError'
 import { markerTextSchema, type MarkerText } from '@/shared/api/markerWrites'
 import { FacilityTags } from '@/features/places/FacilityTags'
 import { VenueTag } from '@/features/places/VenueTag'
@@ -128,6 +129,11 @@ export function AllPlaces() {
     const [conflictedVersions, setConflictedVersions] = useState<Map<number, number>>(
         () => new Map(),
     )
+    const selectedIdRef = useRef<number | null>(selectedId)
+    selectedIdRef.current = selectedId
+    const cancelConflictedRef = useRef<((predicate: (item: ReviewItem) => boolean) => void) | null>(
+        null,
+    )
     const selectedVersionConflicted =
         selected != null && (conflictedVersions.get(selected.id) ?? -Infinity) >= selected.version
 
@@ -148,19 +154,36 @@ export function AllPlaces() {
     )
     const handleConflict = useCallback(
         (list: ReviewItem[], shouldRefresh: boolean) => {
+            const batchMaxVersions = new Map<number, number>()
+            for (const item of list) {
+                if (item.kind !== 'marker') continue
+                const existing = batchMaxVersions.get(item.marker.id)
+                if (existing === undefined || item.marker.version > existing)
+                    batchMaxVersions.set(item.marker.id, item.marker.version)
+            }
             setConflictedVersions((previous) => {
                 let changed = false
                 const next = new Map(previous)
-                for (const item of list) {
-                    if (item.kind !== 'marker') continue
-                    const existing = next.get(item.marker.id)
-                    if (existing === undefined || item.marker.version > existing) {
-                        next.set(item.marker.id, item.marker.version)
+                for (const [markerId, version] of batchMaxVersions) {
+                    const existing = next.get(markerId)
+                    if (existing === undefined || version > existing) {
+                        next.set(markerId, version)
                         changed = true
                     }
                 }
                 return changed ? next : previous
             })
+            if (batchMaxVersions.size) {
+                cancelConflictedRef.current?.((queued) => {
+                    if (queued.kind !== 'marker') return false
+                    const maxVersion = batchMaxVersions.get(queued.marker.id)
+                    return maxVersion !== undefined && queued.marker.version <= maxVersion
+                })
+                if (selectedIdRef.current !== null && batchMaxVersions.has(selectedIdRef.current)) {
+                    setEditing(false)
+                    setRejecting(false)
+                }
+            }
             if (!shouldRefresh) return
             return refreshModeration(client, work.prefix, work.session.scope)
         },
@@ -176,6 +199,7 @@ export function AllPlaces() {
         onCommit: commit,
         onConflict: handleConflict,
     })
+    cancelConflictedRef.current = undo.cancelConflicted
 
     const toggleActive = async (marker: api.AdminMarker) => {
         if (toggling) return
@@ -205,6 +229,7 @@ export function AllPlaces() {
         setRemoved((previous) => new Set([...previous, marker.id]))
         undo.schedule({ items: [markerItem(versioned)], decision, reason })
         setRejecting(false)
+        setEditing(false)
     }
 
     useEffect(() => {
@@ -368,17 +393,23 @@ export function AllPlaces() {
                             editing={editing}
                             busy={work.busy || toggling}
                             versionConflicted={selectedVersionConflicted}
-                            onReject={() => setRejecting(true)}
+                            onReject={() => {
+                                if (!selectedVersionConflicted) setRejecting(true)
+                            }}
                             onCancelReject={() => setRejecting(false)}
                             onRejectConfirm={(reason, expectedVersion) =>
                                 decide(selected, 'reject', reason, expectedVersion)
                             }
                             onApprove={() => decide(selected, 'approve')}
                             onEdit={() => {
-                                if (!selectedVersionConflicted) setEditing(true)
+                                if (!selectedVersionConflicted && !selected.deactivated)
+                                    setEditing(true)
                             }}
                             onCloseEdit={() => setEditing(false)}
                             onSaved={commit}
+                            onEditConflict={(marker) => {
+                                void handleConflict([markerItem(marker)], true)
+                            }}
                             onToggleActive={toggleActive}
                         />
                     ) : (
@@ -433,6 +464,7 @@ function AllPlaceDetail({
     onEdit,
     onCloseEdit,
     onSaved,
+    onEditConflict,
     onToggleActive,
 }: {
     marker: api.AdminMarker
@@ -447,6 +479,7 @@ function AllPlaceDetail({
     onEdit: () => void
     onCloseEdit: () => void
     onSaved: () => void
+    onEditConflict: (marker: api.AdminMarker) => void
     onToggleActive: (marker: api.AdminMarker) => Promise<unknown>
 }) {
     const ui = useAdminUi()
@@ -515,24 +548,42 @@ function AllPlaceDetail({
             </div>
             <footer className="review-detail-actions">
                 {!marker.deactivated && marker.reviewStatus !== 'APPROVED' && (
-                    <DesignButton onClick={onApprove} disabled={versionConflicted}>
+                    <DesignButton
+                        onClick={() => {
+                            setError('')
+                            onApprove()
+                        }}
+                        disabled={versionConflicted}
+                    >
                         {ui.message('Approve')}
                     </DesignButton>
                 )}
                 {!marker.deactivated && marker.reviewStatus === 'PENDING' && (
-                    <DesignButton onClick={onReject} disabled={versionConflicted}>
+                    <DesignButton
+                        onClick={() => {
+                            setError('')
+                            onReject()
+                        }}
+                        disabled={versionConflicted}
+                    >
                         {ui.message('Reject')}
                     </DesignButton>
                 )}
                 <DesignButton
-                    onClick={onEdit}
+                    onClick={() => {
+                        setError('')
+                        onEdit()
+                    }}
                     disabled={!!marker.deactivated || versionConflicted}
                 >
                     {ui.message('Edit')}
                 </DesignButton>
                 <DesignButton
                     disabled={busy || marker.deactivated === undefined}
-                    onClick={() => setConfirming(true)}
+                    onClick={() => {
+                        setError('')
+                        setConfirming(true)
+                    }}
                 >
                     {ui.message(
                         marker.deactivated === undefined
@@ -543,14 +594,24 @@ function AllPlaceDetail({
                     )}
                 </DesignButton>
             </footer>
-            {rejecting && (
+            {rejecting && !versionConflicted && (
                 <RejectPanel
                     item={markerItem(marker)}
                     close={onCancelReject}
                     submit={onRejectConfirm}
                 />
             )}
-            {editing && <AllPlaceEditor marker={marker} close={onCloseEdit} saved={onSaved} />}
+            {editing && !versionConflicted && !marker.deactivated && (
+                <AllPlaceEditor
+                    marker={marker}
+                    close={onCloseEdit}
+                    saved={onSaved}
+                    onConflict={(message) => {
+                        setError(message)
+                        onEditConflict(marker)
+                    }}
+                />
+            )}
             {confirming && (
                 <section
                     className="review-reject"
@@ -595,10 +656,12 @@ export function AllPlaceEditor({
     marker,
     close,
     saved,
+    onConflict,
 }: {
     marker: api.AdminMarker
     close: () => void
     saved?: () => void
+    onConflict?: (message: string) => void
 }) {
     const ui = useAdminUi(),
         work = useAdminWork(),
@@ -652,7 +715,24 @@ export function AllPlaceEditor({
                                         saved?.()
                                         close()
                                     })
-                                    .catch((reason: unknown) => setError(moderationError(reason)))
+                                    .catch((reason: unknown) => {
+                                        setPending(null)
+                                        if (reason instanceof ApiError && reason.status === 409) {
+                                            const message = moderationError(reason)
+                                            if (onConflict) onConflict(message)
+                                            else setError(message)
+                                            return
+                                        }
+                                        if (
+                                            reason instanceof ApiError &&
+                                            api.isMissingRoute(reason) &&
+                                            !reason.body
+                                        ) {
+                                            setError('Server update required')
+                                            return
+                                        }
+                                        setError(moderationError(reason))
+                                    })
                                     .finally(() => setSaving(false))
                             }}
                         >

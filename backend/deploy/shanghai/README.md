@@ -75,7 +75,11 @@ rolling rollout:
 1. Run `--migrate` and set `RESUMABLE_UPLOAD_CHUNKS_ENABLED=false` in
    `/opt/lycoris/private/app.env` **before** routing traffic to any post-0016
    instance, so both versions write to `staged_bytes` and can complete each other's
-   in-flight uploads.
+   in-flight uploads. Status-preserving admin edits from the new web UI target
+   `PATCH /api/admin/markers/{id}/content`, which fails closed (`404`) if routed
+   to a 0013 instance instead of invoking 0013's auto-approving
+   `PATCH /api/admin/markers/{id}`; wait until all 0013 instances are drained
+   before relying on All Places content edits.
 2. Drain and stop the last 0013 instance.
 3. Remove `RESUMABLE_UPLOAD_CHUNKS_ENABLED=false` (or set it to `true`) and recreate
    the app container to switch new uploads onto `marker_image_upload_chunks`.
