@@ -1121,3 +1121,61 @@ it('does not remount or wipe unsaved draft text when clicking Edit twice', async
         within(screen.getByRole('region', { name: 'Edit place content' })).getByLabelText(/Title/i),
     ).toHaveValue('Unsaved text')
 })
+
+it('aborts a queued session 2 Confirm at lock dispatch time when session 1 returns 409 and keeps session 2 draft visible', async () => {
+    const markerA = adminMarker({
+        id: 17,
+        title: 'Queued conflict A',
+        version: 7,
+        reviewStatus: 'PENDING',
+    })
+    vi.mocked(api.searchMarkers).mockResolvedValue(page([markerA]))
+    let rejectFirstSave!: (error: unknown) => void
+    vi.mocked(api.editMarker).mockImplementationOnce(
+        () =>
+            new Promise((_resolve, reject) => {
+                rejectFirstSave = reject
+            }),
+    )
+    mount('/admin/all?markerId=17')
+    await screen.findByRole('heading', { name: 'Queued conflict A' })
+
+    // Session 1 confirms and holds the session lock.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Confirm' }),
+    )
+    await waitFor(() => expect(api.editMarker).toHaveBeenCalledTimes(1))
+
+    // Reopen Session 2, edit draft, and click Save -> Confirm while Session 1 still holds the lock.
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    const editor = screen.getByRole('region', { name: 'Edit place content' })
+    fireEvent.change(within(editor).getByLabelText(/Title/i), {
+        target: { value: 'Queued draft' },
+    })
+    fireEvent.click(within(editor).getByRole('button', { name: 'Save' }))
+    fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Confirm' }),
+    )
+
+    // Session 1 rejects with 409: Session 2 must NOT dispatch a second v7 PATCH and must keep its draft open.
+    await act(async () => {
+        rejectFirstSave(new ApiError(409, 'changed'))
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+    })
+    await waitFor(() =>
+        expect(
+            within(screen.getByRole('region', { name: 'Edit place content' })).getByRole('button', {
+                name: 'Save',
+            }),
+        ).toBeDisabled(),
+    )
+    expect(api.editMarker).toHaveBeenCalledTimes(1)
+    expect(
+        within(screen.getByRole('region', { name: 'Edit place content' })).getByLabelText(/Title/i),
+    ).toHaveValue('Queued draft')
+})

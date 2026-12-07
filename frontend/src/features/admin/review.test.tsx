@@ -3360,3 +3360,66 @@ it('immediately reconciles both completed normal chunks and keepalive chunks on 
         vi.unstubAllGlobals()
     }
 })
+
+it('preserves settled normal chunk outcomes when cancelConflicted prunes the final unsent item on the chunk settlement microtask', async () => {
+    const fiftyOne: ReviewItem[] = Array.from({ length: 51 }, (_, index) =>
+        markerItem(
+            pendingMarker({
+                id: index + 1,
+                title: `Microtask prune ${index + 1}`,
+                version: 7,
+            }),
+        ),
+    )
+    let resolveChunk!: (value: { results: api.BatchResult[] }) => void
+    const chunkPromise = new Promise<{ results: api.BatchResult[] }>((resolve) => {
+        resolveChunk = resolve
+    })
+    vi.mocked(api.batchModerate).mockImplementationOnce(() => chunkPromise)
+    const committed: number[] = []
+    let queueApi!: ReturnType<typeof useUndoQueue>
+    function Host() {
+        queueApi = useUndoQueue({
+            run: async (fn) => await fn(new AbortController().signal),
+            isCurrent: () => true,
+            language: 'zh',
+            actorPublicId: 'A',
+            onRestore: () => undefined,
+            onCommit: (items) => {
+                committed.push(...items.map((item) => item.id))
+            },
+        })
+        return null
+    }
+    render(<Host />)
+
+    await act(async () => {
+        queueApi.schedule({ items: fiftyOne, batch: true, decision: 'approve' })
+        queueApi.flush(false)
+        await Promise.resolve()
+    })
+    expect(api.batchModerate).toHaveBeenCalledTimes(1)
+
+    // Schedule cancelConflicted on the exact microtask when chunk 1 settles, before async run() resumes execute().
+    await act(async () => {
+        void chunkPromise.then(() => {
+            queueApi.cancelConflicted((item) => item.id === 51)
+        })
+        resolveChunk({
+            results: fiftyOne.slice(0, 50).map(({ id, kind }) => ({ id, kind, ok: true })),
+        })
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+    })
+    await waitFor(() => expect(queueApi.entries[0]?.status).toBe('done'))
+    expect(api.batchModerate).toHaveBeenCalledTimes(1)
+    expect(committed).toHaveLength(50)
+    expect(queueApi.entries[0]?.summary).toEqual({
+        ok: 50,
+        failed: 0,
+        failures: [],
+        skipped: 0,
+        skippedUnverified: 1,
+    })
+})

@@ -140,6 +140,13 @@ export function AllPlaces() {
     const [conflictedVersions, setConflictedVersions] = useState<Map<number, number>>(
         () => new Map(),
     )
+    const conflictedVersionsRef = useRef<Map<number, number>>(new Map())
+    const recordConflictedVersionSync = useCallback((markerId: number, version: number) => {
+        const existing = conflictedVersionsRef.current.get(markerId)
+        if (existing === undefined || version > existing) {
+            conflictedVersionsRef.current.set(markerId, version)
+        }
+    }, [])
     const selectedIdRef = useRef<number | null>(selectedId)
     selectedIdRef.current = selectedId
     const selectedVersionRef = useRef<number | null>(selected?.version ?? null)
@@ -173,6 +180,9 @@ export function AllPlaces() {
                 const existing = batchMaxVersions.get(item.marker.id)
                 if (existing === undefined || item.marker.version > existing)
                     batchMaxVersions.set(item.marker.id, item.marker.version)
+            }
+            for (const [markerId, version] of batchMaxVersions) {
+                recordConflictedVersionSync(markerId, version)
             }
             setConflictedVersions((previous) => {
                 let changed = false
@@ -215,7 +225,7 @@ export function AllPlaces() {
             if (!shouldRefresh) return
             return refreshModeration(client, work.prefix, work.session.scope)
         },
-        [client, work.prefix, work.session.scope],
+        [client, recordConflictedVersionSync, work.prefix, work.session.scope],
     )
     // This view is keyed by account, so the owner is fixed for its lifetime.
     const owner = useRef(work.session.scope).current
@@ -423,6 +433,13 @@ export function AllPlaces() {
                             busy={work.busy || toggling}
                             versionConflicted={selectedVersionConflicted}
                             conflictedMarkerVersion={conflictedVersions.get(selected.id)}
+                            isVersionConflicted={(version) =>
+                                (conflictedVersionsRef.current.get(selected.id) ?? -Infinity) >=
+                                version
+                            }
+                            onVersionConflictSync={(version) =>
+                                recordConflictedVersionSync(selected.id, version)
+                            }
                             onReject={() => {
                                 if (!selectedVersionConflicted) {
                                     setEditSession(null)
@@ -511,6 +528,8 @@ function AllPlaceDetail({
     busy,
     versionConflicted,
     conflictedMarkerVersion,
+    isVersionConflicted,
+    onVersionConflictSync,
     onReject,
     onCancelReject,
     onRejectConfirm,
@@ -527,6 +546,8 @@ function AllPlaceDetail({
     busy: boolean
     versionConflicted: boolean
     conflictedMarkerVersion: number | undefined
+    isVersionConflicted: (version: number) => boolean
+    onVersionConflictSync: (version: number) => void
     onReject: () => void
     onCancelReject: () => void
     onRejectConfirm: (reason: string, expectedVersion?: number) => void
@@ -670,6 +691,8 @@ function AllPlaceDetail({
                     key={editSession.id}
                     marker={marker}
                     conflictedMarkerVersion={conflictedMarkerVersion}
+                    isVersionConflicted={isVersionConflicted}
+                    onConflictSync={onVersionConflictSync}
                     close={() => onCloseEdit(marker.id, editSession.id)}
                     saved={() => onSaved(marker.id)}
                     onConflict={(message, baseVersion) => {
@@ -725,12 +748,16 @@ function AllPlaceDetail({
 export function AllPlaceEditor({
     marker,
     conflictedMarkerVersion,
+    isVersionConflicted,
+    onConflictSync,
     close,
     saved,
     onConflict,
 }: {
     marker: api.AdminMarker
     conflictedMarkerVersion?: number | undefined
+    isVersionConflicted?: ((version: number) => boolean) | undefined
+    onConflictSync?: ((baseVersion: number) => void) | undefined
     close: () => void
     saved?: () => void
     onConflict?: (message: string, baseVersion: number) => void
@@ -742,6 +769,10 @@ export function AllPlaceEditor({
         [pending, setPending] = useState<MarkerText | null>(null),
         [error, setError] = useState(''),
         [saving, setSaving] = useState(false)
+    const isVersionConflictedRef = useRef(isVersionConflicted)
+    isVersionConflictedRef.current = isVersionConflicted
+    const onConflictSyncRef = useRef(onConflictSync)
+    onConflictSyncRef.current = onConflictSync
     const baseConflicted =
         conflictedMarkerVersion !== undefined && baseVersion <= conflictedMarkerVersion
     useEffect(() => {
@@ -794,15 +825,32 @@ export function AllPlaceEditor({
                         <DesignButton
                             disabled={saving || baseConflicted}
                             onClick={() => {
-                                if (baseConflicted) return
+                                if (baseConflicted || isVersionConflictedRef.current?.(baseVersion))
+                                    return
                                 setSaving(true)
-                                work.run((signal) =>
-                                    api.editMarker(marker.id, pending, signal, {
-                                        expectedVersion: baseVersion,
-                                    }),
-                                )
-                                    .then(() => {
+                                let abortedByConflict = false
+                                work.run((signal) => {
+                                    // Recheck the synchronous conflict ref after acquiring the
+                                    // session lock so a queued Confirm cannot send a stale PATCH
+                                    // after an earlier edit session already received 409.
+                                    if (isVersionConflictedRef.current?.(baseVersion)) {
+                                        abortedByConflict = true
+                                        return Promise.resolve(null)
+                                    }
+                                    return api
+                                        .editMarker(marker.id, pending, signal, {
+                                            expectedVersion: baseVersion,
+                                        })
+                                        .catch((reason: unknown) => {
+                                            if (reason instanceof ApiError && reason.status === 409) {
+                                                onConflictSyncRef.current?.(baseVersion)
+                                            }
+                                            throw reason
+                                        })
+                                })
+                                    .then((result) => {
                                         setPending(null)
+                                        if (abortedByConflict || result === null) return
                                         saved?.()
                                         close()
                                     })

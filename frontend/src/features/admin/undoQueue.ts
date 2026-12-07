@@ -750,24 +750,20 @@ export function useUndoQueue({
                                     maybeDetachListeners()
                                     if (!chunk.length) return Promise.resolve({ results: [] })
                                     inFlightNormal.current.add(entry.id)
-                                    return Promise.resolve(
-                                        api.batchModerate(
-                                            chunk.map((item) => ({
-                                                kind: item.kind,
-                                                id: item.id,
-                                                decision: entry.decision,
-                                                ...(entry.reason?.trim()
-                                                    ? { reason: entry.reason.trim() }
-                                                    : {}),
-                                                ...(item.kind === 'marker'
-                                                    ? { expectedVersion: item.marker.version }
-                                                    : {}),
-                                            })),
-                                            signal,
-                                        ),
-                                    ).finally(() => {
-                                        inFlightNormal.current.delete(entry.id)
-                                    })
+                                    return api.batchModerate(
+                                        chunk.map((item) => ({
+                                            kind: item.kind,
+                                            id: item.id,
+                                            decision: entry.decision,
+                                            ...(entry.reason?.trim()
+                                                ? { reason: entry.reason.trim() }
+                                                : {}),
+                                            ...(item.kind === 'marker'
+                                                ? { expectedVersion: item.marker.version }
+                                                : {}),
+                                        })),
+                                        signal,
+                                    )
                                 },
                                 undefined,
                             )
@@ -779,7 +775,10 @@ export function useUndoQueue({
                                 dispatchedCounts.current.set(entry.id, offset)
                                 maybeDetachListeners()
                             }
-                            if (!chunk.length) break
+                            if (!chunk.length) {
+                                inFlightNormal.current.delete(entry.id)
+                                break
+                            }
                             recordNormalOutcome({
                                 okItems: [],
                                 failedItems: chunk,
@@ -787,9 +786,13 @@ export function useUndoQueue({
                                     error instanceof ApiError && error.status === 409 ? chunk : [],
                                 failures: [moderationError(error)],
                             })
+                            inFlightNormal.current.delete(entry.id)
                             continue
                         }
-                        if (!chunk.length) break
+                        if (!chunk.length) {
+                            inFlightNormal.current.delete(entry.id)
+                            break
+                        }
                         const chunkKeys = new Set(chunk.map((item) => item.key))
                         const okKeys = new Set<string>()
                         const seenKeys = new Set<string>()
@@ -834,6 +837,9 @@ export function useUndoQueue({
                             conflictItems: chunk.filter((item) => conflictKeys.has(item.key)),
                             failures: chunkFailures,
                         })
+                        // Clear inFlightNormal strictly AFTER recording the chunk's outcome so
+                        // cancelConflicted / flush running in a microtask cannot observe a gap.
+                        inFlightNormal.current.delete(entry.id)
                     }
                 } finally {
                     inFlightNormal.current.delete(entry.id)
