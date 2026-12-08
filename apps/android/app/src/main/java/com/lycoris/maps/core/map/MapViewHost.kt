@@ -137,9 +137,14 @@ fun MapViewHost(
                 map.uiSettings.isLogoEnabled = false
                 map.uiSettings.isAttributionEnabled = true
                 map.uiSettings.isCompassEnabled = true
-                // Attribution stays above the persistent bottom panels (not beneath them).
+                // Attribution sits below both the search bar and filter chip row, and above bottom panels.
                 map.uiSettings.attributionGravity = android.view.Gravity.TOP or android.view.Gravity.START
-                map.uiSettings.setAttributionMargins(8, (122 * resources.displayMetrics.density).toInt(), 0, 0)
+                map.uiSettings.setAttributionMargins(
+                    (12 * resources.displayMetrics.density).toInt(),
+                    (176 * resources.displayMetrics.density).toInt(),
+                    0,
+                    0,
+                )
                 map.addOnCameraMoveStartedListener { reason ->
                     if (!alive[0] || state.map !== map || state.googleMap != null || state.tencentMap != null) return@addOnCameraMoveStartedListener
                     if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) gesture()

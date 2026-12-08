@@ -30,6 +30,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -223,6 +224,14 @@ fun HomeScreen(
                 mapLayers()
             }
 
+            // Keep white status-bar icons legible over light map tiles when the system is in dark mode.
+            if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
+                Box(
+                    Modifier.align(Alignment.TopCenter).fillMaxWidth().height(topInset + 24.dp)
+                        .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent))),
+                )
+            }
+
             // Stack top search / filters / notices in one Column so they never overlap at large font scales.
             Column(
                 Modifier.align(Alignment.TopStart).fillMaxWidth().padding(
@@ -247,7 +256,7 @@ fun HomeScreen(
                         onToggleCategory = onToggleCategory,
                         onToggleOpenNow = onToggleOpenNow,
                         onClearFilters = onClearFilters,
-                        modifier = Modifier.padding(end = 60.dp),
+                        modifier = Modifier.fillMaxWidth().padding(end = 68.dp),
                     )
                 }
                 if (notice != null || showMapFailure) {
@@ -694,7 +703,9 @@ fun PanelTitle(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(title, Modifier.weight(1f).semantics { heading() }, style = LycorisTextStyles.PanelTitle, color = MaterialTheme.colorScheme.onSurface)
-        if (onClose != null) IconButton(onClose) { Icon(Icons.Rounded.Close, lycorisString(R.string.action_close, chinese)) }
+        if (onClose != null) IconButton(onClose) {
+            Icon(Icons.Rounded.Close, lycorisString(R.string.action_close, chinese), tint = MaterialTheme.colorScheme.onSurface)
+        }
     }
 }
 

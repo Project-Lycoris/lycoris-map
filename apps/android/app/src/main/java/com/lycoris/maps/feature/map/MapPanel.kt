@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -226,11 +227,13 @@ fun MapPanel(
                 collapse { scope.launch { settleUserStop(PanelStop.COLLAPSED) }; true }
             },
     ) {
-        Box(Modifier.testTag("panel-grabber").fillMaxWidth().height(PanelGrabberHeight), contentAlignment = androidx.compose.ui.Alignment.TopCenter) {
-            Box(Modifier.padding(top = 8.dp).width(48.dp).height(4.dp)
-                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f), RoundedCornerShape(4.dp)))
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+            Box(Modifier.testTag("panel-grabber").fillMaxWidth().height(PanelGrabberHeight), contentAlignment = androidx.compose.ui.Alignment.TopCenter) {
+                Box(Modifier.padding(top = 8.dp).width(48.dp).height(4.dp)
+                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f), RoundedCornerShape(4.dp)))
+            }
+            LazyColumn(Modifier.fillMaxWidth().testTag("panel-list"), state = scroll, content = content)
         }
-        LazyColumn(Modifier.fillMaxWidth().testTag("panel-list"), state = scroll, content = content)
     }
 }
 

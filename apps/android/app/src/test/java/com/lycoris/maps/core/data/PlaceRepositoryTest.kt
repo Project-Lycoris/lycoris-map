@@ -285,4 +285,62 @@ class PlaceRepositoryTest {
             } finally { scope.cancel() }
         }
     }
+
+    @Test fun coldStartAnonymousDeepLinkSurvivesRestoreEpochTransition() = runBlocking {
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl!!.encodedPath) {
+                    "/api/markers/1" -> MockResponse().setBody(place)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            server.start()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val jar = SessionCookieJar(server.url("/"), MemoryCookiePersistence())
+            val clients = ApiClients(server.url("/").toString(), jar, "LycorisAndroid/Test")
+            val accounts = AccountRepository(clients, scope)
+            try {
+                // Repository is created BEFORE restore() runs transition() (real cold-start ordering).
+                val repository = PlaceRepository(clients.publicApi, scope, accounts)
+                val detail = repository.loadDetail(1, Language.EN)
+                val restore = scope.async { accounts.restore() }
+                withTimeout(2_000) { restore.await(); detail.join() }
+                assertEquals(1L, repository.detail.value.id)
+                assertEquals(1L, repository.detail.value.place?.id)
+                assertFalse(repository.detail.value.loading)
+                assertFalse(repository.detail.value.missing)
+                assertNull(repository.detail.value.failure)
+            } finally { scope.cancel() }
+        }
+    }
+
+    @Test fun coldStartAuthenticatedDeepLinkBeforeRestoreLoadsPrivateMarker() = runBlocking {
+        MockWebServer().use { server ->
+            val privatePlace = place.dropLast(1) + ",\"isPublic\":false,\"reviewStatus\":\"PENDING\"}"
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl!!.encodedPath) {
+                    "/api/me" -> MockResponse().setBody("""{"code":0,"data":{"publicId":"owner"}}""").setBodyDelay(150, TimeUnit.MILLISECONDS)
+                    "/api/markers/1" -> if (request.getHeader("Cookie") == "session=owner") MockResponse().setBody(privatePlace) else MockResponse().setResponseCode(404)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            server.start()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val jar = SessionCookieJar(server.url("/"), MemoryCookiePersistence())
+            jar.saveFromResponse(server.url("/"), listOf(Cookie.parse(server.url("/"), "session=owner; Path=/; Max-Age=600")!!))
+            val clients = ApiClients(server.url("/").toString(), jar, "LycorisAndroid/Test")
+            val accounts = AccountRepository(clients, scope)
+            try {
+                val repository = PlaceRepository(clients.publicApi, scope, accounts)
+                val detail = repository.loadDetail(1, Language.EN)
+                val restore = scope.async { accounts.restore() }
+                withTimeout(2_000) { restore.await(); detail.join() }
+                assertEquals(1L, repository.detail.value.id)
+                assertEquals(1L, repository.detail.value.place?.id)
+                assertFalse(repository.detail.value.loading)
+                assertFalse(repository.detail.value.missing)
+                assertNull(repository.detail.value.failure)
+            } finally { scope.cancel() }
+        }
+    }
 }

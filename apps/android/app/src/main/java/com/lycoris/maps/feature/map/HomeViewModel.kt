@@ -171,6 +171,20 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
         viewportPolicy.invalidate()
         bounds?.let { cameraIdle(camera, it) }
     }
+    fun onNetworkAvailable() {
+        retryUnverifiedSession()
+        if (places.viewport.value.failure is ApiFailure.Network) retryViewport()
+        when (page.value) {
+            SecondaryPage.DETAIL -> if (places.detail.value.failure is ApiFailure.Network) retryDetail()
+            SecondaryPage.NEARBY -> if (places.nearby.value.failure is ApiFailure.Network) nearby(null)
+            SecondaryPage.SEARCH -> if (places.search.value.failure is ApiFailure.Network && query.value.isNotBlank()) search()
+            else -> Unit
+        }
+    }
+    fun retryDetail() {
+        val id = places.detail.value.id ?: saved.get<Long>("markerId") ?: return
+        detail(id)
+    }
     private fun beginNavigation(): Long {
         pendingEditLookup?.cancel()
         pendingEditLookup = null
