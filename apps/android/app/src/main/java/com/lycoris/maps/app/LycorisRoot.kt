@@ -3,8 +3,12 @@ package com.lycoris.maps.app
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -53,10 +57,27 @@ fun LycorisRoot(model: HomeViewModel) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, model) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) model.retryUnverifiedSession()
+            if (event == Lifecycle.Event.ON_RESUME) model.onNetworkAvailable()
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
+    }
+    DisposableEffect(baseContext, model) {
+        val connectivity = runCatching { baseContext.getSystemService(ConnectivityManager::class.java) }.getOrNull()
+        val mainHandler = Handler(Looper.getMainLooper())
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                mainHandler.post { model.onNetworkAvailable() }
+            }
+        }
+        val registered = connectivity != null && runCatching {
+            connectivity.registerDefaultNetworkCallback(callback)
+            true
+        }.getOrDefault(false)
+        onDispose {
+            mainHandler.removeCallbacksAndMessages(null)
+            if (registered) runCatching { connectivity?.unregisterNetworkCallback(callback) }
+        }
     }
     val map = rememberNativeMapState()
     val preferences by model.preferences.collectAsStateWithLifecycle()
@@ -106,9 +127,9 @@ fun LycorisRoot(model: HomeViewModel) {
             previousPage = page
         }
         LaunchedEffect(page) { devices.cancelVoice() }
-        LaunchedEffect(page, viewport.failure, detail.failure, search.failure, nearby.failure, preferences.language) {
+        LaunchedEffect(page, viewport.failure, detail.failure, detail.missing, search.failure, nearby.failure, preferences.language) {
             val failure = when (page) {
-                SecondaryPage.DETAIL -> detail.failure
+                SecondaryPage.DETAIL -> detail.failure?.takeUnless { detail.missing }
                 SecondaryPage.NEARBY -> nearby.failure
                 SecondaryPage.SEARCH -> search.failure
                 else -> null
@@ -159,7 +180,7 @@ fun LycorisRoot(model: HomeViewModel) {
                     val fix = devices.location.fix
                     model.nearby(category, fix?.latitude ?: map.camera.latitude, fix?.longitude ?: map.camera.longitude)
                 },
-                model::contribute, { setting = "source" }, { setting = it }, preferences.radiusMeters, preferences.mapSource.title(preferences.language),
+                model::contribute, { setting = "source" }, { setting = it }, preferences.radiusMeters, renderSource.title(preferences.language),
                 mapSource = if (preferences.initialized) renderSource else MapSource.OSM,
                 searchType = preferences.searchType,
                 secondaryTitle = title,
@@ -230,13 +251,21 @@ fun LycorisRoot(model: HomeViewModel) {
                         SecondaryPage.DETAIL -> item(key = "place-detail", contentType = "detail") {
                             Column {
                                 if (detail.loading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 30.dp))
-                                detail.failure?.let { failure ->
-                                    Text(failure.displayMessage(preferences.language), Modifier.padding(horizontal = 30.dp))
-                                    TextButton({ detail.id?.let(model::detail) }, Modifier.padding(horizontal = 30.dp)) {
-                                        Text(lycorisString(R.string.action_retry, preferences.language))
+                                if (detail.missing) {
+                                    Text(lycorisString(R.string.place_unavailable, preferences.language), Modifier.padding(horizontal = 30.dp))
+                                } else {
+                                    detail.failure?.let { failure ->
+                                        Text(failure.displayMessage(preferences.language), Modifier.padding(horizontal = 30.dp))
+                                        TextButton(model::retryDetail, Modifier.padding(horizontal = 30.dp)) {
+                                            Text(lycorisString(R.string.action_retry, preferences.language))
+                                        }
+                                    }
+                                    if (!detail.loading && detail.place == null && detail.failure == null) {
+                                        TextButton(model::retryDetail, Modifier.padding(horizontal = 30.dp)) {
+                                            Text(lycorisString(R.string.action_retry, preferences.language))
+                                        }
                                     }
                                 }
-                                if (detail.missing) Text(lycorisString(R.string.place_unavailable, preferences.language), Modifier.padding(horizontal = 30.dp))
                                 detail.place?.let { place ->
                                     val fix = devices.location.fix
                                     val isOwner = account.user != null && (

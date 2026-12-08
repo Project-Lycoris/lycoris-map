@@ -72,6 +72,7 @@ class PlaceRepository(
     private val inaccessible = mutableSetOf<Long>()
     private var detailGeneration = 0L
     private var detailJob: Job? = null
+    private var detailAwaitingRestore = false
     private var observedEpoch = accounts?.state?.value?.epoch
 
     init {
@@ -80,11 +81,20 @@ class PlaceRepository(
                 synchronized(lock) {
                     if (observedEpoch != epoch) {
                         observedEpoch = epoch
-                        detailGeneration++
-                        detailJob?.cancel()
-                        // Public viewport/search data is identity independent. A private detail is not.
-                        detailMutable.update { if (it.place?.publiclyVisible == true) it.copy(loading = false) else PlaceDetailState(language = it.language) }
                         inaccessible.clear() // A new account may legitimately see a previously hidden place.
+                        // A cold-start deep link that started before initial session restore has not issued
+                        // any HTTP request yet (it is parked in awaitReadyState) and has not shown private data;
+                        // let it finish with the restored epoch instead of wiping the detail sheet blank.
+                        if (!(detailAwaitingRestore && detailMutable.value.place == null)) {
+                            detailGeneration++
+                            detailJob?.cancel()
+                            detailAwaitingRestore = false
+                            // Public viewport/search data is identity independent. A private detail is not.
+                            detailMutable.update {
+                                if (it.place?.publiclyVisible == true) it.copy(loading = false)
+                                else PlaceDetailState(language = it.language)
+                            }
+                        }
                     }
                 }
             }
@@ -139,8 +149,16 @@ class PlaceRepository(
         }
 
     fun loadDetail(id: Long, language: Language): Job = synchronized(lock) {
+        val currentEpoch = accounts?.state?.value?.epoch
+        if (currentEpoch != null && observedEpoch != currentEpoch) {
+            // Sync observedEpoch before starting a new request so a delayed epoch collector cannot
+            // retroactively cancel a detail load that was already started under the new epoch.
+            observedEpoch = currentEpoch
+            inaccessible.clear()
+        }
         detailJob?.cancel()
         val generation = ++detailGeneration
+        detailAwaitingRestore = accounts?.state?.value?.initialized == false
         val previous = detailMutable.value
         detailMutable.value = PlaceDetailState(
             id = id, language = language, loading = true,
@@ -155,6 +173,15 @@ class PlaceRepository(
                 val ready = accounts?.awaitReadyState()
                 val epoch = ready?.epoch
                 requestEpoch = epoch
+                synchronized(lock) {
+                    if (generation == detailGeneration) {
+                        detailAwaitingRestore = false
+                        if (epoch != null && observedEpoch != epoch) {
+                            observedEpoch = epoch
+                            inaccessible.clear()
+                        }
+                    }
+                }
                 val identity = if (ready?.user != null) accounts?.identity()?.takeIf {
                     it.epoch == epoch && it.publicId == ready.user.publicId
                 } ?: throw ApiFailure.SessionChanged() else null
@@ -204,7 +231,10 @@ class PlaceRepository(
                 }
             } finally {
                 synchronized(lock) {
-                    if (generation == detailGeneration) detailMutable.update { it.copy(loading = false) }
+                    if (generation == detailGeneration) {
+                        detailAwaitingRestore = false
+                        detailMutable.update { it.copy(loading = false) }
+                    }
                 }
             }
         }.also { detailJob = it }
@@ -213,6 +243,7 @@ class PlaceRepository(
     fun closeDetail() = synchronized(lock) {
         detailGeneration++
         detailJob?.cancel()
+        detailAwaitingRestore = false
         detailMutable.value = PlaceDetailState(language = detailMutable.value.language)
     }
 

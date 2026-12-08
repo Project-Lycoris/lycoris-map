@@ -259,7 +259,7 @@ fun PlaceDetailContent(
             Text(statusLabel, color = statusColor, style = MaterialTheme.typography.labelLarge)
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onShare) { Icon(Icons.Rounded.Share, lycorisString(R.string.action_share_place, chinese)) }
+            IconButton(onShare) { Icon(Icons.Rounded.Share, lycorisString(R.string.action_share_place, chinese), tint = MaterialTheme.colorScheme.onSurface) }
             IconButton(onEdit) { Icon(Icons.Rounded.Edit, lycorisString(R.string.action_edit_place, chinese), tint = MaterialTheme.colorScheme.primary) }
             Spacer(Modifier.weight(1f))
             FilledTonalButton(onNavigate) {
