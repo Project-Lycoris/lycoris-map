@@ -2251,6 +2251,119 @@ struct Release120Tests {
     #expect(coldStore2.bookmarks.map(\.id) == [1031])
   }
 
+  // MARK: - R20 P2 #1 & #2: Suspended View Blocks Bookmark Rollback & Expiry After Suspension Wipes Disk
+
+  @Test func suspendedViewBlocksInFlightBookmarkRollbackAndSubsequentOfflineExpiryWipesDiskCache()
+    async throws
+  {
+    let dir = tempDir("r20-suspend-rollback-and-expiry")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let host = "r20-suspend-\(UUID().uuidString.lowercased()).example.test"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let failReads = Mutex<Bool>(false)
+    let vault = SessionCookieVault(
+      origin: origin, service: service, installSentinelKey: sentinel,
+      readKeychain: { query in
+        if failReads.withLock({ $0 }) { return (errSecInteractionNotAllowed, nil) }
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item as? Data)
+      })
+    defer {
+      failReads.withLock { $0 = false }
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+      R17SwitchAndTransientProtocol.clear(host: host)
+    }
+
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [R17SwitchAndTransientProtocol.self]
+    let storage = try #require(config.httpCookieStorage)
+    let cookieA = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "tok-A", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    try vault.applyAcceptedCookies(
+      [cookieA], into: storage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-A", matching: storage, now: now)
+
+    let fav1 = makeMarker(id: 1032, title: "Pending Toggle Private Fav", isPublic: false, reviewStatus: "PENDING")
+    let favPayload = try JSONEncoder().encode([fav1])
+    let favoriteGate = DeferredFetchGate()
+    let cache = OfflinePlaceCache(directory: dir)
+    let api = AccountAPI(baseURL: origin, session: URLSession(configuration: config), cookieVault: vault)
+    let liveStorage = try #require(api.session.configuration.httpCookieStorage)
+    let store = AccountStore(api: api, offlineCache: cache, initialLanguage: "en")
+
+    // Part 1: In-flight bookmark removal fails AFTER Keychain suspension -> rollback MUST NOT
+    // put the private row back into store.bookmarks or bookmarkOverrides while suspended.
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload, favoriteGate: favoriteGate)
+    await store.restore()
+    await store.loadLibrary()
+    #expect(store.user?.publicId == "owner-A")
+    #expect(store.bookmarks.map(\.id) == [1032])
+
+    let toggleTask = Task { await store.toggleBookmark(1032) }
+    await favoriteGate.waitUntilEntered()
+
+    failReads.withLock { $0 = true }
+    #expect(!store.revalidateActiveSession())
+    #expect(store.bookmarks.isEmpty)
+    #expect(store.user?.publicId == "owner-A")
+
+    await favoriteGate.resume(with: .failure(URLError(.notConnectedToInternet)))
+    await toggleTask.value
+    #expect(store.bookmarks.isEmpty)
+    #expect(!store.isBookmarked(1032))
+    #expect(store.user?.publicId == "owner-A")
+
+    // Part 2: Offline favorites loaded -> Keychain outage suspends view -> cookie expires before
+    // Keychain recovers -> subsequent offline revalidation MUST call expire() & wipe private disk!
+    failReads.withLock { $0 = false }
+    let gen = await cache.currentPrivateGeneration()
+    await cache.saveFavorites(
+      [fav1], origin: origin, owner: "owner-A", language: "en", generation: gen,
+      isAuthorized: { true })
+    let offlineStore = AccountStore(api: api, offlineCache: cache, initialLanguage: "en")
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .offline)
+    await offlineStore.restore()
+    #expect(offlineStore.user == nil)
+    #expect(offlineStore.offlineCachedOwner == "owner-A")
+    #expect(offlineStore.bookmarks.map(\.id) == [1032])
+
+    // Transient Keychain outage suspends in-memory rows WITHOUT wiping disk cache yet.
+    failReads.withLock { $0 = true }
+    #expect(!offlineStore.revalidateActiveSession())
+    #expect(offlineStore.bookmarks.isEmpty)
+    #expect(offlineStore.offlineCachedOwner == nil)
+    await offlineStore.flushPendingCacheOperations()
+    let preservedDuringOutage = await cache.loadFavorites(
+      origin: origin, owner: "owner-A", language: "en", isAuthorized: { true })
+    #expect(preservedDuringOutage?.map(\.id) == [1032])
+
+    // Cookie genuinely expires locally before Keychain becomes readable again.
+    for cookie in liveStorage.cookies(for: origin) ?? [] {
+      liveStorage.deleteCookie(cookie)
+    }
+    failReads.withLock { $0 = false }
+
+    // Confirmed `.expired` after suspension MUST still revoke and wipe the expired owner's disk snapshot!
+    #expect(!offlineStore.revalidateActiveSession())
+    await offlineStore.flushPendingCacheOperations()
+    let wipedAfterExpiry = await cache.loadFavorites(
+      origin: origin, owner: "owner-A", language: "en", isAuthorized: { true })
+    #expect(wipedAfterExpiry == nil)
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()
@@ -2530,14 +2643,26 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     case offline
     case validMeAFavoritesOffline
   }
-  private static let modes = Mutex<[String: Mode]>([:])
+  private struct Config: Sendable {
+    let mode: Mode
+    let favoritesData: Data?
+    let favoriteGate: DeferredFetchGate?
+  }
+  private static let configs = Mutex<[String: Config]>([:])
 
-  static func configure(host: String, mode: Mode) {
-    modes.withLock { $0[host] = mode }
+  static func configure(
+    host: String,
+    mode: Mode,
+    favoritesData: Data? = nil,
+    favoriteGate: DeferredFetchGate? = nil
+  ) {
+    configs.withLock {
+      $0[host] = Config(mode: mode, favoritesData: favoritesData, favoriteGate: favoriteGate)
+    }
   }
 
   static func clear(host: String) {
-    modes.withLock { _ = $0.removeValue(forKey: host) }
+    configs.withLock { _ = $0.removeValue(forKey: host) }
   }
 
   override class func canInit(with request: URLRequest) -> Bool { true }
@@ -2545,7 +2670,8 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
 
   override func startLoading() {
     let url = request.url!
-    let mode = Self.modes.withLock { $0[url.host ?? ""] ?? .validMeA }
+    let config = Self.configs.withLock { $0[url.host ?? ""] }
+    let mode = config?.mode ?? .validMeA
     let cookieHeader = request.value(forHTTPHeaderField: "Cookie") ?? ""
 
     if mode == .offline {
@@ -2553,8 +2679,36 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
       return
     }
 
+    if url.path.hasSuffix("/favorite"), let gate = config?.favoriteGate {
+      nonisolated(unsafe) let proto = self
+      Task {
+        do {
+          let data = try await gate.enter()
+          let response = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"])!
+          proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+          proto.client?.urlProtocol(proto, didLoad: data)
+          proto.client?.urlProtocolDidFinishLoading(proto)
+        } catch {
+          proto.client?.urlProtocol(proto, didFailWithError: error)
+        }
+      }
+      return
+    }
+
     if mode == .validMeAFavoritesOffline && url.path.hasSuffix("api/markers/me/favorites/details") {
       client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+      return
+    }
+
+    if url.path.hasSuffix("api/markers/me/favorites/details"), let payload = config?.favoritesData {
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+        headerFields: ["Content-Type": "application/json"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: payload)
+      client?.urlProtocolDidFinishLoading(self)
       return
     }
 
