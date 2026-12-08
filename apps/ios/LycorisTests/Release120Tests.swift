@@ -2779,6 +2779,164 @@ struct Release120Tests {
     #expect(store.user?.publicId == "owner-A")
   }
 
+  // MARK: - R24 P2 #1–#4: Delete 409 Reconcile, Photo Timeout Cancellation, Edit Outage, & Multi-Lang Unfavorite
+
+  @Test func delete409ReconcilePhotoTimeoutEditOutageAndCrossLanguageUnfavoriteAllStayConsistent()
+    async throws
+  {
+    let dir = tempDir("r24-four-p2s")
+    let journalDir = tempDir("r24-journal")
+    defer {
+      try? FileManager.default.removeItem(at: dir)
+      try? FileManager.default.removeItem(at: journalDir)
+    }
+    let host = "r24-p2-\(UUID().uuidString.lowercased()).example.test"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    let evictionKey = "com.lycoris.maps.offline-cache.evictions.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let failReads = Mutex<Bool>(false)
+    let vault = SessionCookieVault(
+      origin: origin, service: service, installSentinelKey: sentinel,
+      readKeychain: { query in
+        if failReads.withLock({ $0 }) { return (errSecInteractionNotAllowed, nil) }
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item as? Data)
+      })
+    defer {
+      failReads.withLock { $0 = false }
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+      UserDefaults.standard.removeObject(forKey: evictionKey)
+      R17SwitchAndTransientProtocol.clear(host: host)
+    }
+
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [R17SwitchAndTransientProtocol.self]
+    let storage = try #require(config.httpCookieStorage)
+    let cookieA = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "tok-A", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    try vault.applyAcceptedCookies(
+      [cookieA], into: storage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-A", matching: storage, now: now)
+
+    var privateMarker = makeMarker(
+      id: 1038, title: "Private R24 Marker", isPublic: false, reviewStatus: "PENDING")
+    privateMarker.photos = [
+      MarkerPhoto(id: 1, url: "/uploads/markers/p1.jpg", sortOrder: 0),
+      MarkerPhoto(id: 2, url: "/uploads/markers/p2.jpg", sortOrder: 1),
+    ]
+    let markerData = try JSONEncoder().encode(privateMarker)
+    let favPayload = try JSONEncoder().encode([privateMarker])
+    let cache = OfflinePlaceCache(directory: dir, evictionDefaultsKey: evictionKey)
+    let api = AccountAPI(baseURL: origin, session: URLSession(configuration: config), cookieVault: vault)
+    let store = AccountStore(api: api, offlineCache: cache, initialLanguage: "en")
+
+    // 1. R24 #1: DELETE returns 409, reconcile()'s /api/me fails offline while Keychain is unreadable ->
+    // reconcile() MUST revalidate and close the open private selectedMarker!
+    let delete409Gate = DeferredFetchGate()
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload,
+      detailData: markerData, delete409Gate: delete409Gate)
+    await store.restore()
+    await store.loadLibrary()
+    store.select(privateMarker)
+    for _ in 0..<50 where store.detailState != .loaded {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(store.selectedMarker?.id == 1038)
+
+    let deleteTask = Task { await store.deleteMarker(1038) }
+    await delete409Gate.waitUntilEntered()
+    // Switch /api/me to offline AND Keychain to unreadable before releasing DELETE 409.
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .offline)
+    failReads.withLock { $0 = true }
+    await delete409Gate.resume(with: .success(Data()))
+    let deleted = await deleteTask.value
+    #expect(!deleted)
+    #expect(store.selectedMarker == nil)
+    #expect(store.user?.publicId == "owner-A")
+
+    // 2. R24 #2: Secondary photo download TIMES OUT after Keychain becomes unreadable ->
+    // placePhoto() MUST close detail AND throw CancellationError (not URLError.timedOut)!
+    failReads.withLock { $0 = false }
+    let photoGate = DeferredFetchGate()
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload,
+      detailData: markerData, photoGate: photoGate)
+    store.select(privateMarker)
+    for _ in 0..<50 where store.detailState != .loaded {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let secondaryURL = origin.appendingPathComponent("uploads/markers/p2.jpg")
+    let photoTask = Task { try await store.placePhoto(secondaryURL) }
+    await photoGate.waitUntilEntered()
+    failReads.withLock { $0 = true }
+    await photoGate.resume(with: .failure(URLError(.timedOut)))
+    await #expect(throws: CancellationError.self) {
+      _ = try await photoTask.value
+    }
+    #expect(store.selectedMarker == nil)
+
+    // 3. R24 #3: Private edit GET succeeds AFTER Keychain goes unreadable mid-flight ->
+    // contributionRequest / ContributionStore.edit MUST throw CancellationError & persist NO draft!
+    failReads.withLock { $0 = false }
+    let editDetailGate = DeferredFetchGate()
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload, detailGate: editDetailGate)
+    await store.restore()
+    let contribution = ContributionStore(journal: ContributionJournal(directory: journalDir))
+    contribution.connect(store, monitorNetwork: false)
+    contribution.synchronize()
+    let editTask = Task { try await contribution.edit(1038) }
+    await editDetailGate.waitUntilEntered()
+    failReads.withLock { $0 = true }
+    await editDetailGate.resume(with: .success(markerData))
+    await #expect(throws: CancellationError.self) {
+      try await editTask.value
+    }
+    #expect(contribution.draft == nil)
+    #expect(contribution.drafts.isEmpty)
+
+    // 4. R24 #4: Confirmed unfavorite online in "en" MUST evict the favorite across ALL cached
+    // languages ("en" AND "zh") so relaunching offline in "zh" never resurrects or reopens it!
+    failReads.withLock { $0 = false }
+    let seedGen = await cache.currentPrivateGeneration()
+    await cache.saveFavorites(
+      [privateMarker], origin: origin, owner: "owner-A", language: "en", generation: seedGen,
+      isAuthorized: { true })
+    await cache.saveFavorites(
+      [privateMarker], origin: origin, owner: "owner-A", language: "zh", generation: seedGen,
+      isAuthorized: { true })
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload)
+    await store.loadLibrary()
+    #expect(store.bookmarks.map(\.id) == [1038])
+    // Now unfavorite 1038 online in "en" (favorites refresh returns []).
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: Data("[]".utf8))
+    await store.toggleBookmark(1038)
+    await store.flushPendingCacheOperations()
+
+    // Relaunch offline in "zh": removed favorite 1038 MUST NOT reappear!
+    let offlineZhStore = AccountStore(api: api, offlineCache: cache, initialLanguage: "zh")
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .offline)
+    await offlineZhStore.restore()
+    #expect(offlineZhStore.bookmarks.isEmpty)
+    let cachedZh = await cache.loadFavorites(
+      origin: origin, owner: "owner-A", language: "zh", isAuthorized: { true })
+    #expect(cachedZh == nil || cachedZh?.isEmpty == true)
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()
@@ -3063,8 +3221,10 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     let favoritesData: Data?
     let favoriteGate: DeferredFetchGate?
     let marker404Gate: DeferredFetchGate?
+    let detailData: Data?
     let detailGate: DeferredFetchGate?
     let photoGate: DeferredFetchGate?
+    let delete409Gate: DeferredFetchGate?
   }
   private static let configs = Mutex<[String: Config]>([:])
 
@@ -3074,13 +3234,16 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     favoritesData: Data? = nil,
     favoriteGate: DeferredFetchGate? = nil,
     marker404Gate: DeferredFetchGate? = nil,
+    detailData: Data? = nil,
     detailGate: DeferredFetchGate? = nil,
-    photoGate: DeferredFetchGate? = nil
+    photoGate: DeferredFetchGate? = nil,
+    delete409Gate: DeferredFetchGate? = nil
   ) {
     configs.withLock {
       $0[host] = Config(
         mode: mode, favoritesData: favoritesData, favoriteGate: favoriteGate,
-        marker404Gate: marker404Gate, detailGate: detailGate, photoGate: photoGate)
+        marker404Gate: marker404Gate, detailData: detailData, detailGate: detailGate,
+        photoGate: photoGate, delete409Gate: delete409Gate)
     }
   }
 
@@ -3134,6 +3297,22 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
       return
     }
 
+    if request.httpMethod == "DELETE", url.path.contains("api/markers/1038"),
+      let gate = config?.delete409Gate
+    {
+      nonisolated(unsafe) let proto = self
+      Task {
+        _ = try? await gate.enter()
+        let response = HTTPURLResponse(
+          url: url, statusCode: 409, httpVersion: "HTTP/1.1",
+          headerFields: ["Content-Type": "application/json"])!
+        proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+        proto.client?.urlProtocol(proto, didLoad: Data(#"{"code":409}"#.utf8))
+        proto.client?.urlProtocolDidFinishLoading(proto)
+      }
+      return
+    }
+
     if url.path.contains("api/markers/1038"), let gate = config?.detailGate {
       nonisolated(unsafe) let proto = self
       Task {
@@ -3149,6 +3328,16 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
           proto.client?.urlProtocol(proto, didFailWithError: error)
         }
       }
+      return
+    }
+
+    if url.path.contains("api/markers/1038"), let payload = config?.detailData {
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+        headerFields: ["Content-Type": "application/json"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: payload)
+      client?.urlProtocolDidFinishLoading(self)
       return
     }
 

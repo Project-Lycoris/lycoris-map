@@ -687,6 +687,19 @@ final class AccountStore {
       _ = try await api.send(
         AccountRequest(path: "api/markers/\(id)/favorite", method: saved ? "DELETE" : "POST"))
       guard owner == user?.publicId, token == epoch else { return }
+      if saved {
+        // Confirmed unfavorite: evict across ALL language offline favorite snapshots (not only
+        // the current language refreshed below) so offline relaunch in another language cannot
+        // resurrect or reopen the removed favorite.
+        recordMarkerEviction(id)
+        if let cache = offlineCache, let origin = api.baseURL {
+          let authorizer = offlinePrivateAuthorizer(for: owner)
+          enqueueCacheOp {
+            await cache.removeFavorite(
+              id: id, origin: origin, owner: owner, isAuthorized: authorizer)
+          }
+        }
+      }
       if privateViewGeneration != startSuspension || !revalidateActiveSession() {
         // Private view was suspended or expired while this mutation was in flight; keep rows withheld.
         bookmarkOverrides.removeValue(forKey: id)
@@ -1107,8 +1120,9 @@ final class AccountStore {
       if matches(owner, token) {
         if (error as? AccountFailure)?.status == 401 {
           handle(error, owner: owner)
-        } else {
-          _ = revalidateActiveSession()
+          throw CancellationError()
+        } else if !revalidateActiveSession() {
+          throw CancellationError()
         }
       }
       throw error
@@ -1150,7 +1164,9 @@ final class AccountStore {
       }
       try Task.checkCancellation()
     }
-    guard matches(owner, token) else { throw CancellationError() }
+    guard matches(owner, token), revalidateActiveSession(), matches(owner, token) else {
+      throw CancellationError()
+    }
     guard !isBusy, !isChecking else { throw ContributionFailure.accountBusy }
     isBusy = true
     identityGeneration = UUID()
@@ -1161,10 +1177,18 @@ final class AccountStore {
       try beforeSend()
       let data = try await api.send(request)
       try Task.checkCancellation()
-      guard matches(owner, token) else { throw CancellationError() }
+      guard matches(owner, token), revalidateActiveSession(), matches(owner, token) else {
+        throw CancellationError()
+      }
       return data
     } catch {
-      if matches(owner, token), (error as? AccountFailure)?.status == 401 { expire() }
+      if matches(owner, token) {
+        if (error as? AccountFailure)?.status == 401 {
+          expire()
+        } else {
+          _ = revalidateActiveSession()
+        }
+      }
       throw error
     }
   }
@@ -1217,7 +1241,11 @@ final class AccountStore {
     } catch {
       guard matches(owner, token) else { return false }
       handle(error, owner: owner)
-      if (error as? AccountFailure)?.status == 409 { await reconcile() }
+      if (error as? AccountFailure)?.status == 409 {
+        await reconcile()
+      } else if matches(owner, token) {
+        _ = revalidateActiveSession()
+      }
       return false
     }
   }
@@ -1254,6 +1282,9 @@ final class AccountStore {
         hasVerifiedIdentity = false
         lastRestoreFailure = Self.mapRestoreFailure(error)
         message = failureMessage(error)
+        if user != nil {
+          _ = revalidateActiveSession()
+        }
         return false
       }
     }

@@ -128,6 +128,8 @@ final class ContributionStore {
     guard let account, let owner = account.user?.publicId, let token = boundEpoch,
       let origin = account.baseURL?.absoluteString
     else { throw AccountFailure(status: 401) }
+    guard account.revalidateActiveSession(), owner == account.user?.publicId, token == boundEpoch
+    else { throw CancellationError() }
     guard !isWorking else { throw ContributionFailure.accountBusy }
     // Reopening the same point resumes its edits and upload receipts. An
     // unrelated draft must never substitute for the requested point.
@@ -147,12 +149,15 @@ final class ContributionStore {
     draft = nil
     photoPreview = nil
     let generation = self.generation
+    let startSuspension = account.currentPrivateViewGeneration
     let data = try await account.contributionRequest(
       AccountRequest(path: "api/markers/\(id)", query: ["lang": "zh"]), owner: owner,
       token: token, waitForAccount: true)
     let marker = try JSONDecoder().decode(Marker.self, from: data)
     guard generation == self.generation, draft == nil, token == boundEpoch,
-      owner == account.user?.publicId
+      owner == account.user?.publicId,
+      account.currentPrivateViewGeneration == startSuspension,
+      account.revalidateActiveSession()
     else { throw CancellationError() }
     guard marker.id == id, let point = marker.point else {
       throw ContributionFailure.invalidReceipt
