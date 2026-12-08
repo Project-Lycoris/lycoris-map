@@ -1906,6 +1906,95 @@ struct Release120Tests {
     #expect(loadedPub == nil)
   }
 
+  // MARK: - R17 P2s: Account Switch Without Session Cookie & Transient Keychain Read Outage
+
+  @Test func accountSwitchWithoutSessionCookieClearsPriorSessionAndTransientReadFailurePreservesLogin()
+    async throws
+  {
+    let host = "r17-switch-transient-\(UUID().uuidString).example.invalid"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let failReads = Mutex<Bool>(false)
+
+    let vault = SessionCookieVault(
+      origin: origin, service: service, installSentinelKey: sentinel,
+      readKeychain: { query in
+        if failReads.withLock({ $0 }) { return (errSecInteractionNotAllowed, nil) }
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &value)
+        return (status, value as? Data)
+      })
+    defer {
+      failReads.withLock { $0 = false }
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+    }
+
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [R17SwitchAndTransientProtocol.self]
+    let storage = try #require(config.httpCookieStorage)
+    let cookieA = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "tok-A", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    try vault.applyAcceptedCookies(
+      [cookieA], into: storage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-A", matching: storage, now: now)
+
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .validMeA)
+    defer { R17SwitchAndTransientProtocol.clear(host: host) }
+
+    let api = AccountAPI(baseURL: origin, session: URLSession(configuration: config), cookieVault: vault)
+    let store = AccountStore(api: api, initialLanguage: "en")
+    await store.restore()
+    #expect(store.user?.publicId == "owner-A")
+
+    // R17 P2 #2: Transient Keychain read failure closes open detail and denies private actions,
+    // WITHOUT signing out or wiping credentials — recovering cleanly once Keychain is readable.
+    let privateMarker = makeMarker(
+      id: 1020, title: "Private Detail", isPublic: false, reviewStatus: "PENDING")
+    store.select(privateMarker)
+    #expect(store.selectedMarker?.id == 1020)
+    failReads.withLock { $0 = true }
+    #expect(!store.revalidateActiveSession())
+    #expect(store.selectedMarker == nil)
+    #expect(store.user?.publicId == "owner-A")
+    failReads.withLock { $0 = false }
+    #expect(store.revalidateActiveSession())
+    #expect(store.user?.publicId == "owner-A")
+
+    // R17 P2 #1a: Login returning B with NO Set-Cookie MUST wipe prior cookie A & owner A and fail.
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .loginBNoCookie)
+    let switchedNoCookie = await store.authenticate(
+      username: "userB", email: "", password: "pw", register: false)
+    #expect(!switchedNoCookie)
+    #expect(store.user == nil)
+    let liveStorage = try #require(api.session.configuration.httpCookieStorage)
+    #expect((liveStorage.cookies(for: origin) ?? []).isEmpty)
+
+    // R17 P2 #1b: Login returning B with only a non-HttpOnly cookie (even if /api/me erroneously
+    // returns A!) MUST wipe prior cookie A & reject identity mismatch in authenticate().
+    try vault.applyAcceptedCookies(
+      [cookieA], into: liveStorage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-A", matching: liveStorage, now: now)
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .loginBNonHttpOnlyAndMeReturnsA)
+    let switchedMismatch = await store.authenticate(
+      username: "userB", email: "", password: "pw", register: false)
+    #expect(!switchedMismatch)
+    #expect(
+      !(liveStorage.cookies(for: origin) ?? []).contains {
+        $0.name == SessionCookieVault.defaultSessionCookieName
+      })
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()
@@ -2174,6 +2263,75 @@ private final class FailedAuthExtendingCookieProtocol: URLProtocol, @unchecked S
     client?.urlProtocol(self, didLoad: Data(body.utf8))
     client?.urlProtocolDidFinishLoading(self)
   }
+  override func stopLoading() {}
+}
+
+private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Sendable {
+  enum Mode: Sendable {
+    case validMeA
+    case loginBNoCookie
+    case loginBNonHttpOnlyAndMeReturnsA
+  }
+  private static let modes = Mutex<[String: Mode]>([:])
+
+  static func configure(host: String, mode: Mode) {
+    modes.withLock { $0[host] = mode }
+  }
+
+  static func clear(host: String) {
+    modes.withLock { _ = $0.removeValue(forKey: host) }
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    let url = request.url!
+    let mode = Self.modes.withLock { $0[url.host ?? ""] ?? .validMeA }
+    let cookieHeader = request.value(forHTTPHeaderField: "Cookie") ?? ""
+
+    if url.path.hasSuffix("api/login") {
+      var headers = ["Content-Type": "application/json"]
+      if mode == .loginBNonHttpOnlyAndMeReturnsA {
+        headers["Set-Cookie"] = "theme=dark; Path=/; Max-Age=3600"
+      }
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(
+        self, didLoad: Data(#"{"code":0,"data":{"publicId":"owner-B","username":"userB"}}"#.utf8))
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+
+    if url.path.hasSuffix("api/me") {
+      if mode == .loginBNonHttpOnlyAndMeReturnsA || cookieHeader.contains("LYCORIS_SESSION=tok-A") {
+        let response = HTTPURLResponse(
+          url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+          headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(
+          self, didLoad: Data(#"{"code":0,"data":{"publicId":"owner-A","username":"userA"}}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+      } else {
+        let response = HTTPURLResponse(
+          url: url, statusCode: 401, httpVersion: "HTTP/1.1",
+          headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"code":401}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+      }
+      return
+    }
+
+    let response = HTTPURLResponse(
+      url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+      headerFields: ["Content-Type": "application/json"])!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Data("[]".utf8))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
   override func stopLoading() {}
 }
 

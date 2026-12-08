@@ -68,6 +68,7 @@ protocol AccountServing: Sendable {
   func clearSession()
   func recordSessionOwner(_ publicId: String)
   func persistedSessionOwner() -> String?
+  func localSessionState(for owner: String) -> LocalSessionState
   func hasValidLocalSession(for owner: String) -> Bool
   func canServeOfflinePrivateData(for owner: String) -> Bool
 }
@@ -77,6 +78,9 @@ extension AccountServing {
   func clearSession() {}
   func recordSessionOwner(_ publicId: String) {}
   func persistedSessionOwner() -> String? { nil }
+  func localSessionState(for owner: String) -> LocalSessionState {
+    hasValidLocalSession(for: owner) ? .valid : .expired
+  }
   func hasValidLocalSession(for owner: String) -> Bool {
     guard tracksPersistentSession else { return true }
     return persistedSessionOwner() == owner
@@ -133,9 +137,13 @@ struct AccountAPI: AccountServing {
     cookieVault?.loadOwner(matching: cookieStorage)
   }
 
+  func localSessionState(for owner: String) -> LocalSessionState {
+    guard let cookieVault else { return .valid }
+    return cookieVault.warmSessionState(matching: cookieStorage, owner: owner)
+  }
+
   func hasValidLocalSession(for owner: String) -> Bool {
-    guard let cookieVault else { return true }
-    return cookieVault.hasValidWarmSession(matching: cookieStorage, owner: owner)
+    localSessionState(for: owner) == .valid
   }
 
   func canServeOfflinePrivateData(for owner: String) -> Bool {
@@ -181,22 +189,32 @@ struct AccountAPI: AccountServing {
     let isHTTP2xx = (200..<300).contains(response.statusCode)
     let isAcceptedCookieResponse =
       isHTTP2xx && (!isAuthExchange || Self.isSuccessfulAuthEnvelope(data))
-    if response.value(forHTTPHeaderField: "Set-Cookie") != nil,
+    let hasSetCookie = response.value(forHTTPHeaderField: "Set-Cookie") != nil
+    if (hasSetCookie || (isAuthExchange && isAcceptedCookieResponse)),
       let storage = cookieStorage
     {
-      let responseCookies = Self.parsedSetCookies(
-        from: response, fallbackURL: request.url ?? baseURL)
+      let responseCookies =
+        hasSetCookie
+        ? Self.parsedSetCookies(from: response, fallbackURL: request.url ?? baseURL)
+        : []
       if isAcceptedCookieResponse {
         // Only a verified successful authentication envelope (HTTP 2xx + code == 0 + non-empty user)
-        // may establish a new session-cookie binding.
+        // may establish a new session-cookie binding, and it ALWAYS replaces any prior session
+        // even when Set-Cookie is missing or contains only non-session cookies.
         let detectedSession: SessionCookieIdentification? =
           isAuthExchange
           ? Self.identifySessionCookie(from: responseCookies)
           : nil
         if let cookieVault {
           try cookieVault.applyAcceptedCookies(
-            responseCookies, into: storage, sessionCookie: detectedSession)
+            responseCookies, into: storage, sessionCookie: detectedSession,
+            replacingSession: isAuthExchange)
         } else {
+          if isAuthExchange {
+            for cookie in storage.cookies ?? [] {
+              storage.deleteCookie(cookie)
+            }
+          }
           for cookie in responseCookies {
             storage.setCookie(cookie)
           }

@@ -15,6 +15,12 @@ enum SessionCookieIdentification: Equatable, Sendable {
   case liveOnly(Set<String>)
 }
 
+enum LocalSessionState: Equatable, Sendable {
+  case valid
+  case expired
+  case temporarilyUnavailable
+}
+
 /// URLSession's cookie disk writes may lag an immediate process termination.
 /// Snapshot only this service's persistent cookies synchronously in the device-only Keychain.
 struct SessionCookieVault: Sendable {
@@ -236,14 +242,18 @@ struct SessionCookieVault: Sendable {
   }
 
   /// Atomically installs cookies from a validated accepted response into `storage`
-  /// and persists the updated jar to Keychain under `vaultLock`. If the Keychain write
-  /// fails, restores `storage` to its pre-call cookies EXCEPT any cookies explicitly
-  /// revoked by `incoming` (scheduling a durable pending wipe so a revocation is never
-  /// rolled back across live storage or relaunch).
+  /// and persists the updated jar to Keychain under `vaultLock`.
+  /// When `replacingSession` is `true` (an accepted `api/login` / `api/register` exchange),
+  /// prior origin cookies are cleared before installing `incoming` so a login/register response
+  /// with missing or non-session `Set-Cookie` headers can never retain a prior account's session.
+  /// If the Keychain write fails, restores `storage` to its pre-call cookies EXCEPT any cookies
+  /// explicitly revoked by `incoming` (scheduling a durable pending wipe so revocations are
+  /// never rolled back across live storage or relaunch).
   func applyAcceptedCookies(
     _ incoming: [HTTPCookie],
     into storage: HTTPCookieStorage,
     sessionCookie: SessionCookieIdentification? = nil,
+    replacingSession: Bool = false,
     now: Date = Date()
   ) throws {
     try Self.vaultLock.withLock { _ in
@@ -251,11 +261,19 @@ struct SessionCookieVault: Sendable {
       let revoked = incoming.filter {
         !$0.isSessionOnly && ($0.expiresDate ?? .distantFuture) <= now
       }
+      if replacingSession {
+        for cookie in priorCookies {
+          storage.deleteCookie(cookie)
+        }
+      }
       for cookie in incoming {
         storage.setCookie(cookie)
       }
       do {
-        try saveUnlocked(from: storage, sessionCookie: sessionCookie, now: now)
+        try saveUnlocked(
+          from: storage,
+          sessionCookie: replacingSession ? (sessionCookie ?? .liveOnly([])) : sessionCookie,
+          now: now)
       } catch {
         for cookie in matchingCookies(in: storage) {
           storage.deleteCookie(cookie)
@@ -488,35 +506,48 @@ struct SessionCookieVault: Sendable {
     }
   }
 
-  /// Validates a live warm session against the live cookie jar right now:
-  /// - `.known(name)`: requires that exact persistent HttpOnly cookie to be unexpired AND
-  ///   a valid bound owner record whose `publicId` and SHA-256 cookie digest match (fails closed
-  ///   if the owner record is missing, unreadable, or malformed).
-  /// - `.liveOnly(names)`: requires EVERY listed cookie name to remain present and unexpired
-  ///   in live storage right now, so shortening any cookie's expiry takes effect immediately.
-  func hasValidWarmSession(
+  /// Evaluates a live warm session against the live cookie jar right now while distinguishing
+  /// transient Keychain read unavailability (`.temporarilyUnavailable`) from genuine expiration
+  /// or ownership mismatch (`.expired`), so a transient Keychain hiccup denies private access
+  /// temporarily without permanently wiping credentials or signing the user out.
+  func warmSessionState(
     matching storage: HTTPCookieStorage?, owner: String, now: Date = Date()
-  ) -> Bool {
+  ) -> LocalSessionState {
     Self.vaultLock.withLock { _ in
-      guard !UserDefaults.standard.bool(forKey: pendingWipeKey),
-        let storage,
-        let payload = loadStoredPayload()
-      else { return false }
+      guard !UserDefaults.standard.bool(forKey: pendingWipeKey), let storage else {
+        return .expired
+      }
+      let payload: StoredVaultPayload
+      switch readStoredPayload() {
+      case .found(let found):
+        payload = found
+      case .notFound:
+        return .expired
+      case .unreadable:
+        return .temporarilyUnavailable
+      }
       let cookies = storage.cookies(for: cookieURL) ?? []
       let resolvedId = Self.resolvedIdentification(from: payload)
       switch resolvedId {
       case .known:
         guard let validOwner = Self.validatedBoundOwner(
           payload.boundOwner, identification: resolvedId, cookies: cookies, now: now)
-        else { return false }
-        return validOwner.publicId == owner
+        else { return .expired }
+        return validOwner.publicId == owner ? .valid : .expired
       case .liveOnly(let names):
-        guard !names.isEmpty else { return false }
-        return names.allSatisfy { name in
+        guard !names.isEmpty else { return .expired }
+        return names.allSatisfy({ name in
           Self.hasValidSessionCookie(in: cookies, sessionCookieName: name, now: now)
-        }
+        }) ? .valid : .expired
       }
     }
+  }
+
+  /// Convenience boolean view of `warmSessionState` (true ONLY when `.valid`).
+  func hasValidWarmSession(
+    matching storage: HTTPCookieStorage?, owner: String, now: Date = Date()
+  ) -> Bool {
+    warmSessionState(matching: storage, owner: owner, now: now) == .valid
   }
 
   private static func resolvedIdentification(

@@ -208,15 +208,22 @@ final class AccountStore {
   }
 
   /// Revalidates that an unexpired local session cookie backs either the live signed-in user
-  /// or the read-only offline cache. Immediately expires and wipes private state if lapsed.
+  /// or the read-only offline cache. Immediately expires and wipes private state if genuinely
+  /// expired; on transient Keychain unavailability, denies private access and closes any open
+  /// private detail without wiping credentials so recovery succeeds on retry.
   @discardableResult
   func revalidateActiveSession() -> Bool {
     if let owner = user?.publicId {
-      guard api.hasValidLocalSession(for: owner) else {
+      switch api.localSessionState(for: owner) {
+      case .valid:
+        return true
+      case .expired:
         expire()
         return false
+      case .temporarilyUnavailable:
+        closeDetail()
+        return false
       }
-      return true
     }
     return revalidateOfflineOwner() != nil
   }
@@ -342,9 +349,13 @@ final class AccountStore {
         fields["email"] = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         fields["verificationCode"] = verificationCode
       }
-      _ = try await api.user(.json(register ? "api/register" : "api/login", fields: fields))
-      // Verify the cookie, rather than trusting only the login response body.
+      let authenticated = try await api.user(
+        .json(register ? "api/register" : "api/login", fields: fields))
+      // Verify the cookie establishes the exact identity returned by the login/register envelope.
       let current = try await api.user()
+      guard current.publicId == authenticated.publicId else {
+        throw AccountFailure(status: 401)
+      }
       loginLockedUntil = .distantPast
       accept(current)
       reloadLibrary()
@@ -714,8 +725,12 @@ final class AccountStore {
         guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
           return
         }
-        if !api.hasValidLocalSession(for: owner) {
+        switch api.localSessionState(for: owner) {
+        case .valid: break
+        case .expired:
           expire()
+          return
+        case .temporarilyUnavailable:
           return
         }
         if language == targetLanguage, api.canServeOfflinePrivateData(for: owner) {
@@ -725,8 +740,12 @@ final class AccountStore {
           guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
             return
           }
-          if !api.hasValidLocalSession(for: owner) {
+          switch api.localSessionState(for: owner) {
+          case .valid: break
+          case .expired:
             expire()
+            return
+          case .temporarilyUnavailable:
             return
           }
           if let cached, !cached.isEmpty,
