@@ -481,8 +481,8 @@ struct Release120Tests {
     #expect(liveOnlyID == .liveOnly(["auth_token", "analytics_session"]))
 
     // Verify Keychain vault behavior for .known("auth_token"), .liveOnly, AND pre-1.2.0 upgrades.
-    let vault = SessionCookieVault(origin: origin)
-    defer { vault.clear() }
+    let (vault, cleanupVault) = isolatedVault(origin: origin)
+    defer { cleanupVault() }
     let storage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
 
     // Custom single cookie: valid while unexpired (no destructive logout), revoked once expired.
@@ -515,8 +515,8 @@ struct Release120Tests {
     // session alive without destructive logout, while never granting unverified offline proof.
     let upgradeHost = "upgrade-custom-\(UUID().uuidString).example.invalid"
     let upgradeOrigin = URL(string: "https://\(upgradeHost)")!
-    let upgradeVault = SessionCookieVault(origin: upgradeOrigin)
-    defer { upgradeVault.clear() }
+    let (upgradeVault, cleanupUpgrade) = isolatedVault(origin: upgradeOrigin)
+    defer { cleanupUpgrade() }
     let upgradeCookie = try #require(
       HTTPCookie(properties: [
         .name: "auth_token", .value: "legacy-token", .domain: upgradeHost,
@@ -526,7 +526,6 @@ struct Release120Tests {
     let seedStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
     seedStorage.setCookie(upgradeCookie)
     try upgradeVault.save(from: seedStorage, sessionCookie: nil)
-    UserDefaults.standard.set(true, forKey: "com.lycoris.maps.session-cookies.installed")
     let restoredStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
     upgradeVault.restore(into: restoredStorage, now: now)
     #expect(upgradeVault.hasValidWarmSession(matching: restoredStorage, owner: "owner-upgraded", now: now))
@@ -539,8 +538,8 @@ struct Release120Tests {
     // MUST NOT designate analytics_session as offline proof and MUST delete ownerKey!
     let expUpgradeHost = "upgrade-exp-\(UUID().uuidString).example.invalid"
     let expUpgradeOrigin = URL(string: "https://\(expUpgradeHost)")!
-    let expVault = SessionCookieVault(origin: expUpgradeOrigin)
-    defer { expVault.clear() }
+    let (expVault, cleanupExp) = isolatedVault(origin: expUpgradeOrigin)
+    defer { cleanupExp() }
     let oldRealSession = try #require(
       HTTPCookie(properties: [
         .name: SessionCookieVault.defaultSessionCookieName, .value: "old-real",
@@ -724,8 +723,8 @@ struct Release120Tests {
   @Test func http200NonzeroEnvelopeLoginDoesNotRebindSessionCookieToAnalytics() async throws {
     let host = "login200fail-\(UUID().uuidString).example.invalid"
     let origin = URL(string: "https://\(host)")!
-    let vault = SessionCookieVault(origin: origin)
-    defer { vault.clear() }
+    let (vault, cleanup) = isolatedVault(origin: origin)
+    defer { cleanup() }
     let now = Date()
 
     let config = URLSessionConfiguration.ephemeral
@@ -761,8 +760,8 @@ struct Release120Tests {
   @Test func failedAuthResponseCannotExtendExistingSessionCookieOrOwnerProof() async throws {
     let host = "login-extend-fail-\(UUID().uuidString).example.invalid"
     let origin = URL(string: "https://\(host)")!
-    let vault = SessionCookieVault(origin: origin)
-    defer { vault.clear() }
+    let (vault, cleanup) = isolatedVault(origin: origin)
+    defer { cleanup() }
     let now = Date()
 
     let config = URLSessionConfiguration.ephemeral
@@ -863,6 +862,161 @@ struct Release120Tests {
     await restoreTask.value
 
     #expect(account.user == nil)
+    #expect(account.offlineCachedOwner == nil)
+    #expect(account.bookmarks.isEmpty)
+  }
+
+  // MARK: - R7 #1 & #5: Stalled Rejected Auth Never Pollutes Jar & Exact (Name, Domain, Path) Revocation
+
+  @Test func stalledRejectedLoginCannotPolluteConcurrentSnapshotAndSubpathRevocationPreservesRoot()
+    async throws
+  {
+    let host = "stalled-auth-\(UUID().uuidString).example.invalid"
+    let origin = URL(string: "https://\(host)")!
+    let (vault, cleanup) = isolatedVault(origin: origin)
+    defer { cleanup() }
+    let now = Date()
+
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [StalledAuthAndPathRevocationProtocol.self]
+    let storage = try #require(config.httpCookieStorage)
+    let shortSession = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "original-short", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(60),
+      ]))
+    storage.setCookie(shortSession)
+    try vault.save(from: storage, sessionCookie: .known(SessionCookieVault.defaultSessionCookieName))
+    vault.saveOwner("owner-A")
+
+    let stalledBodyGate = SignalGate()
+    let observedMeCookieHeader = Mutex<String?>(nil)
+    StalledAuthAndPathRevocationProtocol.configure(
+      host: host, stalledBodyGate: stalledBodyGate,
+      onMeRequest: { cookieHeader in observedMeCookieHeader.withLock { $0 = cookieHeader } })
+    defer { StalledAuthAndPathRevocationProtocol.clear(host: host) }
+
+    let api = AccountAPI(baseURL: origin, session: URLSession(configuration: config), cookieVault: vault)
+    let sessionStorage = try #require(api.session.configuration.httpCookieStorage)
+
+    // 1. Start a rejected login whose headers arrive with a longer-lived forged LYCORIS_SESSION, then stall.
+    let stalledLogin = Task {
+      try await api.user(.json("api/login", fields: ["username": "u", "password": "bad"]))
+    }
+    await stalledBodyGate.waitUntilEntered()
+
+    // While stalled, live jar MUST still hold original-short (NOT forged-stalled).
+    let liveWhileStalled = (sessionStorage.cookies(for: origin) ?? []).first {
+      $0.name == SessionCookieVault.defaultSessionCookieName
+    }
+    #expect(liveWhileStalled?.value == "original-short")
+
+    // 2. Concurrent accepted /api/me sets an unrelated cookie (snapshotting the jar into Keychain)
+    //    and verifies outbound Cookie header still sends original-short.
+    let me = try await api.user()
+    #expect(me.publicId == "owner-A")
+    #expect(observedMeCookieHeader.withLock { $0 }?.contains("LYCORIS_SESSION=original-short") == true)
+
+    // 3. Release stalled rejected login body -> fails with 502.
+    await stalledBodyGate.release()
+    await #expect(throws: AccountFailure(status: 502)) {
+      _ = try await stalledLogin.value
+    }
+
+    // Even after the concurrent snapshot + stalled rejection, owner-A expires at original +60s.
+    #expect(vault.loadOwner(matching: sessionStorage, now: now.addingTimeInterval(120)) == nil)
+    let freshStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: freshStorage, now: now.addingTimeInterval(120))
+    #expect(vault.loadOwner(matching: freshStorage, now: now.addingTimeInterval(120)) == nil)
+
+    // 4. R7 #5: Rejected response revoking Path=/api/login MUST preserve valid root Path=/ session.
+    await #expect(throws: AccountFailure(status: 401, code: 401)) {
+      _ = try await api.send(AccountRequest(path: "api/revoke-subpath", method: "POST"))
+    }
+    #expect(vault.loadOwner(matching: sessionStorage, now: now.addingTimeInterval(10)) == "owner-A")
+
+    // 5. Rejected response revoking exact Path=/ DOES revoke root session and clears owner.
+    await #expect(throws: AccountFailure(status: 401, code: 401)) {
+      _ = try await api.send(AccountRequest(path: "api/revoke-root", method: "POST"))
+    }
+    #expect(vault.loadOwner(matching: sessionStorage, now: now.addingTimeInterval(10)) == nil)
+  }
+
+  // MARK: - R7 #2, #3, #4: Live-Only Wholesale Eviction, Language-Change Expiry, & Authorized Save
+
+  @Test func liveOnly404EvictsSnapshotsWholesaleWithoutRewritingAndUnauthorizedSaveAborts()
+    async throws
+  {
+    let dir = tempDir("r7-liveonly-evict")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = OfflinePlaceCache(directory: dir)
+    let origin = URL(string: "https://liveonly-evict.example.test")!
+    let favA = makeMarker(id: 971, title: "Revoked", isPublic: false, reviewStatus: "PENDING")
+    let favB = makeMarker(id: 972, title: "Other Private", isPublic: false, reviewStatus: "PENDING")
+
+    // Unauthorized save must write nothing to disk.
+    let gen0 = await cache.currentPrivateGeneration()
+    await cache.saveFavorites(
+      [favA], origin: origin, owner: "owner-1", language: "en", generation: gen0,
+      isAuthorized: { false })
+    #expect(await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en") == nil)
+
+    // Seed prior snapshot, then sign in as .liveOnly (offlinePrivateAllowed == false).
+    await cache.saveFavorites(
+      [favA, favB], origin: origin, owner: "owner-1", language: "en", generation: gen0)
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "owner-1", privateMarkers: [:], favoriteList: [favA, favB],
+      tracksPersistentSession: true, offlinePrivateAllowed: false)
+    accountAPI.recordSessionOwner("owner-1")
+    let account = AccountStore(api: accountAPI, offlineCache: cache, initialLanguage: "en")
+    await account.restore()
+
+    // Authenticated 404 eviction under .liveOnly must delete snapshot wholesale, never rewrite favB.
+    await account.removeUnavailableMarker(971, owner: "owner-1", token: account.epoch)
+    #expect(await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en") == nil)
+  }
+
+  @Test func coldOfflineRestoreLanguageSwitchWithExpiryStopsWithoutSecondCacheRead() async throws {
+    let dir = tempDir("r7-lang-expiry-once")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cacheGate = SignalGate()
+    let readCount = Mutex<Int>(0)
+    let origin = URL(string: "https://lang-expiry-once.example.test")!
+    let fav = makeMarker(id: 975, title: "Cold Private", isPublic: false, reviewStatus: "PENDING")
+
+    let seedCache = OfflinePlaceCache(directory: dir)
+    let gen = await seedCache.currentPrivateGeneration()
+    await seedCache.saveFavorites(
+      [fav], origin: origin, owner: "owner-1", language: "en", generation: gen)
+    await seedCache.saveFavorites(
+      [fav], origin: origin, owner: "owner-1", language: "zh-CN", generation: gen)
+
+    let gatedCache = OfflinePlaceCache(
+      directory: dir,
+      beforeFavoritesReadHook: {
+        let count = readCount.withLock { value -> Int in
+          value += 1
+          return value
+        }
+        if count == 1 {
+          await cacheGate.enterAndWait()
+        }
+      })
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "owner-1", failMeOffline: true, tracksPersistentSession: true)
+    accountAPI.recordSessionOwner("owner-1")
+    let account = AccountStore(api: accountAPI, offlineCache: gatedCache, initialLanguage: "en")
+
+    let restoreTask = Task { await account.restore() }
+    await cacheGate.waitUntilEntered()
+    // Both language switches AND cookie expires before the first cache read finishes.
+    account.updateLanguage("zh-CN")
+    accountAPI.clearSession()
+    await cacheGate.release()
+    await restoreTask.value
+
+    #expect(readCount.withLock { $0 } == 1)
     #expect(account.offlineCachedOwner == nil)
     #expect(account.bookmarks.isEmpty)
   }
@@ -1069,6 +1223,18 @@ struct Release120Tests {
 
   // MARK: - Helpers
 
+  private func isolatedVault(origin: URL) -> (vault: SessionCookieVault, cleanup: () -> Void) {
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let vault = SessionCookieVault(origin: origin, service: service, installSentinelKey: sentinel)
+    return (vault, {
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+    })
+  }
+
   private func tempDir(_ prefix: String) -> URL {
     FileManager.default.temporaryDirectory.appendingPathComponent(
       "lycoris-r120-\(prefix)-\(UUID().uuidString)", isDirectory: true)
@@ -1123,6 +1289,94 @@ private final class FailedAuthExtendingCookieProtocol: URLProtocol, @unchecked S
     client?.urlProtocol(self, didLoad: Data(body.utf8))
     client?.urlProtocolDidFinishLoading(self)
   }
+  override func stopLoading() {}
+}
+
+private final class StalledAuthAndPathRevocationProtocol: URLProtocol, @unchecked Sendable {
+  private struct Hook: Sendable {
+    let stalledBodyGate: SignalGate
+    let onMeRequest: @Sendable (String?) -> Void
+  }
+  private static let hooks = Mutex<[String: Hook]>([:])
+
+  static func configure(
+    host: String, stalledBodyGate: SignalGate,
+    onMeRequest: @escaping @Sendable (String?) -> Void
+  ) {
+    hooks.withLock { $0[host] = Hook(stalledBodyGate: stalledBodyGate, onMeRequest: onMeRequest) }
+  }
+
+  static func clear(host: String) {
+    hooks.withLock { _ = $0.removeValue(forKey: host) }
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    let url = request.url!
+    let host = url.host ?? ""
+    let hook = Self.hooks.withLock { $0[host] }
+
+    if url.path.hasSuffix("api/login"), let hook {
+      let headers = [
+        "Content-Type": "application/json",
+        "Set-Cookie":
+          "\(SessionCookieVault.defaultSessionCookieName)=forged-stalled; HttpOnly; Secure; Path=/; Max-Age=86400",
+      ]
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      nonisolated(unsafe) let proto = self
+      Task {
+        await hook.stalledBodyGate.enterAndWait()
+        proto.client?.urlProtocol(proto, didLoad: Data(#"{"code":4001,"data":null}"#.utf8))
+        proto.client?.urlProtocolDidFinishLoading(proto)
+      }
+      return
+    }
+
+    if url.path.hasSuffix("api/me") {
+      hook?.onMeRequest(request.value(forHTTPHeaderField: "Cookie"))
+      let headers = [
+        "Content-Type": "application/json",
+        "Set-Cookie": "prefs=dark; Path=/; Max-Age=3600",
+      ]
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(
+        self, didLoad: Data(#"{"code":0,"data":{"publicId":"owner-A","username":"owner"}}"#.utf8))
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+
+    if url.path.hasSuffix("api/revoke-subpath") {
+      let headers = [
+        "Content-Type": "application/json",
+        "Set-Cookie":
+          "\(SessionCookieVault.defaultSessionCookieName)=; HttpOnly; Secure; Path=/api/login; Max-Age=0",
+      ]
+      let response = HTTPURLResponse(
+        url: url, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: headers)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: Data(#"{"code":401}"#.utf8))
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+
+    let headers = [
+      "Content-Type": "application/json",
+      "Set-Cookie":
+        "\(SessionCookieVault.defaultSessionCookieName)=; HttpOnly; Secure; Path=/; Max-Age=0",
+    ]
+    let response = HTTPURLResponse(
+      url: url, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: headers)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Data(#"{"code":401}"#.utf8))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
   override func stopLoading() {}
 }
 

@@ -165,6 +165,18 @@ final class AccountStore {
     }
   }
 
+  /// Thread-safe synchronous check for private disk-cache operations on the cache actor.
+  nonisolated func offlinePrivateAuthorizer(for owner: String) -> @Sendable () -> Bool {
+    let service = api
+    return { service.canServeOfflinePrivateData(for: owner) }
+  }
+
+  /// Thread-safe synchronous check that the persisted cookie still proves `owner`.
+  nonisolated func persistedOwnerAuthorizer(for owner: String) -> @Sendable () -> Bool {
+    let service = api
+    return { service.persistedSessionOwner() == owner }
+  }
+
   /// Returns `true` only when offline private data (favorites/private links) may be served:
   /// requires an unambiguous, locally unexpired session cookie (never an ambiguous cookie jar).
   func canServeOfflinePrivateSession() -> Bool {
@@ -239,27 +251,41 @@ final class AccountStore {
   ) async {
     guard let cache = offlineCache, let origin = api.baseURL else { return }
     await cacheOpsTask?.value
+    let ownerCheck = persistedOwnerAuthorizer(for: owner)
     var target = targetLanguage
     while true {
-      let cached = await cache.loadFavorites(origin: origin, owner: owner, language: target)
       guard !Task.isCancelled,
         token == epoch,
         generation == identityGeneration,
         expectedLibraryGeneration == libraryGeneration,
         user == nil
       else { return }
-      if target != language {
-        // Language switched mid-read (e.g. during cold-start offline restore); retry for current language.
-        target = language
-        continue
+      guard let preOwner = api.persistedSessionOwner(), preOwner == owner else {
+        let verifiedBefore = hasVerifiedIdentity
+        expire()
+        hasVerifiedIdentity = verifiedBefore
+        return
       }
-      // Re-verify cookie proof right after async cache I/O so an expiry during the read
-      // never publishes stale private favorites.
+      let cached = await cache.loadFavorites(
+        origin: origin, owner: owner, language: target, isAuthorized: ownerCheck)
+      guard !Task.isCancelled,
+        token == epoch,
+        generation == identityGeneration,
+        expectedLibraryGeneration == libraryGeneration,
+        user == nil
+      else { return }
+      // Re-verify cookie proof right after async cache I/O AND before any language-switch retry
+      // so an expiry during the read immediately clears state without starting a second read.
       guard let validOwner = api.persistedSessionOwner(), validOwner == owner else {
         let verifiedBefore = hasVerifiedIdentity
         expire()
         hasVerifiedIdentity = verifiedBefore
         return
+      }
+      if target != language {
+        // Language switched mid-read (e.g. during cold-start offline restore); retry for current language.
+        target = language
+        continue
       }
       offlineCachedOwner = validOwner
       bookmarks = cached ?? []
@@ -661,8 +687,6 @@ final class AccountStore {
       {
         let targetLanguage = language
         await cacheOpsTask?.value
-        let cached = await cache.loadFavorites(
-          origin: origin, owner: owner, language: targetLanguage)
         guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
           return
         }
@@ -670,11 +694,23 @@ final class AccountStore {
           expire()
           return
         }
-        if let cached, !cached.isEmpty,
-          language == targetLanguage,
-          api.canServeOfflinePrivateData(for: owner)
-        {
-          acceptBookmarks(cached, revision: revision)
+        if language == targetLanguage, api.canServeOfflinePrivateData(for: owner) {
+          let cached = await cache.loadFavorites(
+            origin: origin, owner: owner, language: targetLanguage,
+            isAuthorized: offlinePrivateAuthorizer(for: owner))
+          guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
+            return
+          }
+          if !api.hasValidLocalSession(for: owner) {
+            expire()
+            return
+          }
+          if let cached, !cached.isEmpty,
+            language == targetLanguage,
+            api.canServeOfflinePrivateData(for: owner)
+          {
+            acceptBookmarks(cached, revision: revision)
+          }
         }
       }
       libraryMessage = failureMessage(error)
@@ -724,8 +760,10 @@ final class AccountStore {
           bookmarks.removeAll { $0.id == marker.id }
           created.removeAll { $0.id == marker.id }
           if let cache = offlineCache, let origin = api.baseURL {
+            let authorizer = offlinePrivateAuthorizer(for: owner)
             enqueueCacheOp {
-              await cache.removeFavorite(id: marker.id, origin: origin, owner: owner)
+              await cache.removeFavorite(
+                id: marker.id, origin: origin, owner: owner, isAuthorized: authorizer)
             }
           }
           reloadLibrary()
@@ -762,8 +800,10 @@ final class AccountStore {
     created.removeAll { $0.id == id }
     if selectedMarker?.id == id { closeDetail() }
     if let cache = offlineCache, let origin = api.baseURL {
+      let authorizer = offlinePrivateAuthorizer(for: owner)
       enqueueCacheOp {
-        await cache.removeFavorite(id: id, origin: origin, owner: owner)
+        await cache.removeFavorite(
+          id: id, origin: origin, owner: owner, isAuthorized: authorizer)
       }
       await cacheOpsTask?.value
     }
@@ -791,9 +831,11 @@ final class AccountStore {
       bookmarkOverrides.removeValue(forKey: id)
       if selectedMarker?.id == id { closeDetail() }
       if let cache = offlineCache, let origin = api.baseURL {
+        let authorizer = offlinePrivateAuthorizer(for: owner)
         enqueueCacheOp {
           await cache.removePublicMarker(id: id, origin: origin)
-          await cache.removeFavorite(id: id, origin: origin, owner: owner)
+          await cache.removeFavorite(
+            id: id, origin: origin, owner: owner, isAuthorized: authorizer)
         }
       }
       onMarkerDeleted?(id)
@@ -1044,6 +1086,7 @@ final class AccountStore {
     guard let cache = offlineCache, let origin = api.baseURL,
       api.canServeOfflinePrivateData(for: owner)
     else { return }
+    let authorizer = offlinePrivateAuthorizer(for: owner)
     enqueueCacheOp { [weak self] in
       let generation = await cache.currentPrivateGeneration()
       let stillValid = await MainActor.run {
@@ -1052,7 +1095,8 @@ final class AccountStore {
       }
       guard stillValid else { return }
       await cache.saveFavorites(
-        values, origin: origin, owner: owner, language: language, generation: generation)
+        values, origin: origin, owner: owner, language: language, generation: generation,
+        isAuthorized: authorizer)
     }
   }
 

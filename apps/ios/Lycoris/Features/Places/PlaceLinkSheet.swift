@@ -199,7 +199,8 @@ enum PlaceLinkResolver {
       }
       if let offlineCache, let origin = account.baseURL,
         let favorites = await offlineCache.loadFavorites(
-          origin: origin, owner: owner, language: account.language),
+          origin: origin, owner: owner, language: account.language,
+          isAuthorized: account.offlinePrivateAuthorizer(for: owner)),
         let cachedFavorite = favorites.first(where: { $0.id == link.id })
       {
         guard !Task.isCancelled, account.epoch == token, account.user?.publicId == owner,
@@ -221,7 +222,8 @@ enum PlaceLinkResolver {
     }
     if let offlineCache, let origin = account.baseURL,
       let favorites = await offlineCache.loadFavorites(
-        origin: origin, owner: owner, language: account.language),
+        origin: origin, owner: owner, language: account.language,
+        isAuthorized: account.persistedOwnerAuthorizer(for: owner)),
       let cachedFavorite = favorites.first(where: { $0.id == link.id })
     {
       guard !Task.isCancelled, account.epoch == offlineToken,

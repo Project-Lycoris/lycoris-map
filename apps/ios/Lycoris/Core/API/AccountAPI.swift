@@ -165,6 +165,16 @@ struct AccountAPI: AccountServing {
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
     request.setValue(AppLanguage.current().rawValue, forHTTPHeaderField: "X-App-Language")
+    // Disable automatic URLSession cookie mutation so unvalidated in-flight Set-Cookie headers
+    // can never pollute live storage or concurrent Keychain snapshots before envelope validation.
+    request.httpShouldHandleCookies = false
+    if let requestURL = request.url, let storage = cookieStorage {
+      let outbound =
+        cookieVault?.cookies(from: storage, for: requestURL) ?? (storage.cookies(for: requestURL) ?? [])
+      for (header, value) in HTTPCookie.requestHeaderFields(with: outbound) {
+        request.setValue(value, forHTTPHeaderField: header)
+      }
+    }
     let (data, response) = try await session.data(for: request)
     guard let response = response as? HTTPURLResponse else { throw AccountFailure(status: 0) }
     let isAuthExchange = ["api/login", "api/register"].contains(input.path)
@@ -174,21 +184,27 @@ struct AccountAPI: AccountServing {
     if response.value(forHTTPHeaderField: "Set-Cookie") != nil,
       let storage = cookieStorage
     {
+      let responseCookies = Self.parsedSetCookies(
+        from: response, fallbackURL: request.url ?? baseURL)
       if isAcceptedCookieResponse {
         // Only a verified successful authentication envelope (HTTP 2xx + code == 0 + non-empty user)
         // may establish a new session-cookie binding.
         let detectedSession: SessionCookieIdentification? =
           isAuthExchange
-          ? Self.identifySessionCookie(
-            from: response, path: input.path, fallbackURL: request.url ?? baseURL)
+          ? Self.identifySessionCookie(from: responseCookies)
           : nil
-        try cookieVault?.save(from: storage, sessionCookie: detectedSession)
+        if let cookieVault {
+          try cookieVault.applyAcceptedCookies(
+            responseCookies, into: storage, sessionCookie: detectedSession)
+        } else {
+          for cookie in responseCookies {
+            storage.setCookie(cookie)
+          }
+        }
       } else {
-        // Rejected auth or non-2xx responses must never inject or extend cookies in live
-        // storage or Keychain; roll back to the previously persisted jar while honoring revocations.
-        let revokedNames = Self.expiredCookieNames(
-          from: response, fallbackURL: request.url ?? baseURL)
-        cookieVault?.rollback(storage, removingCookieNames: revokedNames)
+        // Rejected auth or non-2xx responses must never install or extend cookies; only apply
+        // exact (name, domain, path) revocations.
+        cookieVault?.applyRevocationsOnly(from: responseCookies, into: storage)
       }
     }
     guard (200..<300).contains(response.statusCode) else {
@@ -240,22 +256,6 @@ struct AccountAPI: AccountServing {
       if let key = k as? String, let value = v as? String { headers[key] = value }
     }
     return HTTPCookie.cookies(withResponseHeaderFields: headers, for: response.url ?? fallbackURL)
-  }
-
-  private static func expiredCookieNames(
-    from response: HTTPURLResponse, fallbackURL: URL, now: Date = Date()
-  ) -> Set<String> {
-    Set(
-      parsedSetCookies(from: response, fallbackURL: fallbackURL)
-        .filter { !$0.isSessionOnly && ($0.expiresDate ?? .distantFuture) <= now }
-        .map(\.name))
-  }
-
-  private static func identifySessionCookie(
-    from response: HTTPURLResponse, path: String, fallbackURL: URL
-  ) -> SessionCookieIdentification? {
-    guard ["api/login", "api/register"].contains(path) else { return nil }
-    return identifySessionCookie(from: parsedSetCookies(from: response, fallbackURL: fallbackURL))
   }
 }
 

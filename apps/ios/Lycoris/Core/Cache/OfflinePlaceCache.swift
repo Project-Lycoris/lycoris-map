@@ -123,21 +123,30 @@ actor OfflinePlaceCache {
   func currentPrivateGeneration() -> UUID { privateGeneration }
 
   func saveFavorites(
-    _ markers: [Marker], origin: URL, owner: String, language: String, generation: UUID
+    _ markers: [Marker], origin: URL, owner: String, language: String, generation: UUID,
+    isAuthorized: (@Sendable () -> Bool)? = nil
   ) {
     guard generation == privateGeneration, !owner.isEmpty else { return }
+    if let isAuthorized, !isAuthorized() { return }
     let file = favoritesFileURL(origin: origin, owner: owner, language: language)
     writeSnapshot(CachedSnapshot(savedAt: Date(), markers: markers), to: file, isPrivate: true)
   }
 
-  func loadFavorites(origin: URL, owner: String, language: String) async -> [Marker]? {
+  func loadFavorites(
+    origin: URL, owner: String, language: String,
+    isAuthorized: (@Sendable () -> Bool)? = nil
+  ) async -> [Marker]? {
     if let hook = beforeFavoritesReadHook { await hook() }
     guard !owner.isEmpty else { return nil }
+    if let isAuthorized, !isAuthorized() { return nil }
     let file = favoritesFileURL(origin: origin, owner: owner, language: language)
     return decodeSnapshot(at: file)?.markers
   }
 
-  func removeFavorite(id: Int64, origin: URL, owner: String) {
+  func removeFavorite(
+    id: Int64, origin: URL, owner: String,
+    isAuthorized: (@Sendable () -> Bool)? = nil
+  ) {
     guard !owner.isEmpty else { return }
     privateGeneration = UUID()
     let prefix =
@@ -146,9 +155,19 @@ actor OfflinePlaceCache {
       at: directory, includingPropertiesForKeys: nil)
     else { return }
     for file in files where file.lastPathComponent.hasPrefix(prefix) && file.pathExtension == "json" {
+      guard isAuthorized?() ?? true else {
+        // Without offline private-cache permission (e.g. .liveOnly or expired session),
+        // evict the snapshot wholesale without reading or rewriting its private contents.
+        try? FileManager.default.removeItem(at: file)
+        continue
+      }
       guard let snapshot = decodeSnapshot(at: file) else { continue }
       let filtered = snapshot.markers.filter { $0.id != id }
       if filtered.count != snapshot.markers.count {
+        guard isAuthorized?() ?? true else {
+          try? FileManager.default.removeItem(at: file)
+          continue
+        }
         writeSnapshot(
           CachedSnapshot(savedAt: snapshot.savedAt, markers: filtered), to: file, isPrivate: true)
       }

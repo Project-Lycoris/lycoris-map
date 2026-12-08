@@ -18,11 +18,24 @@ enum SessionCookieIdentification: Equatable, Sendable {
 /// Snapshot only this service's persistent cookies synchronously in the device-only Keychain.
 struct SessionCookieVault: Sendable {
   let origin: URL
+  let service: String
+  let installSentinelKey: String
   static let defaultSessionCookieName = "LYCORIS_SESSION"
   private static let liveOnlyPrefix = "__LYCORIS_LIVE_ONLY__:"
-  private static let service = "com.lycoris.maps.session-cookies"
-  private static let installSentinelKey = "com.lycoris.maps.session-cookies.installed"
+  static let defaultService = "com.lycoris.maps.session-cookies"
+  static let defaultInstallSentinelKey = "com.lycoris.maps.session-cookies.installed"
   private static let vaultLock = Mutex<Void>(())
+
+  init(
+    origin: URL,
+    service: String = SessionCookieVault.defaultService,
+    installSentinelKey: String = SessionCookieVault.defaultInstallSentinelKey
+  ) {
+    self.origin = origin
+    self.service = service
+    self.installSentinelKey = installSentinelKey
+  }
+
   // Use a canonical root path when asking Foundation for origin cookies.
   var cookieURL: URL {
     var components = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
@@ -32,21 +45,21 @@ struct SessionCookieVault: Sendable {
   private var key: [String: Any] {
     [
       kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: Self.service,
+      kSecAttrService as String: service,
       kSecAttrAccount as String: origin.absoluteString,
     ]
   }
   private var ownerKey: [String: Any] {
     [
       kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: Self.service,
+      kSecAttrService as String: service,
       kSecAttrAccount as String: "owner:\(origin.absoluteString)",
     ]
   }
   private var sessionCookieNameKey: [String: Any] {
     [
       kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: Self.service,
+      kSecAttrService as String: service,
       kSecAttrAccount as String: "session-cookie-name:\(origin.absoluteString)",
     ]
   }
@@ -58,13 +71,13 @@ struct SessionCookieVault: Sendable {
       // a fresh reinstall.
       let hadLegacyCookies = !(HTTPCookieStorage.shared.cookies(for: cookieURL) ?? []).isEmpty
       purgeLegacySharedCookies()
-      if !UserDefaults.standard.bool(forKey: Self.installSentinelKey) {
-        UserDefaults.standard.set(true, forKey: Self.installSentinelKey)
+      if !UserDefaults.standard.bool(forKey: installSentinelKey) {
+        UserDefaults.standard.set(true, forKey: installSentinelKey)
         if !hadLegacyCookies {
           // Keychain items survive app uninstall on iOS; wipe stale sessions on fresh install.
           let serviceQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
+            kSecAttrService as String: service,
           ]
           SecItemDelete(serviceQuery as CFDictionary)
           for cookie in storage.cookies(for: cookieURL) ?? [] { storage.deleteCookie(cookie) }
@@ -140,32 +153,72 @@ struct SessionCookieVault: Sendable {
     }
   }
 
+  func cookies(from storage: HTTPCookieStorage, for url: URL) -> [HTTPCookie] {
+    Self.vaultLock.withLock { _ in
+      storage.cookies(for: url) ?? []
+    }
+  }
+
   func save(
     from storage: HTTPCookieStorage,
     sessionCookie: SessionCookieIdentification? = nil
   ) throws {
     try Self.vaultLock.withLock { _ in
-      let cookies = storage.cookies(for: cookieURL) ?? []
-      let data = try Self.encode(cookies)
-      let attributes: [String: Any] = [
-        kSecValueData as String: data,
-        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-      ]
-      let status = SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
-      if status == errSecItemNotFound {
-        var item = key
-        item.merge(attributes) { _, new in new }
-        let added = SecItemAdd(item as CFDictionary, nil)
-        guard added == errSecSuccess else { throw SessionStorageFailure(status: added) }
-      } else if status != errSecSuccess {
-        throw SessionStorageFailure(status: status)
+      try saveUnlocked(from: storage, sessionCookie: sessionCookie)
+    }
+  }
+
+  /// Atomically installs cookies from a validated accepted response into `storage`
+  /// and persists the updated jar to Keychain under `vaultLock`.
+  func applyAcceptedCookies(
+    _ incoming: [HTTPCookie],
+    into storage: HTTPCookieStorage,
+    sessionCookie: SessionCookieIdentification? = nil,
+    now: Date = Date()
+  ) throws {
+    try Self.vaultLock.withLock { _ in
+      for cookie in incoming {
+        storage.setCookie(cookie)
       }
-      if let sessionCookie {
-        persistIdentification(sessionCookie)
+      try saveUnlocked(from: storage, sessionCookie: sessionCookie, now: now)
+    }
+  }
+
+  /// Applies ONLY explicit cookie revocations (`Max-Age=0` / past `Expires`) from a rejected
+  /// auth or non-2xx response, matching exact `(name, domain, path)` cookie identity so a
+  /// subpath revocation never removes a valid root-path session. Never installs or extends
+  /// any unexpired cookie.
+  func applyRevocationsOnly(
+    from incoming: [HTTPCookie],
+    into storage: HTTPCookieStorage,
+    now: Date = Date()
+  ) {
+    let revoked = incoming.filter {
+      !$0.isSessionOnly && ($0.expiresDate ?? .distantFuture) <= now
+    }
+    guard !revoked.isEmpty else { return }
+    Self.vaultLock.withLock { _ in
+      var removedAny = false
+      for existing in matchingCookies(in: storage) {
+        if revoked.contains(where: { Self.matchesCookieIdentity(existing, $0) }) {
+          storage.deleteCookie(existing)
+          removedAny = true
+        }
+      }
+      guard removedAny else { return }
+      let remaining = storage.cookies(for: cookieURL) ?? []
+      if let data = try? Self.encode(remaining, now: now) {
+        let attributes: [String: Any] = [
+          kSecValueData as String: data,
+          kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
       }
       switch activeIdentification() {
       case .known(let expectedName):
-        if !Self.hasValidSessionCookie(in: cookies, sessionCookieName: expectedName) {
+        if !Self.hasValidSessionCookie(
+          in: remaining, sessionCookieName: expectedName, now: now)
+        {
           SecItemDelete(ownerKey as CFDictionary)
         }
       case .liveOnly:
@@ -174,51 +227,43 @@ struct SessionCookieVault: Sendable {
     }
   }
 
-  /// Discards unverified `Set-Cookie` mutations absorbed by `URLSession` into `storage`,
-  /// restoring only the previously persisted Keychain snapshot (and honoring explicit cookie
-  /// revocations). Never extends an existing cookie's expiry or preserves an expired owner.
-  func rollback(
-    _ storage: HTTPCookieStorage,
-    removingCookieNames revokedNames: Set<String> = [],
+  private func saveUnlocked(
+    from storage: HTTPCookieStorage,
+    sessionCookie: SessionCookieIdentification? = nil,
     now: Date = Date()
-  ) {
-    Self.vaultLock.withLock { _ in
-      for cookie in matchingCookies(in: storage) {
-        storage.deleteCookie(cookie)
-      }
-      var query = key
-      query[kSecReturnData as String] = true
-      query[kSecMatchLimit as String] = kSecMatchLimitOne
-      var value: CFTypeRef?
-      let readStatus = SecItemCopyMatching(query as CFDictionary, &value)
-      var restoredCookies: [HTTPCookie] = []
-      if readStatus == errSecSuccess,
-        let data = value as? Data,
-        let decoded = try? Self.decode(data, now: now)
-      {
-        restoredCookies = decoded.filter { !revokedNames.contains($0.name) }
-        for cookie in restoredCookies {
-          storage.setCookie(cookie)
-        }
-        if !revokedNames.isEmpty, let updatedData = try? Self.encode(restoredCookies, now: now) {
-          let attributes: [String: Any] = [
-            kSecValueData as String: updatedData,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-          ]
-          SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
-        }
-      }
-      switch activeIdentification() {
-      case .known(let expectedName):
-        if !Self.hasValidSessionCookie(
-          in: restoredCookies, sessionCookieName: expectedName, now: now)
-        {
-          SecItemDelete(ownerKey as CFDictionary)
-        }
-      case .liveOnly:
+  ) throws {
+    let cookies = storage.cookies(for: cookieURL) ?? []
+    let data = try Self.encode(cookies, now: now)
+    let attributes: [String: Any] = [
+      kSecValueData as String: data,
+      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+    ]
+    let status = SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
+    if status == errSecItemNotFound {
+      var item = key
+      item.merge(attributes) { _, new in new }
+      let added = SecItemAdd(item as CFDictionary, nil)
+      guard added == errSecSuccess else { throw SessionStorageFailure(status: added) }
+    } else if status != errSecSuccess {
+      throw SessionStorageFailure(status: status)
+    }
+    if let sessionCookie {
+      persistIdentification(sessionCookie)
+    }
+    switch activeIdentification() {
+    case .known(let expectedName):
+      if !Self.hasValidSessionCookie(in: cookies, sessionCookieName: expectedName, now: now) {
         SecItemDelete(ownerKey as CFDictionary)
       }
+    case .liveOnly:
+      SecItemDelete(ownerKey as CFDictionary)
     }
+  }
+
+  private static func matchesCookieIdentity(_ lhs: HTTPCookie, _ rhs: HTTPCookie) -> Bool {
+    lhs.name == rhs.name
+      && lhs.domain.lowercased() == rhs.domain.lowercased()
+      && lhs.path == rhs.path
   }
 
   func saveOwner(_ publicId: String) {
