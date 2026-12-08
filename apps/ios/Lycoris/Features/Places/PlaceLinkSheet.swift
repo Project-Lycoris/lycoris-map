@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum PlaceLinkAccess: Equatable, Sendable {
-  case publicPlace(cachedFailure: PlaceFailure?)
+  case publicPlace(cachedFailure: PlaceFailure?, evictionVersion: UInt64 = 0)
   case authenticated(owner: String, epoch: UUID)
   case offlineFavorite(owner: String, epoch: UUID)
 }
@@ -31,23 +31,28 @@ enum PlaceLinkResolver {
       let marker = try await markerAPI.detail(id: link.id, language: language)
       try Task.checkCancellation()
       // Reject a stale public 200 if a newer confirmed 404 evicted this marker while in flight.
-      let evictedInStore =
-        publicEvictionVersion.map { $0(link.id) != startStoreEviction } ?? false
-      let evictedInCache: Bool
-      if let offlineCache, let origin = markerAPI.baseURL {
-        evictedInCache = await offlineCache.wasPublicMarkerEvicted(
-          id: link.id, origin: origin, since: startCacheEvictionClock)
-      } else {
-        evictedInCache = false
-      }
-      if evictedInStore || evictedInCache {
+      if await isPublicMarkerEvicted(
+        id: link.id, origin: markerAPI.baseURL, offlineCache: offlineCache,
+        publicEvictionVersion: publicEvictionVersion, startStoreEviction: startStoreEviction,
+        startCacheEvictionClock: startCacheEvictionClock)
+      {
         return .failed(.unavailable)
       }
       if let offlineCache, let origin = markerAPI.baseURL {
         await offlineCache.savePublicMarkers(
           [marker], origin: origin, language: language, generation: publicCacheGeneration)
       }
-      return .opened(marker, access: .publicPlace(cachedFailure: nil))
+      if Task.isCancelled { return .cancelled }
+      // Re-check after awaiting the disk write in case a 404 ran during suspension.
+      if await isPublicMarkerEvicted(
+        id: link.id, origin: markerAPI.baseURL, offlineCache: offlineCache,
+        publicEvictionVersion: publicEvictionVersion, startStoreEviction: startStoreEviction,
+        startCacheEvictionClock: startCacheEvictionClock)
+      {
+        return .failed(.unavailable)
+      }
+      return .opened(
+        marker, access: .publicPlace(cachedFailure: nil, evictionVersion: startStoreEviction))
     } catch {
       if Task.isCancelled || error is CancellationError { return .cancelled }
       let initialFailure = mapFailure(error)
@@ -55,7 +60,10 @@ enum PlaceLinkResolver {
       if initialFailure == .network || initialFailure == .timeout {
         if let cached = await resolveOffline(
           link: link, account: account, markerOrigin: markerAPI.baseURL,
-          offlineCache: offlineCache, transportFailure: initialFailure)
+          offlineCache: offlineCache, transportFailure: initialFailure,
+          publicEvictionVersion: publicEvictionVersion,
+          startStoreEviction: startStoreEviction,
+          startCacheEvictionClock: startCacheEvictionClock)
         {
           return cached
         }
@@ -121,21 +129,51 @@ enum PlaceLinkResolver {
     }
   }
 
+  private static func isPublicMarkerEvicted(
+    id: Int64,
+    origin: URL?,
+    offlineCache: OfflinePlaceCache?,
+    publicEvictionVersion: ((Int64) -> UInt64)?,
+    startStoreEviction: UInt64,
+    startCacheEvictionClock: UInt64
+  ) async -> Bool {
+    if let publicEvictionVersion, publicEvictionVersion(id) != startStoreEviction {
+      return true
+    }
+    if let offlineCache, let origin {
+      return await offlineCache.wasPublicMarkerEvicted(
+        id: id, origin: origin, since: startCacheEvictionClock)
+    }
+    return false
+  }
+
   private static func resolveOffline(
     link: PlaceLink,
     account: AccountStore,
     markerOrigin: URL?,
     offlineCache: OfflinePlaceCache?,
-    transportFailure: PlaceFailure
+    transportFailure: PlaceFailure,
+    publicEvictionVersion: ((Int64) -> UInt64)?,
+    startStoreEviction: UInt64,
+    startCacheEvictionClock: UInt64
   ) async -> PlaceLinkResolution? {
     let language = account.language
     if let offlineCache, let origin = markerOrigin,
       let cachedPublic = await offlineCache.loadPublicMarker(
         id: link.id, origin: origin, language: language)
     {
-      return Task.isCancelled
-        ? .cancelled
-        : .opened(cachedPublic, access: .publicPlace(cachedFailure: transportFailure))
+      if Task.isCancelled { return .cancelled }
+      if await isPublicMarkerEvicted(
+        id: link.id, origin: origin, offlineCache: offlineCache,
+        publicEvictionVersion: publicEvictionVersion, startStoreEviction: startStoreEviction,
+        startCacheEvictionClock: startCacheEvictionClock)
+      {
+        return .failed(.unavailable)
+      }
+      return .opened(
+        cachedPublic,
+        access: .publicPlace(
+          cachedFailure: transportFailure, evictionVersion: startStoreEviction))
     }
     if Task.isCancelled { return .cancelled }
 

@@ -476,11 +476,15 @@ struct Release120Tests {
     #expect(
       AccountAPI.identifySessionCookie(from: [authToken], now: now) == .known("auth_token"))
 
-    // 3. auth_token + analytics_session without LYCORIS_SESSION is marked .ambiguous (never guessed!).
-    #expect(
-      AccountAPI.identifySessionCookie(from: [authToken, analyticsSession], now: now) == .ambiguous)
+    // 3. auth_token + analytics_session without LYCORIS_SESSION is marked .ambiguous with shortest expiry.
+    let ambiguousID = AccountAPI.identifySessionCookie(from: [authToken, analyticsSession], now: now)
+    guard case .ambiguous(let earliest) = ambiguousID else {
+      Issue.record("Expected .ambiguous, got \(String(describing: ambiguousID))")
+      return
+    }
+    #expect(abs(earliest.timeIntervalSince(authToken.expiresDate!)) < 1)
 
-    // Verify Keychain vault behavior for both .known("auth_token") and .ambiguous.
+    // Verify Keychain vault behavior for .known("auth_token"), .ambiguous, AND pre-1.2.0 upgrade.
     let vault = SessionCookieVault(origin: origin)
     defer { vault.clear() }
     let storage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
@@ -496,12 +500,194 @@ struct Release120Tests {
       !vault.hasValidWarmSession(
         matching: storage, owner: "owner-custom", now: now.addingTimeInterval(4000)))
 
-    // Ambiguous cookies: never grants offline owner proof even while analytics_session is unexpired.
+    // Ambiguous cookies: never grants offline owner proof, AND warm session expires once
+    // the shorter-lived auth_token expires even while analytics_session is still valid!
     storage.setCookie(analyticsSession)
-    try vault.save(from: storage, sessionCookie: .ambiguous)
+    try vault.save(from: storage, sessionCookie: ambiguousID)
     vault.saveOwner("owner-ambiguous")
     #expect(vault.loadOwner(matching: storage, now: now) == nil)
-    #expect(vault.loadOwner(matching: storage, now: now.addingTimeInterval(4000)) == nil)
+    #expect(vault.hasValidWarmSession(matching: storage, owner: "owner-ambiguous", now: now))
+    #expect(
+      !vault.hasValidWarmSession(
+        matching: storage, owner: "owner-ambiguous", now: now.addingTimeInterval(4000)))
+
+    // Pre-1.2.0 in-place upgrade with custom auth_token (no sessionCookieNameKey in Keychain):
+    // restore() infers .known("auth_token") without destructively logging the user out.
+    let upgradeHost = "upgrade-custom-\(UUID().uuidString).example.invalid"
+    let upgradeOrigin = URL(string: "https://\(upgradeHost)")!
+    let upgradeVault = SessionCookieVault(origin: upgradeOrigin)
+    defer { upgradeVault.clear() }
+    let upgradeCookie = try #require(
+      HTTPCookie(properties: [
+        .name: "auth_token", .value: "legacy-token", .domain: upgradeHost,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    let seedStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    seedStorage.setCookie(upgradeCookie)
+    // Save cookies without a sessionCookie identification (simulates origin/main pre-1.2.0 vault).
+    try upgradeVault.save(from: seedStorage, sessionCookie: nil)
+    UserDefaults.standard.set(true, forKey: "com.lycoris.maps.session-cookies.installed")
+    let restoredStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    upgradeVault.restore(into: restoredStorage)
+    upgradeVault.saveOwner("owner-upgraded")
+    #expect(upgradeVault.hasValidWarmSession(matching: restoredStorage, owner: "owner-upgraded", now: now))
+    #expect(upgradeVault.loadOwner(matching: restoredStorage, now: now) == "owner-upgraded")
+    #expect(
+      !upgradeVault.hasValidWarmSession(
+        matching: restoredStorage, owner: "owner-upgraded", now: now.addingTimeInterval(4000)))
+  }
+
+  // MARK: - R4 #2: Main-Actor Handoff Rejects Stale Eviction Version (Online & Offline Cache)
+
+  @Test func placeStoreSelectResolvedPublicRejectsStaleEvictionVersionAtomically() {
+    let api = DeferredMarkers()
+    let store = PlaceStore(api: api)
+    let marker = makeMarker(id: 910, title: "Race Marker", isPublic: true, reviewStatus: "APPROVED")
+    let startVersion = store.evictionVersion(for: 910)
+
+    // Intervening 404 bumps evictionVersion synchronously on @MainActor.
+    store.removeUnavailable(910, clearSelected: true)
+    #expect(store.evictionVersion(for: 910) != startVersion)
+
+    // Attempting to install a link result captured before the 404 MUST be rejected.
+    let installed = store.selectResolvedPublic(
+      marker, cachedFailure: nil, expectedEvictionVersion: startVersion)
+    #expect(!installed)
+    #expect(store.selectedPlace == nil)
+
+    // Installing with the current eviction version succeeds normally.
+    let freshVersion = store.evictionVersion(for: 910)
+    #expect(
+      store.selectResolvedPublic(
+        marker, cachedFailure: .network, expectedEvictionVersion: freshVersion))
+    #expect(store.selectedPlace?.id == "910")
+    store.stop()
+  }
+
+  // MARK: - R4 #3: Failed Bookmark Mutation Never Restores 404-Evicted Private Favorite
+
+  @Test func failedBookmarkMutationNeverRestoresRevokedPrivateFavoriteToMemory() async throws {
+    let dir = tempDir("r4-3-bookmark-rollback")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = OfflinePlaceCache(directory: dir)
+    let origin = URL(string: "https://rollback-404.example.test")!
+
+    let privateFav = makeMarker(
+      id: 920, title: "Revoked Favorite", isPublic: false, reviewStatus: "PENDING")
+    let detailGate = DeferredFetchGate()
+    let favoriteMutationGate = DeferredFetchGate()
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "owner-1", privateMarkers: [:],
+      favoriteList: [privateFav], markerGate: detailGate, tracksPersistentSession: true)
+    accountAPI.recordSessionOwner("owner-1")
+    await accountAPI.setFavoriteMutationGate(favoriteMutationGate)
+    let account = AccountStore(api: accountAPI, offlineCache: cache, initialLanguage: "en")
+    await account.restore()
+    await account.loadLibrary()
+    #expect(account.bookmarks.map(\.id) == [920])
+
+    // 1. Start selecting privateFav (detail held) and toggle its bookmark (mutation held).
+    account.select(privateFav)
+    await detailGate.waitUntilEntered()
+    let mutationTask = Task { await account.toggleBookmark(920, marker: privateFav) }
+    await favoriteMutationGate.waitUntilEntered()
+
+    // 2. Detail returns 404 -> evicts 920 and triggers library reload without 920.
+    await accountAPI.setFavoriteList([])
+    await detailGate.resume(with: .failure(AccountFailure(status: 404)))
+    for _ in 0..<200 where account.detailState != .failed(.unavailable) {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(account.bookmarks.isEmpty)
+
+    // 3. Bookmark mutation fails with a transport error -> MUST NOT restore 920!
+    await favoriteMutationGate.resume(with: .failure(URLError(.notConnectedToInternet)))
+    await mutationTask.value
+    #expect(!account.bookmarks.contains(where: { $0.id == 920 }))
+  }
+
+  // MARK: - R4 #7: Delayed Bookmark Refresh in Old Language Never Overwrites New Language
+
+  @Test func delayedBookmarkRefreshInOldLanguageCannotOverwriteNewLanguageCache() async throws {
+    let dir = tempDir("r4-7-lang-race")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = OfflinePlaceCache(directory: dir)
+    let origin = URL(string: "https://lang-race.example.test")!
+
+    let enFav = makeMarker(
+      id: 930, title: "English Station", isPublic: true, reviewStatus: "APPROVED",
+      contentLanguage: "en")
+    let zhFav = makeMarker(
+      id: 930, title: "中文车站", isPublic: true, reviewStatus: "APPROVED",
+      contentLanguage: "zh")
+    let enRefreshGate = DeferredFetchGate()
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "owner-1", favoriteList: [enFav], tracksPersistentSession: true)
+    accountAPI.recordSessionOwner("owner-1")
+    let account = AccountStore(api: accountAPI, offlineCache: cache, initialLanguage: "en")
+    await account.restore()
+    await account.loadLibrary()
+
+    // 1. Toggle bookmark in English so `refreshBookmarks` starts and suspends on the gate.
+    await accountAPI.setFavoritesGate(enRefreshGate)
+    await account.toggleBookmark(930, marker: enFav)
+    await enRefreshGate.waitUntilEntered()
+
+    // 2. Switch language to Chinese and let the Chinese library reload finish.
+    await accountAPI.setFavoritesGate(nil)
+    await accountAPI.setFavoriteList([zhFav])
+    account.updateLanguage("zh")
+    for _ in 0..<200 where account.bookmarks.first?.title != "中文车站" {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(account.bookmarks.first?.title == "中文车站")
+
+    // 3. Release the held English refresh response -> MUST be rejected (neither memory nor zh cache overwritten).
+    await enRefreshGate.resume(with: .success(try JSONEncoder().encode([enFav])))
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(account.bookmarks.first?.title == "中文车站")
+    let cachedZh = await cache.loadFavorites(origin: origin, owner: "owner-1", language: "zh") ?? []
+    #expect(cachedZh.first?.title == "中文车站")
+  }
+
+  // MARK: - R4 #1: Failed Login Never Binds an Unrelated Cookie as Session Proof
+
+  @Test func failedLoginWithUnrelatedCookieDoesNotRebindSessionCookie() async throws {
+    let host = "failed-login-\(UUID().uuidString).example.invalid"
+    let origin = URL(string: "https://\(host)")!
+    let vault = SessionCookieVault(origin: origin)
+    defer { vault.clear() }
+    let now = Date()
+
+    // Pre-existing valid session with LYCORIS_SESSION.
+    let storage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    let realSession = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "real-token", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(600),
+      ]))
+    let analyticsCookie = try #require(
+      HTTPCookie(properties: [
+        .name: "analytics_session", .value: "track-id", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(7200),
+      ]))
+    storage.setCookie(realSession)
+    try vault.save(from: storage, sessionCookie: .known(SessionCookieVault.defaultSessionCookieName))
+    vault.saveOwner("owner-1")
+
+    // Failed login returns HTTP 401 with only analytics_session -> save passes sessionCookie: nil.
+    storage.setCookie(analyticsCookie)
+    try vault.save(from: storage, sessionCookie: nil)
+
+    // Once realSession expires (at +1000s), analytics_session (still valid until +7200s) MUST NOT
+    // keep the session alive or return the owner offline.
+    #expect(vault.loadOwner(matching: storage, now: now.addingTimeInterval(1000)) == nil)
+    #expect(
+      !vault.hasValidWarmSession(
+        matching: storage, owner: "owner-1", now: now.addingTimeInterval(1000)))
   }
 
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
@@ -575,7 +761,7 @@ struct Release120Tests {
     let resolved = await PlaceLinkResolver.resolve(
       link: link, account: account, markerAPI: offlineAPI, offlineCache: cache)
 
-    guard case .opened(let cachedMarker, access: .publicPlace(cachedFailure: .network)) = resolved
+    guard case .opened(let cachedMarker, access: .publicPlace(cachedFailure: .network, _)) = resolved
     else {
       Issue.record("Expected offline public cache hit with .network, got \(resolved)")
       return
@@ -834,6 +1020,7 @@ private actor StubLinkAccountService: AccountServing {
   var loginSucceedsButMeTimesOut = false
   let markerGate: DeferredFetchGate?
   var favoritesGate: DeferredFetchGate?
+  var favoriteMutationGate: DeferredFetchGate?
 
   init(
     baseURL: URL?,
@@ -861,6 +1048,7 @@ private actor StubLinkAccountService: AccountServing {
   func setFailFavorites401(_ value: Bool) { failFavorites401 = value }
   func setLoginSucceedsButMeTimesOut(_ value: Bool) { loginSucceedsButMeTimesOut = value }
   func setFavoritesGate(_ gate: DeferredFetchGate?) { favoritesGate = gate }
+  func setFavoriteMutationGate(_ gate: DeferredFetchGate?) { favoriteMutationGate = gate }
 
   nonisolated func clearSession() { ownerBox.withLock { $0 = nil } }
   nonisolated func recordSessionOwner(_ publicId: String) { ownerBox.withLock { $0 = publicId } }
@@ -880,6 +1068,9 @@ private actor StubLinkAccountService: AccountServing {
       return Data()
     }
     if request.path.hasSuffix("/favorite") {
+      if let favoriteMutationGate {
+        return try await favoriteMutationGate.enter()
+      }
       return Data()
     }
     if request.path == "api/me" {

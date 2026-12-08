@@ -12,6 +12,7 @@ struct PlaceDetailView: View {
   var onShare: () -> Void = {}
   var onNavigate: () -> Void = {}
   var onEdit: () -> Void = {}
+  var canCopyCoordinates: () -> Bool = { true }
   var canDelete = false
   var deleteBusy = false
   var onDelete: (() -> Void)? = nil
@@ -108,6 +109,7 @@ struct PlaceDetailView: View {
           }
           if place.point != nil {
             Button {
+              guard canCopyCoordinates() else { return }
               let coords = String(format: "%.6f, %.6f", place.latitude, place.longitude)
               UIPasteboard.general.string = coords
               copiedCoordinates = true

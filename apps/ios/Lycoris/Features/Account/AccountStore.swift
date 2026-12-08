@@ -40,6 +40,7 @@ final class AccountStore {
   private var identityGeneration = UUID()
   private var networkGeneration = 0
   private var bookmarkOverrides: [Int64: Bool] = [:]
+  private var unavailableMarkerIDs: Set<Int64> = []
   private var bookmarkRevision = UUID()
   private var bookmarkWritePending = false
   private var hasLoadedBookmarks = false
@@ -60,6 +61,8 @@ final class AccountStore {
     language = value
     if user != nil {
       message = nil
+      bookmarkTask?.cancel()
+      bookmarkRevision = UUID()
       reloadLibrary()
       if let selectedMarker { select(selectedMarker) }
     } else if offlineCachedOwner != nil, let owner = revalidateOfflineOwner() {
@@ -473,9 +476,10 @@ final class AccountStore {
     let token = epoch
     let saved = isBookmarked(id)
     let previousOverride = bookmarkOverrides[id]
-    let previousBookmarks = bookmarks
+    let removedMarker = saved ? bookmarks.first(where: { $0.id == id }) : nil
     bookmarkTask?.cancel()
-    bookmarkRevision = UUID()
+    let writeRevision = UUID()
+    bookmarkRevision = writeRevision
     bookmarkWritePending = true
     bookmarkOverrides[id] = !saved
     if saved {
@@ -495,29 +499,53 @@ final class AccountStore {
       _ = try await api.send(
         AccountRequest(path: "api/markers/\(id)/favorite", method: saved ? "DELETE" : "POST"))
       guard owner == user?.publicId, token == epoch else { return }
+      if !saved { unavailableMarkerIDs.remove(id) }
       // Keep the acknowledged state while refreshing only favorites. Unrelated
       // created-place and avatar requests must not hold the bookmark button busy.
       let revision = UUID()
       bookmarkRevision = revision
-      bookmarkTask = Task { await refreshBookmarks(owner: owner, token: token, revision: revision) }
+      let requestLanguage = language
+      bookmarkTask = Task {
+        await refreshBookmarks(
+          owner: owner, token: token, revision: revision, requestLanguage: requestLanguage)
+      }
     } catch {
       guard matches(owner, token) else { return }
+      if unavailableMarkerIDs.contains(id) {
+        bookmarkOverrides.removeValue(forKey: id)
+        bookmarks.removeAll { $0.id == id }
+      } else {
+        bookmarkOverrides[id] = previousOverride
+        if bookmarkRevision == writeRevision {
+          if saved, let removedMarker, !bookmarks.contains(where: { $0.id == id }) {
+            bookmarks.append(removedMarker)
+          } else if !saved {
+            bookmarks.removeAll { $0.id == id }
+          }
+        }
+      }
       bookmarkRevision = UUID()
-      bookmarkOverrides[id] = previousOverride
-      bookmarks = previousBookmarks
       handle(error, owner: owner)
     }
   }
 
-  private func refreshBookmarks(owner: String, token: UUID, revision: UUID) async {
+  private func refreshBookmarks(
+    owner: String, token: UUID, revision: UUID, requestLanguage: String
+  ) async {
     do {
-      let values = try await api.places("api/markers/me/favorites/details", language: language)
-      guard matches(owner, token), revision == bookmarkRevision, !Task.isCancelled else { return }
-      if acceptBookmarks(values, revision: revision) {
-        persistFavorites(values, owner: owner, token: token, language: language)
+      let values = try await api.places(
+        "api/markers/me/favorites/details", language: requestLanguage)
+      guard matches(owner, token), revision == bookmarkRevision, language == requestLanguage,
+        !Task.isCancelled
+      else { return }
+      let filtered = values.filter { !unavailableMarkerIDs.contains($0.id) }
+      if acceptBookmarks(filtered, revision: revision) {
+        persistFavorites(filtered, owner: owner, token: token, language: requestLanguage)
       }
     } catch {
-      guard matches(owner, token), revision == bookmarkRevision, !Task.isCancelled else { return }
+      guard matches(owner, token), revision == bookmarkRevision, language == requestLanguage,
+        !Task.isCancelled
+      else { return }
       // A failed refresh does not undo a successful write.
       if (error as? AccountFailure)?.status == 401 { handle(error, owner: owner) }
       libraryMessage = failureMessage(error)
@@ -552,6 +580,7 @@ final class AccountStore {
     guard let owner = user?.publicId, generation == libraryGeneration else { return }
     let token = epoch
     let revision = bookmarkRevision
+    let requestLanguage = language
     libraryLoading = true
     bookmarkStatusLoading = !hasLoadedBookmarks
     libraryMessage = nil
@@ -563,18 +592,23 @@ final class AccountStore {
       }
     }
     do {
-      let values = try await api.places("api/markers/me/favorites/details", language: language)
-      guard matches(owner, token), generation == libraryGeneration else { return }
-      if acceptBookmarks(values, revision: revision) {
-        persistFavorites(values, owner: owner, token: token, language: language)
+      let values = try await api.places(
+        "api/markers/me/favorites/details", language: requestLanguage)
+      guard matches(owner, token), generation == libraryGeneration, language == requestLanguage
+      else { return }
+      let filtered = values.filter { !unavailableMarkerIDs.contains($0.id) }
+      if acceptBookmarks(filtered, revision: revision) {
+        persistFavorites(filtered, owner: owner, token: token, language: requestLanguage)
       }
       bookmarkStatusLoading = false
-      let own = try await api.places("api/markers/me/created", language: language)
-      guard matches(owner, token), generation == libraryGeneration else { return }
-      created = own
+      let own = try await api.places("api/markers/me/created", language: requestLanguage)
+      guard matches(owner, token), generation == libraryGeneration, language == requestLanguage
+      else { return }
+      created = own.filter { !unavailableMarkerIDs.contains($0.id) }
       do {
-        let fetched = try await api.submissions(language: language)
-        guard matches(owner, token), generation == libraryGeneration else { return }
+        let fetched = try await api.submissions(language: requestLanguage)
+        guard matches(owner, token), generation == libraryGeneration, language == requestLanguage
+        else { return }
         if let fetched {
           submissionsSupported = true
           submissions = fetched
@@ -640,6 +674,7 @@ final class AccountStore {
           throw PlaceFailure.invalidResponse
         }
         guard matches(owner, token), generation == detailGeneration else { return }
+        unavailableMarkerIDs.remove(current.id)
         selectedMarker = current
         detailState = .loaded
         if let url = PlacePresentation.imageURL(current.markImage, baseURL: api.baseURL) {
@@ -657,6 +692,7 @@ final class AccountStore {
         guard matches(owner, token), generation == detailGeneration else { return }
         handle(error, owner: owner)
         if (error as? AccountFailure)?.status == 404 {
+          unavailableMarkerIDs.insert(marker.id)
           libraryTask?.cancel()
           libraryGeneration = UUID()
           bookmarkTask?.cancel()
@@ -693,6 +729,7 @@ final class AccountStore {
   /// and all-language offline favorite snapshots so it cannot be reopened offline later.
   func removeUnavailableMarker(_ id: Int64, owner: String, token: UUID) async {
     guard matches(owner, token) else { return }
+    unavailableMarkerIDs.insert(id)
     libraryTask?.cancel()
     libraryGeneration = UUID()
     bookmarkTask?.cancel()
@@ -722,6 +759,7 @@ final class AccountStore {
       try await verifyOwner(owner, token: token)
       _ = try await api.send(AccountRequest(path: "api/markers/\(id)", method: "DELETE"))
       guard matches(owner, token) else { return false }
+      unavailableMarkerIDs.insert(id)
       bookmarkTask?.cancel()
       bookmarkRevision = UUID()
       bookmarks.removeAll { $0.id == id }
@@ -952,6 +990,7 @@ final class AccountStore {
     bookmarkTask?.cancel()
     bookmarkRevision = UUID()
     bookmarkOverrides.removeAll()
+    unavailableMarkerIDs.removeAll()
     hasLoadedBookmarks = false
     bookmarkStatusLoading = false
     libraryGeneration = UUID()

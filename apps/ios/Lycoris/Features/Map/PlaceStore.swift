@@ -316,10 +316,17 @@ final class PlaceStore {
 
   /// Presents a public marker already resolved by `PlaceLinkResolver` without issuing a
   /// redundant connectivity-waiting GET (preventing a 60s loading spinner in airplane mode).
-  func selectResolvedPublic(_ marker: Marker, cachedFailure: PlaceFailure?) {
+  /// Rejects the handoff synchronously on `@MainActor` if a newer public 404 evicted `marker.id`.
+  @discardableResult
+  func selectResolvedPublic(
+    _ marker: Marker, cachedFailure: PlaceFailure?, expectedEvictionVersion: UInt64? = nil
+  ) -> Bool {
     if marker.isPublic == false || (marker.reviewStatus != nil && marker.reviewStatus != "APPROVED")
     {
-      return
+      return false
+    }
+    if let expectedEvictionVersion, evictionVersion(for: marker.id) != expectedEvictionVersion {
+      return false
     }
     locationGeneration = UUID()
     pendingNearby = nil
@@ -330,6 +337,7 @@ final class PlaceStore {
     selectedPlace = presented
     detailState = cachedFailure.map { .failed($0) } ?? .loaded
     if let point = presented.point { focus = MapFocus(point: point) }
+    return true
   }
 
   private func loadDetail(_ id: Int64) {

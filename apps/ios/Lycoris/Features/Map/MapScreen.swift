@@ -422,7 +422,7 @@ struct MapScreen: View {
           ForEach(nav.apps) { app in
             Button(app.title(language: preferences.language)) {
               pendingNavigation = nil
-              launchNavigation(app, place: nav.place)
+              launchNavigation(app, place: nav.place, scope: nav.scope)
             }
           }
           Button("Cancel", role: .cancel) { pendingNavigation = nil }

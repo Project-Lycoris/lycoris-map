@@ -108,14 +108,18 @@ extension MapScreen {
 
   func openResolvedLink(_ marker: Marker, access: PlaceLinkAccess) {
     switch access {
-    case .publicPlace(let cachedFailure):
+    case .publicPlace(let cachedFailure, let expectedEvictionVersion):
+      guard store.evictionVersion(for: marker.id) == expectedEvictionVersion else { return }
       sidebarContentVisible = true
       cancelVoiceSearch()
       account.closeDetail()
       isSearchFocused = false
       withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86)) {
-        store.selectResolvedPublic(marker, cachedFailure: cachedFailure)
-        detent = .nearby
+        if store.selectResolvedPublic(
+          marker, cachedFailure: cachedFailure, expectedEvictionVersion: expectedEvictionVersion)
+        {
+          detent = .nearby
+        }
       }
     case .authenticated(let owner, let token):
       guard account.user?.publicId == owner, account.epoch == token,
@@ -271,15 +275,28 @@ extension MapScreen {
     guard authorizeAccountSelectionAction() else { return }
     guard let point = place.point else { return }
     let apps = ExternalNavigation.installedApps(for: point, language: preferences.language)
+    let scope = activeAccountPresentationScope
     if apps.count <= 1, let app = apps.first {
-      launchNavigation(app, place: place)
+      launchNavigation(app, place: place, scope: scope)
     } else if !apps.isEmpty {
-      pendingNavigation = PendingNavigation(
-        place: place, apps: apps, scope: activeAccountPresentationScope)
+      pendingNavigation = PendingNavigation(place: place, apps: apps, scope: scope)
     }
   }
 
-  func launchNavigation(_ app: NavigationApp, place: PlacePresentation) {
+  func launchNavigation(
+    _ app: NavigationApp, place: PlacePresentation, scope: AccountPresentationScope? = nil
+  ) {
+    if let scope {
+      guard account.revalidateActiveSession() else {
+        invalidatePrivatePresentations()
+        return
+      }
+      let currentOwner = account.user?.publicId ?? account.selectedOfflineOwner
+      guard scope.matches(owner: currentOwner, epoch: account.epoch) else {
+        invalidatePrivatePresentations()
+        return
+      }
+    }
     guard let point = place.point else { return }
     if app == .apple, mapCoordinates.space.coordinate(for: point) == nil {
       coordinateUnavailable()

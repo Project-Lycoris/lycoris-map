@@ -166,8 +166,12 @@ struct AccountAPI: AccountServing {
     if response.value(forHTTPHeaderField: "Set-Cookie") != nil,
       let storage = cookieStorage
     {
-      let detectedSession = Self.identifySessionCookie(
-        from: response, path: input.path, fallbackURL: request.url ?? baseURL)
+      // Only a successful authentication exchange may establish a new session-cookie binding.
+      let detectedSession: SessionCookieIdentification? =
+        (200..<300).contains(response.statusCode)
+        ? Self.identifySessionCookie(
+          from: response, path: input.path, fallbackURL: request.url ?? baseURL)
+        : nil
       try cookieVault?.save(from: storage, sessionCookie: detectedSession)
     }
     guard (200..<300).contains(response.statusCode) else {
@@ -201,7 +205,8 @@ struct AccountAPI: AccountServing {
     if uniqueNames.count == 1, let soleName = uniqueNames.first {
       return .known(soleName)
     }
-    return .ambiguous
+    let earliestExpiry = persistentHttpOnly.compactMap(\.expiresDate).min() ?? .distantPast
+    return .ambiguous(earliestExpiry: earliestExpiry)
   }
 
   private static func identifySessionCookie(

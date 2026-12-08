@@ -137,6 +137,7 @@ extension MapScreen {
         onShare: { shareSelectedPlace(selectedPlace) },
         onNavigate: { navigate(selectedPlace) },
         onEdit: { if let id = selectedID { beginContribution(.edit(id)) } },
+        canCopyCoordinates: { authorizeAccountSelectionAction() },
         canDelete: isOwner && !store.isPreview,
         deleteBusy: account.isBusy,
         onDelete: {
