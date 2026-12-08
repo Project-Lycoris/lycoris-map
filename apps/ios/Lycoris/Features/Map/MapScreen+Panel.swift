@@ -134,19 +134,13 @@ extension MapScreen {
             store.retryDetail()
           }
         },
-        onShare: {
-          if store.isPreview {
-            showsUnavailableAction = true
-          } else {
-            modal = .share(selectedPlace, scope: activeAccountPresentationScope)
-          }
-        },
+        onShare: { shareSelectedPlace(selectedPlace) },
         onNavigate: { navigate(selectedPlace) },
         onEdit: { if let id = selectedID { beginContribution(.edit(id)) } },
         canDelete: isOwner && !store.isPreview,
         deleteBusy: account.isBusy,
         onDelete: {
-          guard let id = selectedID else { return }
+          guard authorizeAccountSelectionAction(), let id = selectedID else { return }
           Task {
             let deleted = await account.deleteMarker(id)
             if deleted {

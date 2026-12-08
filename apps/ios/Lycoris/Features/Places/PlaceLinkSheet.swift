@@ -19,14 +19,30 @@ enum PlaceLinkResolver {
     account: AccountStore,
     markerAPI: any MarkerServing = MarkerAPI.linkLookup(),
     offlineCache: OfflinePlaceCache? = .shared,
+    publicEvictionVersion: ((Int64) -> UInt64)? = nil,
     onPublicMarkerUnavailable: ((Int64) -> Void)? = nil
   ) async -> PlaceLinkResolution {
     let language = account.language
+    let startStoreEviction = publicEvictionVersion?(link.id) ?? 0
     let publicCacheGeneration = await offlineCache?.currentPublicGeneration()
+    let startCacheEvictionClock = await offlineCache?.currentPublicEvictionClock() ?? 0
     do {
       // Public links do not require login and never send session cookies.
       let marker = try await markerAPI.detail(id: link.id, language: language)
       try Task.checkCancellation()
+      // Reject a stale public 200 if a newer confirmed 404 evicted this marker while in flight.
+      let evictedInStore =
+        publicEvictionVersion.map { $0(link.id) != startStoreEviction } ?? false
+      let evictedInCache: Bool
+      if let offlineCache, let origin = markerAPI.baseURL {
+        evictedInCache = await offlineCache.wasPublicMarkerEvicted(
+          id: link.id, origin: origin, since: startCacheEvictionClock)
+      } else {
+        evictedInCache = false
+      }
+      if evictedInStore || evictedInCache {
+        return .failed(.unavailable)
+      }
       if let offlineCache, let origin = markerAPI.baseURL {
         await offlineCache.savePublicMarkers(
           [marker], origin: origin, language: language, generation: publicCacheGeneration)
@@ -132,14 +148,14 @@ enum PlaceLinkResolver {
     }
     if Task.isCancelled { return .cancelled }
 
-    // Enforce local session cookie expiry even for an already-warm signed-in session.
-    guard account.revalidateActiveSession() else { return nil }
+    // Enforce an unambiguous, locally unexpired session cookie before offline private disclosure.
+    guard account.canServeOfflinePrivateSession() else { return nil }
 
     let token = account.epoch
     if let owner = account.user?.publicId {
       if let inMemory = (account.bookmarks + account.created).first(where: { $0.id == link.id }) {
         guard account.epoch == token, account.user?.publicId == owner,
-          account.revalidateActiveSession()
+          account.canServeOfflinePrivateSession()
         else { return .cancelled }
         return .opened(inMemory, access: .authenticated(owner: owner, epoch: token))
       }
@@ -149,7 +165,7 @@ enum PlaceLinkResolver {
         let cachedFavorite = favorites.first(where: { $0.id == link.id })
       {
         guard !Task.isCancelled, account.epoch == token, account.user?.publicId == owner,
-          account.revalidateActiveSession()
+          account.canServeOfflinePrivateSession()
         else { return .cancelled }
         return .opened(cachedFavorite, access: .authenticated(owner: owner, epoch: token))
       }
@@ -195,6 +211,7 @@ struct PlaceLinkSheet: View {
   let account: AccountStore
   var markerAPI: any MarkerServing = MarkerAPI.linkLookup()
   var offlineCache: OfflinePlaceCache? = .shared
+  var publicEvictionVersion: ((Int64) -> UInt64)? = nil
   var onPublicMarkerUnavailable: ((Int64) -> Void)? = nil
   let onOpen: (Marker, PlaceLinkAccess) -> Void
   @Environment(\.dismiss) private var dismiss
@@ -228,6 +245,7 @@ struct PlaceLinkSheet: View {
     failure = nil
     let result = await PlaceLinkResolver.resolve(
       link: link, account: account, markerAPI: markerAPI, offlineCache: offlineCache,
+      publicEvictionVersion: publicEvictionVersion,
       onPublicMarkerUnavailable: onPublicMarkerUnavailable)
     guard !Task.isCancelled else { return }
     switch result {

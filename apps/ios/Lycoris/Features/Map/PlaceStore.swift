@@ -50,6 +50,13 @@ final class PlaceStore {
   private var detailGeneration = UUID()
   private var locationGeneration = UUID()
   private var networkGeneration = 0
+  private var unavailableVersions: [Int64: UInt64] = [:]
+
+  /// Monotonic per-marker eviction version bumped synchronously whenever a public 404
+  /// removes `id`, letting concurrent deep-link lookups reject stale pre-404 responses.
+  func evictionVersion(for id: Int64) -> UInt64 {
+    unavailableVersions[id] ?? 0
+  }
 
   func updatePreferences(language: String, radius: Int, searchType: SearchType = .all) {
     self.searchType = searchType
@@ -375,6 +382,7 @@ final class PlaceStore {
 
   func removeUnavailable(_ id: Int64, clearSelected: Bool = false) {
     // Cancel pre-404 reads before removing an inaccessible place from public caches.
+    unavailableVersions[id, default: 0] &+= 1
     viewportTask?.cancel()
     browseTask?.cancel()
     viewportGeneration = UUID()

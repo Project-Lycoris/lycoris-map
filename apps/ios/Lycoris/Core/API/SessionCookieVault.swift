@@ -2,11 +2,20 @@ import Foundation
 import Security
 import Synchronization
 
+/// Unambiguous identification of the backend session cookie name.
+/// `.ambiguous` means login/register set multiple persistent HttpOnly cookies without
+/// `LYCORIS_SESSION`, so the app refuses to guess an unrelated cookie as offline proof.
+enum SessionCookieIdentification: Equatable, Sendable {
+  case known(String)
+  case ambiguous
+}
+
 /// URLSession's cookie disk writes may lag an immediate process termination.
 /// Snapshot only this service's persistent cookies synchronously in the device-only Keychain.
 struct SessionCookieVault: Sendable {
   let origin: URL
   static let defaultSessionCookieName = "LYCORIS_SESSION"
+  private static let ambiguousSentinel = "__LYCORIS_AMBIGUOUS_SESSION_COOKIE__"
   private static let service = "com.lycoris.maps.session-cookies"
   private static let installSentinelKey = "com.lycoris.maps.session-cookies.installed"
   private static let vaultLock = Mutex<Void>(())
@@ -85,7 +94,10 @@ struct SessionCookieVault: Sendable {
     }
   }
 
-  func save(from storage: HTTPCookieStorage, sessionCookieName: String? = nil) throws {
+  func save(
+    from storage: HTTPCookieStorage,
+    sessionCookie: SessionCookieIdentification? = nil
+  ) throws {
     try Self.vaultLock.withLock { _ in
       let cookies = storage.cookies(for: cookieURL) ?? []
       let data = try Self.encode(cookies)
@@ -102,12 +114,23 @@ struct SessionCookieVault: Sendable {
       } else if status != errSecSuccess {
         throw SessionStorageFailure(status: status)
       }
-      if let sessionCookieName, !sessionCookieName.isEmpty {
-        storeKeychainString(sessionCookieName, for: sessionCookieNameKey)
+      if let sessionCookie {
+        switch sessionCookie {
+        case .known(let name) where !name.isEmpty:
+          storeKeychainString(name, for: sessionCookieNameKey)
+        case .ambiguous:
+          storeKeychainString(Self.ambiguousSentinel, for: sessionCookieNameKey)
+          SecItemDelete(ownerKey as CFDictionary)
+        default:
+          break
+        }
       }
-      let expectedName = sessionCookieName ?? loadKeychainString(for: sessionCookieNameKey)
-        ?? Self.defaultSessionCookieName
-      if !Self.hasValidSessionCookie(in: cookies, sessionCookieName: expectedName) {
+      switch currentIdentification() {
+      case .known(let expectedName):
+        if !Self.hasValidSessionCookie(in: cookies, sessionCookieName: expectedName) {
+          SecItemDelete(ownerKey as CFDictionary)
+        }
+      case .ambiguous:
         SecItemDelete(ownerKey as CFDictionary)
       }
     }
@@ -117,6 +140,11 @@ struct SessionCookieVault: Sendable {
     let trimmed = publicId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
     Self.vaultLock.withLock { _ in
+      // Never record an offline owner when the session cookie could not be unambiguously identified.
+      guard case .known = currentIdentification() else {
+        SecItemDelete(ownerKey as CFDictionary)
+        return
+      }
       let attributes: [String: Any] = [
         kSecValueData as String: data,
         kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
@@ -130,12 +158,12 @@ struct SessionCookieVault: Sendable {
     }
   }
 
-  /// Returns the last verified owner publicId ONLY when a valid unexpired session cookie exists.
+  /// Returns the last verified owner publicId ONLY when a known, unambiguous, unexpired
+  /// session cookie exists right now.
   func loadOwner(matching storage: HTTPCookieStorage?, now: Date = Date()) -> String? {
     Self.vaultLock.withLock { _ in
-      let expectedName = loadKeychainString(for: sessionCookieNameKey)
-        ?? Self.defaultSessionCookieName
-      guard let storage,
+      guard case .known(let expectedName) = currentIdentification(),
+        let storage,
         Self.hasValidSessionCookie(
           in: storage.cookies(for: cookieURL) ?? [],
           sessionCookieName: expectedName,
@@ -144,6 +172,39 @@ struct SessionCookieVault: Sendable {
       guard let owner = loadKeychainString(for: ownerKey), !owner.isEmpty else { return nil }
       return owner
     }
+  }
+
+  /// Validates a live warm session without destructively logging out an ambiguous custom-cookie
+  /// deployment while persistent HttpOnly cookies still exist, while strictly enforcing expiry
+  /// whenever the session cookie name is unambiguously known (or when all HttpOnly cookies lapsed).
+  func hasValidWarmSession(
+    matching storage: HTTPCookieStorage?, owner: String, now: Date = Date()
+  ) -> Bool {
+    Self.vaultLock.withLock { _ in
+      guard let storage else { return false }
+      let cookies = storage.cookies(for: cookieURL) ?? []
+      switch currentIdentification() {
+      case .known(let expectedName):
+        guard Self.hasValidSessionCookie(in: cookies, sessionCookieName: expectedName, now: now)
+        else { return false }
+        guard let storedOwner = loadKeychainString(for: ownerKey), !storedOwner.isEmpty else {
+          return true
+        }
+        return storedOwner == owner
+      case .ambiguous:
+        return cookies.contains { cookie in
+          cookie.isHTTPOnly && !cookie.isSessionOnly && (cookie.expiresDate ?? .distantPast) > now
+        }
+      }
+    }
+  }
+
+  private func currentIdentification() -> SessionCookieIdentification {
+    guard let stored = loadKeychainString(for: sessionCookieNameKey), !stored.isEmpty else {
+      return .known(Self.defaultSessionCookieName)
+    }
+    if stored == Self.ambiguousSentinel { return .ambiguous }
+    return .known(stored)
   }
 
   func clear(from storage: HTTPCookieStorage? = nil) {

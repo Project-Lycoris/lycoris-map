@@ -162,6 +162,16 @@ final class AccountStore {
     }
   }
 
+  /// Returns `true` only when offline private data (favorites/private links) may be served:
+  /// requires an unambiguous, locally unexpired session cookie (never an ambiguous cookie jar).
+  func canServeOfflinePrivateSession() -> Bool {
+    guard revalidateActiveSession() else { return false }
+    if let owner = user?.publicId {
+      return api.canServeOfflinePrivateData(for: owner)
+    }
+    return revalidateOfflineOwner() != nil
+  }
+
   /// Revalidates that an unexpired local session cookie backs either the live signed-in user
   /// or the read-only offline cache. Immediately expires and wipes private state if lapsed.
   @discardableResult
@@ -502,9 +512,10 @@ final class AccountStore {
   private func refreshBookmarks(owner: String, token: UUID, revision: UUID) async {
     do {
       let values = try await api.places("api/markers/me/favorites/details", language: language)
-      guard matches(owner, token), !Task.isCancelled else { return }
-      acceptBookmarks(values, revision: revision)
-      persistFavorites(values, owner: owner, token: token, language: language)
+      guard matches(owner, token), revision == bookmarkRevision, !Task.isCancelled else { return }
+      if acceptBookmarks(values, revision: revision) {
+        persistFavorites(values, owner: owner, token: token, language: language)
+      }
     } catch {
       guard matches(owner, token), revision == bookmarkRevision, !Task.isCancelled else { return }
       // A failed refresh does not undo a successful write.
@@ -513,12 +524,14 @@ final class AccountStore {
     }
   }
 
-  private func acceptBookmarks(_ values: [Marker], revision: UUID) {
-    guard revision == bookmarkRevision, !bookmarkWritePending else { return }
+  @discardableResult
+  private func acceptBookmarks(_ values: [Marker], revision: UUID) -> Bool {
+    guard revision == bookmarkRevision, !bookmarkWritePending else { return false }
     bookmarks = values
     bookmarkOverrides.removeAll()
     hasLoadedBookmarks = true
     libraryMessage = nil
+    return true
   }
 
   func reloadLibrary() {
@@ -552,8 +565,9 @@ final class AccountStore {
     do {
       let values = try await api.places("api/markers/me/favorites/details", language: language)
       guard matches(owner, token), generation == libraryGeneration else { return }
-      acceptBookmarks(values, revision: revision)
-      persistFavorites(values, owner: owner, token: token, language: language)
+      if acceptBookmarks(values, revision: revision) {
+        persistFavorites(values, owner: owner, token: token, language: language)
+      }
       bookmarkStatusLoading = false
       let own = try await api.places("api/markers/me/created", language: language)
       guard matches(owner, token), generation == libraryGeneration else { return }
@@ -645,6 +659,9 @@ final class AccountStore {
         if (error as? AccountFailure)?.status == 404 {
           libraryTask?.cancel()
           libraryGeneration = UUID()
+          bookmarkTask?.cancel()
+          bookmarkRevision = UUID()
+          bookmarkOverrides.removeValue(forKey: marker.id)
           bookmarks.removeAll { $0.id == marker.id }
           created.removeAll { $0.id == marker.id }
           if let cache = offlineCache, let origin = api.baseURL {
@@ -678,6 +695,9 @@ final class AccountStore {
     guard matches(owner, token) else { return }
     libraryTask?.cancel()
     libraryGeneration = UUID()
+    bookmarkTask?.cancel()
+    bookmarkRevision = UUID()
+    bookmarkOverrides.removeValue(forKey: id)
     bookmarks.removeAll { $0.id == id }
     created.removeAll { $0.id == id }
     if selectedMarker?.id == id { closeDetail() }
@@ -702,6 +722,8 @@ final class AccountStore {
       try await verifyOwner(owner, token: token)
       _ = try await api.send(AccountRequest(path: "api/markers/\(id)", method: "DELETE"))
       guard matches(owner, token) else { return false }
+      bookmarkTask?.cancel()
+      bookmarkRevision = UUID()
       bookmarks.removeAll { $0.id == id }
       created.removeAll { $0.id == id }
       submissions.removeAll { $0.markerId == id }

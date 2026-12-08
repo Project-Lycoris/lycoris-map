@@ -470,6 +470,7 @@ struct MapScreen: View {
             PlaceLinkSheet(
               link: pending.link,
               account: account,
+              publicEvictionVersion: { id in store.evictionVersion(for: id) },
               onPublicMarkerUnavailable: { id in
                 store.removeUnavailable(id, clearSelected: true)
               }

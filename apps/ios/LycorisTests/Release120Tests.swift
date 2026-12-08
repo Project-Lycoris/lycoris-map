@@ -343,12 +343,201 @@ struct Release120Tests {
     #expect(await resolveTask.value == .cancelled)
   }
 
-  // MARK: - P2-2 & P2-3: Superseded Cache Read Guard & Resolved Public Cache Handoff
+  // MARK: - R3 P0-1: Delayed refreshBookmarks Cannot Resurrect 404-Evicted Private Marker
+
+  @Test func delayedBookmarkRefreshCannotRestoreRevokedMarkerToMemoryOrDisk() async throws {
+    let dir = tempDir("r3-p0-1-bookmark-race")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = OfflinePlaceCache(directory: dir)
+    let origin = URL(string: "https://bookmark-race.example.test")!
+
+    let revoked = makeMarker(
+      id: 801, title: "Revoked Private", isPublic: false, reviewStatus: "PENDING")
+    let other = makeMarker(
+      id: 802, title: "Other Public", isPublic: true, reviewStatus: "APPROVED")
+    let refreshGate = DeferredFetchGate()
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "user-b", privateMarkers: [:],
+      favoriteList: [revoked], tracksPersistentSession: true)
+    accountAPI.recordSessionOwner("user-b")
+    let account = AccountStore(api: accountAPI, offlineCache: cache, initialLanguage: "en")
+    await account.restore()
+    await account.loadLibrary()
+    #expect(account.bookmarks.map(\.id) == [801])
+
+    // Bookmark another place so `refreshBookmarks` (`bookmarkTask`) starts and suspends on the gate.
+    await accountAPI.setFavoritesGate(refreshGate)
+    await account.toggleBookmark(802, marker: other)
+    await refreshGate.waitUntilEntered()
+
+    // Clear the gate for the replacement library load triggered by eviction, and return empty list.
+    await accountAPI.setFavoritesGate(nil)
+    await accountAPI.setFavoriteList([other])
+
+    // Authenticated 404 via link evicts marker 801 and cancels/invalidates `bookmarkTask`.
+    let api404 = StubMarkerService(
+      baseURL: origin,
+      outcome: .failure(MarkerRequestFailure(failure: .unavailable, status: 404, requestID: nil)))
+    let link = try #require(PlaceLink(url: URL(string: "lycoris://maps?markerId=801")!))
+    let denied = await PlaceLinkResolver.resolve(
+      link: link, account: account, markerAPI: api404, offlineCache: cache)
+    #expect(denied == .failed(.unavailable))
+
+    // Now release the stale `refreshBookmarks` response that still contains marker 801!
+    let stalePayload = try JSONEncoder().encode([revoked, other])
+    await refreshGate.resume(with: .success(stalePayload))
+    try await Task.sleep(for: .milliseconds(30))
+
+    #expect(!account.bookmarks.contains(where: { $0.id == 801 }))
+    let persisted = await cache.loadFavorites(origin: origin, owner: "user-b", language: "en") ?? []
+    #expect(!persisted.contains(where: { $0.id == 801 }))
+  }
+
+  // MARK: - R3 P0-2: Delayed Public-Link 200 Rejected After Newer Public-Detail 404
+
+  @Test func delayedPublicLink200CannotReopenMarkerAfterNewerDetail404() async throws {
+    let dir = tempDir("r3-p0-2-link-200-race")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = OfflinePlaceCache(directory: dir)
+    let origin = URL(string: "https://link200-race.example.test")!
+
+    let marker = makeMarker(
+      id: 850, title: "Soon Private", isPublic: true, reviewStatus: "APPROVED")
+    await cache.savePublicMarkers([marker], origin: origin, language: "en")
+
+    // 1. Ordinary detail fetch starts and is held.
+    let storeAPI = OriginDeferredMarkers(baseURL: origin)
+    let store = PlaceStore(api: storeAPI, language: "en", offlineCache: cache)
+    store.select(store.presentation(marker))
+    for _ in 0..<200 where await storeAPI.count() < 1 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+
+    // 2. Concurrent public link lookup starts and is held.
+    let linkAPI = OriginDeferredMarkers(baseURL: origin)
+    let guest = AccountStore(
+      api: StubLinkAccountService(baseURL: origin, identity: nil),
+      offlineCache: cache, initialLanguage: "en")
+    let link = try #require(PlaceLink(url: URL(string: "https://lycoris-map.com/maps?markerId=850")!))
+    let linkTask = Task {
+      await PlaceLinkResolver.resolve(
+        link: link, account: guest, markerAPI: linkAPI, offlineCache: cache,
+        publicEvictionVersion: { id in store.evictionVersion(for: id) },
+        onPublicMarkerUnavailable: { id in store.removeUnavailable(id, clearSelected: true) })
+    }
+    for _ in 0..<200 where await linkAPI.count() < 1 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+
+    // 3. Ordinary detail fetch finishes with 404 and evicts marker 850.
+    await storeAPI.finish(
+      0, .failure(MarkerRequestFailure(failure: .unavailable, status: 404, requestID: nil)))
+    for _ in 0..<200 where store.detailState != .failed(.unavailable) {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(store.evictionVersion(for: 850) > 0)
+
+    // 4. Delayed public-link 200 arrives -> MUST be rejected as .unavailable, never reopened or cached.
+    await linkAPI.finish(0, .success([marker]))
+    let resolution = await linkTask.value
+    #expect(resolution == .failed(.unavailable))
+    #expect(await cache.loadPublicMarker(id: 850, origin: origin, language: "en") == nil)
+    store.stop()
+  }
+
+  // MARK: - R3 P0-3 & P1-2: Unambiguous Session Cookie Identification & Vault Validation
+
+  @Test func sessionCookieIdentificationRejectsAmbiguousCookiesAndSupportsSingleCustomCookie()
+    throws
+  {
+    let now = Date()
+    let host = "cookie-id-\(UUID().uuidString).example.invalid"
+    let origin = URL(string: "https://\(host)")!
+    func makeCookie(name: String, expiresIn: TimeInterval) throws -> HTTPCookie {
+      try #require(
+        HTTPCookie(properties: [
+          .name: name, .value: "v-\(name)", .domain: host,
+          .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+          .expires: now.addingTimeInterval(expiresIn),
+        ]))
+    }
+
+    let authToken = try makeCookie(name: "auth_token", expiresIn: 3600)
+    let analyticsSession = try makeCookie(name: "analytics_session", expiresIn: 7200)
+    let defaultSession = try makeCookie(
+      name: SessionCookieVault.defaultSessionCookieName, expiresIn: 3600)
+
+    // 1. Default LYCORIS_SESSION wins unambiguously even alongside analytics_session.
+    #expect(
+      AccountAPI.identifySessionCookie(from: [analyticsSession, defaultSession], now: now)
+        == .known(SessionCookieVault.defaultSessionCookieName))
+
+    // 2. Single custom persistent HttpOnly cookie (auth_token alone) is unambiguously identified.
+    #expect(
+      AccountAPI.identifySessionCookie(from: [authToken], now: now) == .known("auth_token"))
+
+    // 3. auth_token + analytics_session without LYCORIS_SESSION is marked .ambiguous (never guessed!).
+    #expect(
+      AccountAPI.identifySessionCookie(from: [authToken, analyticsSession], now: now) == .ambiguous)
+
+    // Verify Keychain vault behavior for both .known("auth_token") and .ambiguous.
+    let vault = SessionCookieVault(origin: origin)
+    defer { vault.clear() }
+    let storage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+
+    // Custom single cookie: valid while unexpired (no destructive logout), revoked once expired.
+    storage.setCookie(authToken)
+    try vault.save(from: storage, sessionCookie: .known("auth_token"))
+    vault.saveOwner("owner-custom")
+    #expect(vault.loadOwner(matching: storage, now: now) == "owner-custom")
+    #expect(vault.hasValidWarmSession(matching: storage, owner: "owner-custom", now: now))
+    #expect(vault.loadOwner(matching: storage, now: now.addingTimeInterval(4000)) == nil)
+    #expect(
+      !vault.hasValidWarmSession(
+        matching: storage, owner: "owner-custom", now: now.addingTimeInterval(4000)))
+
+    // Ambiguous cookies: never grants offline owner proof even while analytics_session is unexpired.
+    storage.setCookie(analyticsSession)
+    try vault.save(from: storage, sessionCookie: .ambiguous)
+    vault.saveOwner("owner-ambiguous")
+    #expect(vault.loadOwner(matching: storage, now: now) == nil)
+    #expect(vault.loadOwner(matching: storage, now: now.addingTimeInterval(4000)) == nil)
+  }
+
+  // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
+
+  @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()
+    async throws
+  {
+    let origin = URL(string: "https://continuous-expiry.example.test")!
+    let privateMarker = makeMarker(
+      id: 880, title: "Private Active Detail", isPublic: false, reviewStatus: "PENDING")
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "owner-1", privateMarkers: [880: privateMarker],
+      favoriteList: [privateMarker], tracksPersistentSession: true)
+    accountAPI.recordSessionOwner("owner-1")
+    let account = AccountStore(api: accountAPI, initialLanguage: "en")
+    await account.restore()
+    account.select(privateMarker)
+    #expect(account.selectedMarker?.id == 880)
+
+    // Cookie expires locally while app stays continuously active in foreground.
+    accountAPI.clearSession()
+    #expect(!account.revalidateActiveSession())
+    #expect(account.user == nil)
+    #expect(account.selectedMarker == nil)
+    #expect(account.bookmarks.isEmpty)
+  }
+
+  // MARK: - P2-2 & P2-3: Deterministic Superseded Cache Read Guard & Resolved Public Cache Handoff
 
   @Test func closingDetailDuringOfflineCacheReadNeverPublishesOrphanedFailure() async throws {
     let dir = tempDir("p2-2-cache-close")
     defer { try? FileManager.default.removeItem(at: dir) }
-    let cache = OfflinePlaceCache(directory: dir)
+    let cacheReadGate = SignalGate()
+    let cache = OfflinePlaceCache(
+      directory: dir,
+      beforePublicReadHook: { await cacheReadGate.enterAndWait() })
     let origin = URL(string: "https://close-cache.example.test")!
     let marker = makeMarker(id: 700, title: "Station", isPublic: true, reviewStatus: "APPROVED")
     await cache.savePublicMarkers([marker], origin: origin, language: "en")
@@ -360,7 +549,10 @@ struct Release120Tests {
       try await Task.sleep(for: .milliseconds(5))
     }
     await api.finish(0, .failure(PlaceFailure.network))
+    // Deterministically wait until the catch block has ACTUALLY entered `loadPublicMarker`.
+    await cacheReadGate.waitUntilEntered()
     store.closeDetail()
+    await cacheReadGate.release()
     try await Task.sleep(for: .milliseconds(30))
     #expect(store.selectedPlace == nil)
     #expect(store.detailState == .idle)
@@ -603,6 +795,32 @@ private actor DeferredFetchGate {
   }
 }
 
+private actor SignalGate {
+  private var entered = false
+  private var released = false
+  private var enteredWaiter: CheckedContinuation<Void, Never>?
+  private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+  func enterAndWait() async {
+    entered = true
+    enteredWaiter?.resume()
+    enteredWaiter = nil
+    if released { return }
+    await withCheckedContinuation { releaseWaiter = $0 }
+  }
+
+  func waitUntilEntered() async {
+    if entered { return }
+    await withCheckedContinuation { enteredWaiter = $0 }
+  }
+
+  func release() {
+    released = true
+    releaseWaiter?.resume()
+    releaseWaiter = nil
+  }
+}
+
 private actor StubLinkAccountService: AccountServing {
   nonisolated let baseURL: URL?
   nonisolated let tracksPersistentSession: Bool
@@ -615,6 +833,7 @@ private actor StubLinkAccountService: AccountServing {
   var failFavorites401 = false
   var loginSucceedsButMeTimesOut = false
   let markerGate: DeferredFetchGate?
+  var favoritesGate: DeferredFetchGate?
 
   init(
     baseURL: URL?,
@@ -641,6 +860,7 @@ private actor StubLinkAccountService: AccountServing {
   func setFavoriteList(_ value: [Marker]) { favoriteList = value }
   func setFailFavorites401(_ value: Bool) { failFavorites401 = value }
   func setLoginSucceedsButMeTimesOut(_ value: Bool) { loginSucceedsButMeTimesOut = value }
+  func setFavoritesGate(_ gate: DeferredFetchGate?) { favoritesGate = gate }
 
   nonisolated func clearSession() { ownerBox.withLock { $0 = nil } }
   nonisolated func recordSessionOwner(_ publicId: String) { ownerBox.withLock { $0 = publicId } }
@@ -659,6 +879,9 @@ private actor StubLinkAccountService: AccountServing {
       clearSession()
       return Data()
     }
+    if request.path.hasSuffix("/favorite") {
+      return Data()
+    }
     if request.path == "api/me" {
       if let failMeError { throw failMeError }
       if failMeOffline { throw URLError(.notConnectedToInternet) }
@@ -667,6 +890,9 @@ private actor StubLinkAccountService: AccountServing {
     }
     if request.path == "api/markers/me/favorites/details" {
       if failFavorites401 { throw AccountFailure(status: 401) }
+      if let favoritesGate {
+        return try await favoritesGate.enter()
+      }
       return try JSONEncoder().encode(favoriteList)
     }
     if request.path == "api/markers/me/created" || request.path == "api/markers/me/submissions" {

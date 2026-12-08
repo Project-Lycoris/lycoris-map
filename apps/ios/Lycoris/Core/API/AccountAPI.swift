@@ -69,6 +69,7 @@ protocol AccountServing: Sendable {
   func recordSessionOwner(_ publicId: String)
   func persistedSessionOwner() -> String?
   func hasValidLocalSession(for owner: String) -> Bool
+  func canServeOfflinePrivateData(for owner: String) -> Bool
 }
 
 extension AccountServing {
@@ -77,6 +78,10 @@ extension AccountServing {
   func recordSessionOwner(_ publicId: String) {}
   func persistedSessionOwner() -> String? { nil }
   func hasValidLocalSession(for owner: String) -> Bool {
+    guard tracksPersistentSession else { return true }
+    return persistedSessionOwner() == owner
+  }
+  func canServeOfflinePrivateData(for owner: String) -> Bool {
     guard tracksPersistentSession else { return true }
     return persistedSessionOwner() == owner
   }
@@ -126,6 +131,11 @@ struct AccountAPI: AccountServing {
 
   func hasValidLocalSession(for owner: String) -> Bool {
     guard let cookieVault else { return true }
+    return cookieVault.hasValidWarmSession(matching: cookieStorage, owner: owner)
+  }
+
+  func canServeOfflinePrivateData(for owner: String) -> Bool {
+    guard let cookieVault else { return true }
     return cookieVault.loadOwner(matching: cookieStorage) == owner
   }
 
@@ -156,9 +166,9 @@ struct AccountAPI: AccountServing {
     if response.value(forHTTPHeaderField: "Set-Cookie") != nil,
       let storage = cookieStorage
     {
-      let detectedSessionName = Self.detectSessionCookieName(
+      let detectedSession = Self.identifySessionCookie(
         from: response, path: input.path, fallbackURL: request.url ?? baseURL)
-      try cookieVault?.save(from: storage, sessionCookieName: detectedSessionName)
+      try cookieVault?.save(from: storage, sessionCookie: detectedSession)
     }
     guard (200..<300).contains(response.statusCode) else {
       let decoded = try? JSONDecoder().decode(ServiceErrorBody.self, from: data)
@@ -172,9 +182,31 @@ struct AccountAPI: AccountServing {
     return data
   }
 
-  private static func detectSessionCookieName(
+  /// Unambiguously identifies the backend session cookie from `api/login` / `api/register`:
+  /// - Prefers exact `LYCORIS_SESSION`.
+  /// - Accepts a single persistent HttpOnly cookie for custom `SESSION_COOKIE_NAME` deployments.
+  /// - Marks multiple non-default persistent HttpOnly cookies as `.ambiguous` instead of guessing.
+  static func identifySessionCookie(
+    from setCookies: [HTTPCookie], now: Date = Date()
+  ) -> SessionCookieIdentification? {
+    let persistentHttpOnly = setCookies.filter { cookie in
+      cookie.isHTTPOnly && !cookie.isSessionOnly && (cookie.expiresDate ?? .distantPast) > now
+    }
+    guard !persistentHttpOnly.isEmpty else { return nil }
+    if persistentHttpOnly.contains(where: { $0.name == SessionCookieVault.defaultSessionCookieName })
+    {
+      return .known(SessionCookieVault.defaultSessionCookieName)
+    }
+    let uniqueNames = Set(persistentHttpOnly.map(\.name))
+    if uniqueNames.count == 1, let soleName = uniqueNames.first {
+      return .known(soleName)
+    }
+    return .ambiguous
+  }
+
+  private static func identifySessionCookie(
     from response: HTTPURLResponse, path: String, fallbackURL: URL
-  ) -> String? {
+  ) -> SessionCookieIdentification? {
     guard ["api/login", "api/register"].contains(path) else { return nil }
     var headers: [String: String] = [:]
     for (k, v) in response.allHeaderFields {
@@ -182,15 +214,7 @@ struct AccountAPI: AccountServing {
     }
     let setCookies = HTTPCookie.cookies(
       withResponseHeaderFields: headers, for: response.url ?? fallbackURL)
-    let persistentHttpOnly = setCookies.filter { cookie in
-      cookie.isHTTPOnly && !cookie.isSessionOnly && (cookie.expiresDate ?? .distantPast) > Date()
-    }
-    if persistentHttpOnly.contains(where: { $0.name == SessionCookieVault.defaultSessionCookieName })
-    {
-      return SessionCookieVault.defaultSessionCookieName
-    }
-    return persistentHttpOnly.first(where: { $0.name.localizedCaseInsensitiveContains("session") })?
-      .name
+    return identifySessionCookie(from: setCookies)
   }
 }
 

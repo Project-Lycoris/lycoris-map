@@ -15,6 +15,9 @@ extension MapScreen {
     while !Task.isCancelled {
       let now = Date()
       metadataNow = now
+      if !store.isPreview {
+        account.revalidateActiveSession()
+      }
       let interval = 60 - (now.timeIntervalSince1970.truncatingRemainder(dividingBy: 60))
       do {
         try await Task.sleep(for: .seconds(interval))
@@ -240,11 +243,32 @@ extension MapScreen {
     }
   }
 
+  /// Revalidates the local session cookie before sharing, navigating, editing, bookmarking,
+  /// or deleting an account-scoped selection while the app stays continuously active.
+  func authorizeAccountSelectionAction() -> Bool {
+    guard account.selectedMarker != nil else { return true }
+    guard account.revalidateActiveSession(), account.selectedMarker != nil else {
+      invalidatePrivatePresentations()
+      return false
+    }
+    return true
+  }
+
+  func shareSelectedPlace(_ place: PlacePresentation) {
+    if store.isPreview {
+      showsUnavailableAction = true
+      return
+    }
+    guard authorizeAccountSelectionAction() else { return }
+    modal = .share(place, scope: activeAccountPresentationScope)
+  }
+
   func navigate(_ place: PlacePresentation) {
     guard !store.isPreview else {
       showsUnavailableAction = true
       return
     }
+    guard authorizeAccountSelectionAction() else { return }
     guard let point = place.point else { return }
     let apps = ExternalNavigation.installedApps(for: point, language: preferences.language)
     if apps.count <= 1, let app = apps.first {
@@ -309,6 +333,7 @@ extension MapScreen {
       showsUnavailableAction = true
       return
     }
+    guard authorizeAccountSelectionAction() else { return }
     guard let id = Int64(place.id) else { return }
     guard account.user != nil else {
       bookmarkIntent = UUID()
@@ -355,6 +380,9 @@ extension MapScreen {
     cancelVoiceSearch()
     guard !store.isPreview else {
       showsUnavailableAction = true
+      return
+    }
+    if case .edit = intent, !authorizeAccountSelectionAction() {
       return
     }
     guard account.user != nil else {

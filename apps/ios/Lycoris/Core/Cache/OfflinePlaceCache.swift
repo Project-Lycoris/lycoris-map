@@ -17,19 +17,36 @@ actor OfflinePlaceCache {
   private let directory: URL
   private let maxPublicMarkers: Int
   private var publicGeneration = UUID()
+  private var publicEvictionClock: UInt64 = 0
+  private var publicEvictions: [String: UInt64] = [:]
   private var privateGeneration = UUID()
+  private var beforePublicReadHook: (@Sendable () async -> Void)?
 
-  init(directory: URL? = nil, maxPublicMarkers: Int = 500) {
+  init(
+    directory: URL? = nil,
+    maxPublicMarkers: Int = 500,
+    beforePublicReadHook: (@Sendable () async -> Void)? = nil
+  ) {
     self.directory =
       directory
       ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
       .appendingPathComponent("LycorisOfflineCache", isDirectory: true)
     self.maxPublicMarkers = max(1, maxPublicMarkers)
+    self.beforePublicReadHook = beforePublicReadHook
   }
 
   // MARK: - Public Viewport Cache
 
   func currentPublicGeneration() -> UUID { publicGeneration }
+
+  func currentPublicEvictionClock() -> UInt64 { publicEvictionClock }
+
+  func wasPublicMarkerEvicted(id: Int64, origin: URL, since clock: UInt64) -> Bool {
+    guard let evictedAt = publicEvictions[evictionKey(id: id, origin: origin)] else {
+      return false
+    }
+    return evictedAt > clock
+  }
 
   func savePublicMarkers(
     _ markers: [Marker], origin: URL, language: String, generation: UUID? = nil
@@ -68,13 +85,22 @@ actor OfflinePlaceCache {
     }
   }
 
-  func loadPublicMarker(id: Int64, origin: URL, language: String) -> Marker? {
+  func loadPublicMarker(id: Int64, origin: URL, language: String) async -> Marker? {
+    if let beforePublicReadHook {
+      await beforePublicReadHook()
+    }
     let file = publicFileURL(origin: origin, language: language)
     return decodeSnapshot(at: file)?.markers.first { $0.id == id }
   }
 
   func removePublicMarker(id: Int64, origin: URL) {
     publicGeneration = UUID()
+    publicEvictionClock &+= 1
+    publicEvictions[evictionKey(id: id, origin: origin)] = publicEvictionClock
+    if publicEvictions.count > 1024 {
+      let cutoff = publicEvictionClock > 512 ? publicEvictionClock - 512 : 0
+      publicEvictions = publicEvictions.filter { $0.value > cutoff }
+    }
     let prefix = "public_viewport_\(Self.hashKey(origin.absoluteString))_"
     guard let files = try? FileManager.default.contentsOfDirectory(
       at: directory, includingPropertiesForKeys: nil)
@@ -154,6 +180,10 @@ actor OfflinePlaceCache {
   }
 
   // MARK: - Storage Helpers
+
+  private func evictionKey(id: Int64, origin: URL) -> String {
+    "\(Self.hashKey(origin.absoluteString)):\(id)"
+  }
 
   private func publicFileURL(origin: URL, language: String) -> URL {
     let lang = Self.safeToken(language)
