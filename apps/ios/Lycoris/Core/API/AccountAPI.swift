@@ -167,17 +167,29 @@ struct AccountAPI: AccountServing {
     request.setValue(AppLanguage.current().rawValue, forHTTPHeaderField: "X-App-Language")
     let (data, response) = try await session.data(for: request)
     guard let response = response as? HTTPURLResponse else { throw AccountFailure(status: 0) }
+    let isAuthExchange = ["api/login", "api/register"].contains(input.path)
+    let isHTTP2xx = (200..<300).contains(response.statusCode)
+    let isAcceptedCookieResponse =
+      isHTTP2xx && (!isAuthExchange || Self.isSuccessfulAuthEnvelope(data))
     if response.value(forHTTPHeaderField: "Set-Cookie") != nil,
       let storage = cookieStorage
     {
-      // Only a verified successful authentication envelope (HTTP 2xx + code == 0 + non-empty user)
-      // may establish a new session-cookie binding.
-      let detectedSession: SessionCookieIdentification? =
-        (200..<300).contains(response.statusCode) && Self.isSuccessfulAuthEnvelope(data)
-        ? Self.identifySessionCookie(
-          from: response, path: input.path, fallbackURL: request.url ?? baseURL)
-        : nil
-      try cookieVault?.save(from: storage, sessionCookie: detectedSession)
+      if isAcceptedCookieResponse {
+        // Only a verified successful authentication envelope (HTTP 2xx + code == 0 + non-empty user)
+        // may establish a new session-cookie binding.
+        let detectedSession: SessionCookieIdentification? =
+          isAuthExchange
+          ? Self.identifySessionCookie(
+            from: response, path: input.path, fallbackURL: request.url ?? baseURL)
+          : nil
+        try cookieVault?.save(from: storage, sessionCookie: detectedSession)
+      } else {
+        // Rejected auth or non-2xx responses must never inject or extend cookies in live
+        // storage or Keychain; roll back to the previously persisted jar while honoring revocations.
+        let revokedNames = Self.expiredCookieNames(
+          from: response, fallbackURL: request.url ?? baseURL)
+        cookieVault?.rollback(storage, removingCookieNames: revokedNames)
+      }
     }
     guard (200..<300).contains(response.statusCode) else {
       let decoded = try? JSONDecoder().decode(ServiceErrorBody.self, from: data)
@@ -220,17 +232,30 @@ struct AccountAPI: AccountServing {
     return .liveOnly(uniqueNames)
   }
 
-  private static func identifySessionCookie(
-    from response: HTTPURLResponse, path: String, fallbackURL: URL
-  ) -> SessionCookieIdentification? {
-    guard ["api/login", "api/register"].contains(path) else { return nil }
+  private static func parsedSetCookies(
+    from response: HTTPURLResponse, fallbackURL: URL
+  ) -> [HTTPCookie] {
     var headers: [String: String] = [:]
     for (k, v) in response.allHeaderFields {
       if let key = k as? String, let value = v as? String { headers[key] = value }
     }
-    let setCookies = HTTPCookie.cookies(
-      withResponseHeaderFields: headers, for: response.url ?? fallbackURL)
-    return identifySessionCookie(from: setCookies)
+    return HTTPCookie.cookies(withResponseHeaderFields: headers, for: response.url ?? fallbackURL)
+  }
+
+  private static func expiredCookieNames(
+    from response: HTTPURLResponse, fallbackURL: URL, now: Date = Date()
+  ) -> Set<String> {
+    Set(
+      parsedSetCookies(from: response, fallbackURL: fallbackURL)
+        .filter { !$0.isSessionOnly && ($0.expiresDate ?? .distantFuture) <= now }
+        .map(\.name))
+  }
+
+  private static func identifySessionCookie(
+    from response: HTTPURLResponse, path: String, fallbackURL: URL
+  ) -> SessionCookieIdentification? {
+    guard ["api/login", "api/register"].contains(path) else { return nil }
+    return identifySessionCookie(from: parsedSetCookies(from: response, fallbackURL: fallbackURL))
   }
 }
 

@@ -75,6 +75,23 @@ struct SessionCookieVault: Sendable {
     }
   }
 
+  private func matchingCookies(in storage: HTTPCookieStorage) -> [HTTPCookie] {
+    let host = cookieURL.host?.lowercased()
+    var seen = Set<HTTPCookie>()
+    var result: [HTTPCookie] = []
+    for cookie in (storage.cookies(for: cookieURL) ?? []) + (storage.cookies ?? []) {
+      let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+      let matchesOrigin =
+        host == nil
+        || domain == host
+        || (host?.hasSuffix(".\(domain)") ?? false)
+      if matchesOrigin, seen.insert(cookie).inserted {
+        result.append(cookie)
+      }
+    }
+    return result
+  }
+
   private func purgeLegacySharedCookies() {
     let shared = HTTPCookieStorage.shared
     for cookie in shared.cookies(for: cookieURL) ?? [] {
@@ -149,6 +166,53 @@ struct SessionCookieVault: Sendable {
       switch activeIdentification() {
       case .known(let expectedName):
         if !Self.hasValidSessionCookie(in: cookies, sessionCookieName: expectedName) {
+          SecItemDelete(ownerKey as CFDictionary)
+        }
+      case .liveOnly:
+        SecItemDelete(ownerKey as CFDictionary)
+      }
+    }
+  }
+
+  /// Discards unverified `Set-Cookie` mutations absorbed by `URLSession` into `storage`,
+  /// restoring only the previously persisted Keychain snapshot (and honoring explicit cookie
+  /// revocations). Never extends an existing cookie's expiry or preserves an expired owner.
+  func rollback(
+    _ storage: HTTPCookieStorage,
+    removingCookieNames revokedNames: Set<String> = [],
+    now: Date = Date()
+  ) {
+    Self.vaultLock.withLock { _ in
+      for cookie in matchingCookies(in: storage) {
+        storage.deleteCookie(cookie)
+      }
+      var query = key
+      query[kSecReturnData as String] = true
+      query[kSecMatchLimit as String] = kSecMatchLimitOne
+      var value: CFTypeRef?
+      let readStatus = SecItemCopyMatching(query as CFDictionary, &value)
+      var restoredCookies: [HTTPCookie] = []
+      if readStatus == errSecSuccess,
+        let data = value as? Data,
+        let decoded = try? Self.decode(data, now: now)
+      {
+        restoredCookies = decoded.filter { !revokedNames.contains($0.name) }
+        for cookie in restoredCookies {
+          storage.setCookie(cookie)
+        }
+        if !revokedNames.isEmpty, let updatedData = try? Self.encode(restoredCookies, now: now) {
+          let attributes: [String: Any] = [
+            kSecValueData as String: updatedData,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+          ]
+          SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
+        }
+      }
+      switch activeIdentification() {
+      case .known(let expectedName):
+        if !Self.hasValidSessionCookie(
+          in: restoredCookies, sessionCookieName: expectedName, now: now)
+        {
           SecItemDelete(ownerKey as CFDictionary)
         }
       case .liveOnly:

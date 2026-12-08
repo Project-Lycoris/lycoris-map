@@ -756,6 +756,117 @@ struct Release120Tests {
         matching: storage, owner: "owner-1", now: now.addingTimeInterval(1000)))
   }
 
+  // MARK: - R6 #1: Failed Auth Cannot Extend Existing Bound Session Cookie or Owner Proof
+
+  @Test func failedAuthResponseCannotExtendExistingSessionCookieOrOwnerProof() async throws {
+    let host = "login-extend-fail-\(UUID().uuidString).example.invalid"
+    let origin = URL(string: "https://\(host)")!
+    let vault = SessionCookieVault(origin: origin)
+    defer { vault.clear() }
+    let now = Date()
+
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [FailedAuthExtendingCookieProtocol.self]
+    let storage = try #require(config.httpCookieStorage)
+    let shortSession = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "original-short", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(60),
+      ]))
+    storage.setCookie(shortSession)
+    try vault.save(from: storage, sessionCookie: .known(SessionCookieVault.defaultSessionCookieName))
+    vault.saveOwner("owner-A")
+
+    let api = AccountAPI(baseURL: origin, session: URLSession(configuration: config), cookieVault: vault)
+    let sessionStorage = try #require(api.session.configuration.httpCookieStorage)
+
+    // 1. HTTP 200 nonzero-code login envelope sending a longer-lived replacement LYCORIS_SESSION.
+    await #expect(throws: AccountFailure(status: 502)) {
+      _ = try await api.user(.json("api/login", fields: ["username": "u", "password": "bad"]))
+    }
+    // 2. HTTP 401 register failure sending a longer-lived replacement LYCORIS_SESSION.
+    await #expect(throws: AccountFailure(status: 401, code: 401)) {
+      _ = try await api.user(.json("api/register", fields: ["username": "u", "password": "bad"]))
+    }
+
+    // Live storage must still hold the original value and original 60s expiry, NEVER the 86400s forged cookie.
+    let liveCookie = (sessionStorage.cookies(for: origin) ?? []).first {
+      $0.name == SessionCookieVault.defaultSessionCookieName
+    }
+    #expect(liveCookie?.value == "original-short")
+    #expect(vault.loadOwner(matching: sessionStorage, now: now.addingTimeInterval(120)) == nil)
+    #expect(
+      !vault.hasValidWarmSession(
+        matching: sessionStorage, owner: "owner-A", now: now.addingTimeInterval(120)))
+
+    // Restoring into a fresh storage after the original 60s expiry also rejects the expired owner.
+    let freshStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: freshStorage, now: now.addingTimeInterval(120))
+    #expect(vault.loadOwner(matching: freshStorage, now: now.addingTimeInterval(120)) == nil)
+  }
+
+  // MARK: - R6 #2: Live-Only Session Never Reads Private Favorites From Disk When Refresh Fails
+
+  @Test func liveOnlySessionCannotReadPrivateFavoritesFromDiskWhenRefreshFails() async throws {
+    let dir = tempDir("r6-liveonly-library")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = OfflinePlaceCache(directory: dir)
+    let origin = URL(string: "https://liveonly-library.example.test")!
+    let cachedPrivate = makeMarker(
+      id: 960, title: "Prior Cached Private", isPublic: false, reviewStatus: "PENDING")
+    let gen = await cache.currentPrivateGeneration()
+    await cache.saveFavorites(
+      [cachedPrivate], origin: origin, owner: "owner-1", language: "en", generation: gen)
+
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "owner-1", privateMarkers: [:], favoriteList: [],
+      tracksPersistentSession: true, offlinePrivateAllowed: false)
+    accountAPI.recordSessionOwner("owner-1")
+    await accountAPI.setFailFavoritesOffline(true)
+    let account = AccountStore(api: accountAPI, offlineCache: cache, initialLanguage: "en")
+    await account.restore()
+    #expect(account.user?.publicId == "owner-1")
+    await account.loadLibrary()
+    #expect(account.bookmarks.isEmpty)
+  }
+
+  // MARK: - R6 #3: Cold Offline Restore Drops Favorites When Cookie Expires Mid-Cache-Read
+
+  @Test func coldOfflineRestoreDropsFavoritesWhenCookieExpiresDuringCacheRead() async throws {
+    let dir = tempDir("r6-cold-expiry-mid-read")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cacheGate = SignalGate()
+    let origin = URL(string: "https://cold-expiry-mid-read.example.test")!
+    let cachedPrivate = makeMarker(
+      id: 961, title: "Expiring Cold Favorite", isPublic: false, reviewStatus: "PENDING")
+
+    // Seed favorites before installing the blocking read hook.
+    let seedCache = OfflinePlaceCache(directory: dir)
+    let gen = await seedCache.currentPrivateGeneration()
+    await seedCache.saveFavorites(
+      [cachedPrivate], origin: origin, owner: "owner-1", language: "en", generation: gen)
+
+    let gatedCache = OfflinePlaceCache(
+      directory: dir,
+      beforeFavoritesReadHook: { await cacheGate.enterAndWait() })
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "owner-1", failMeOffline: true, tracksPersistentSession: true)
+    accountAPI.recordSessionOwner("owner-1")
+    let account = AccountStore(api: accountAPI, offlineCache: gatedCache, initialLanguage: "en")
+
+    let restoreTask = Task { await account.restore() }
+    await cacheGate.waitUntilEntered()
+    // Cookie expires locally while loadOfflineFavorites is suspended on cache I/O.
+    accountAPI.clearSession()
+    await cacheGate.release()
+    await restoreTask.value
+
+    #expect(account.user == nil)
+    #expect(account.offlineCachedOwner == nil)
+    #expect(account.bookmarks.isEmpty)
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()
@@ -993,6 +1104,28 @@ private final class Login200EnvelopeFailProtocol: URLProtocol, @unchecked Sendab
   override func stopLoading() {}
 }
 
+private final class FailedAuthExtendingCookieProtocol: URLProtocol, @unchecked Sendable {
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    let url = request.url!
+    let isRegister = url.path.hasSuffix("api/register")
+    let status = isRegister ? 401 : 200
+    let body = isRegister ? #"{"code":401,"data":null}"# : #"{"code":4001,"data":null}"#
+    let headers = [
+      "Content-Type": "application/json",
+      "Set-Cookie":
+        "\(SessionCookieVault.defaultSessionCookieName)=forged-extended; HttpOnly; Secure; Path=/; Max-Age=86400",
+    ]
+    let response = HTTPURLResponse(
+      url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Data(body.utf8))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
+}
+
 private struct StubMarkerService: MarkerServing {
   let baseURL: URL?
   let outcome: Result<Marker, any Error>
@@ -1094,6 +1227,7 @@ private actor SignalGate {
 private actor StubLinkAccountService: AccountServing {
   nonisolated let baseURL: URL?
   nonisolated let tracksPersistentSession: Bool
+  nonisolated let offlinePrivateAllowed: Bool
   private nonisolated let ownerBox = Mutex<String?>(nil)
   var identity: String?
   var privateMarkers: [Int64: Marker]
@@ -1101,6 +1235,7 @@ private actor StubLinkAccountService: AccountServing {
   var failMeOffline: Bool
   var failMeError: (any Error)?
   var failFavorites401 = false
+  var failFavoritesOffline = false
   var loginSucceedsButMeTimesOut = false
   let markerGate: DeferredFetchGate?
   var favoritesGate: DeferredFetchGate?
@@ -1114,7 +1249,8 @@ private actor StubLinkAccountService: AccountServing {
     failMeOffline: Bool = false,
     failMeError: (any Error)? = nil,
     markerGate: DeferredFetchGate? = nil,
-    tracksPersistentSession: Bool = false
+    tracksPersistentSession: Bool = false,
+    offlinePrivateAllowed: Bool = true
   ) {
     self.baseURL = baseURL
     self.identity = identity
@@ -1124,12 +1260,14 @@ private actor StubLinkAccountService: AccountServing {
     self.failMeError = failMeError
     self.markerGate = markerGate
     self.tracksPersistentSession = tracksPersistentSession
+    self.offlinePrivateAllowed = offlinePrivateAllowed
   }
 
   func setFailMeOffline(_ value: Bool) { failMeOffline = value }
   func setIdentity(_ value: String?) { identity = value }
   func setFavoriteList(_ value: [Marker]) { favoriteList = value }
   func setFailFavorites401(_ value: Bool) { failFavorites401 = value }
+  func setFailFavoritesOffline(_ value: Bool) { failFavoritesOffline = value }
   func setLoginSucceedsButMeTimesOut(_ value: Bool) { loginSucceedsButMeTimesOut = value }
   func setFavoritesGate(_ gate: DeferredFetchGate?) { favoritesGate = gate }
   func setFavoriteMutationGate(_ gate: DeferredFetchGate?) { favoriteMutationGate = gate }
@@ -1137,6 +1275,11 @@ private actor StubLinkAccountService: AccountServing {
   nonisolated func clearSession() { ownerBox.withLock { $0 = nil } }
   nonisolated func recordSessionOwner(_ publicId: String) { ownerBox.withLock { $0 = publicId } }
   nonisolated func persistedSessionOwner() -> String? { ownerBox.withLock { $0 } }
+  nonisolated func canServeOfflinePrivateData(for owner: String) -> Bool {
+    guard offlinePrivateAllowed else { return false }
+    guard tracksPersistentSession else { return true }
+    return persistedSessionOwner() == owner
+  }
 
   func send(_ request: AccountRequest) async throws -> Data {
     if request.method == "POST", request.path == "api/login" {
@@ -1165,6 +1308,7 @@ private actor StubLinkAccountService: AccountServing {
     }
     if request.path == "api/markers/me/favorites/details" {
       if failFavorites401 { throw AccountFailure(status: 401) }
+      if failFavoritesOffline { throw URLError(.notConnectedToInternet) }
       if let favoritesGate {
         return try await favoritesGate.enter()
       }

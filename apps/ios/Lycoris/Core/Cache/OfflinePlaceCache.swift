@@ -21,11 +21,13 @@ actor OfflinePlaceCache {
   private var publicEvictions: [String: UInt64] = [:]
   private var privateGeneration = UUID()
   private var beforePublicReadHook: (@Sendable () async -> Void)?
+  private var beforeFavoritesReadHook: (@Sendable () async -> Void)?
 
   init(
     directory: URL? = nil,
     maxPublicMarkers: Int = 500,
-    beforePublicReadHook: (@Sendable () async -> Void)? = nil
+    beforePublicReadHook: (@Sendable () async -> Void)? = nil,
+    beforeFavoritesReadHook: (@Sendable () async -> Void)? = nil
   ) {
     self.directory =
       directory
@@ -33,6 +35,7 @@ actor OfflinePlaceCache {
       .appendingPathComponent("LycorisOfflineCache", isDirectory: true)
     self.maxPublicMarkers = max(1, maxPublicMarkers)
     self.beforePublicReadHook = beforePublicReadHook
+    self.beforeFavoritesReadHook = beforeFavoritesReadHook
   }
 
   // MARK: - Public Viewport Cache
@@ -127,7 +130,8 @@ actor OfflinePlaceCache {
     writeSnapshot(CachedSnapshot(savedAt: Date(), markers: markers), to: file, isPrivate: true)
   }
 
-  func loadFavorites(origin: URL, owner: String, language: String) -> [Marker]? {
+  func loadFavorites(origin: URL, owner: String, language: String) async -> [Marker]? {
+    if let hook = beforeFavoritesReadHook { await hook() }
     guard !owner.isEmpty else { return nil }
     let file = favoritesFileURL(origin: origin, owner: owner, language: language)
     return decodeSnapshot(at: file)?.markers

@@ -253,7 +253,15 @@ final class AccountStore {
         target = language
         continue
       }
-      offlineCachedOwner = owner
+      // Re-verify cookie proof right after async cache I/O so an expiry during the read
+      // never publishes stale private favorites.
+      guard let validOwner = api.persistedSessionOwner(), validOwner == owner else {
+        let verifiedBefore = hasVerifiedIdentity
+        expire()
+        hasVerifiedIdentity = verifiedBefore
+        return
+      }
+      offlineCachedOwner = validOwner
       bookmarks = cached ?? []
       if let errorMessage { libraryMessage = errorMessage }
       return
@@ -648,11 +656,24 @@ final class AccountStore {
       }
       handle(error, owner: owner)
       if (error as? AccountFailure)?.status != 401, bookmarks.isEmpty,
+        api.canServeOfflinePrivateData(for: owner),
         let cache = offlineCache, let origin = api.baseURL
       {
+        let targetLanguage = language
         await cacheOpsTask?.value
-        let cached = await cache.loadFavorites(origin: origin, owner: owner, language: language)
-        if let cached, !cached.isEmpty, matches(owner, token), generation == libraryGeneration {
+        let cached = await cache.loadFavorites(
+          origin: origin, owner: owner, language: targetLanguage)
+        guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
+          return
+        }
+        if !api.hasValidLocalSession(for: owner) {
+          expire()
+          return
+        }
+        if let cached, !cached.isEmpty,
+          language == targetLanguage,
+          api.canServeOfflinePrivateData(for: owner)
+        {
           acceptBookmarks(cached, revision: revision)
         }
       }
@@ -1020,10 +1041,15 @@ final class AccountStore {
   }
 
   private func persistFavorites(_ values: [Marker], owner: String, token: UUID, language: String) {
-    guard let cache = offlineCache, let origin = api.baseURL else { return }
+    guard let cache = offlineCache, let origin = api.baseURL,
+      api.canServeOfflinePrivateData(for: owner)
+    else { return }
     enqueueCacheOp { [weak self] in
       let generation = await cache.currentPrivateGeneration()
-      let stillValid = await MainActor.run { self?.matches(owner, token) ?? false }
+      let stillValid = await MainActor.run {
+        guard let self else { return false }
+        return self.matches(owner, token) && self.api.canServeOfflinePrivateData(for: owner)
+      }
       guard stillValid else { return }
       await cache.saveFavorites(
         values, origin: origin, owner: owner, language: language, generation: generation)
