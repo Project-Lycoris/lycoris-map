@@ -16,6 +16,7 @@ actor OfflinePlaceCache {
 
   private let directory: URL
   private let maxPublicMarkers: Int
+  private let evictionDefaultsKey: String
   private var publicGeneration = UUID()
   private var publicEvictionClock: UInt64 = 0
   private var publicEvictions: [String: UInt64] = [:]
@@ -37,11 +38,16 @@ actor OfflinePlaceCache {
     writeData: (@Sendable (Data, URL, Data.WritingOptions) throws -> Void)? = nil,
     removeFile: (@Sendable (URL) throws -> Void)? = nil
   ) {
-    self.directory =
+    let resolvedDirectory =
       directory
       ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
       .appendingPathComponent("LycorisOfflineCache", isDirectory: true)
+    self.directory = resolvedDirectory
     self.maxPublicMarkers = max(1, maxPublicMarkers)
+    let defaultsKey =
+      "com.lycoris.maps.offline-cache.private-evictions.\(Self.hashKey(resolvedDirectory.standardizedFileURL.path))"
+    self.evictionDefaultsKey = defaultsKey
+    self.privateEvictedIDs = Self.loadPersistedPrivateEvictions(forKey: defaultsKey)
     self.beforePublicReadHook = beforePublicReadHook
     self.beforeFavoritesReadHook = beforeFavoritesReadHook
     self.beforeRemoveFavoriteHook = beforeRemoveFavoriteHook
@@ -163,9 +169,16 @@ actor OfflinePlaceCache {
     let file = favoritesFileURL(origin: origin, owner: owner, language: language)
     if writeSnapshot(CachedSnapshot(savedAt: Date(), markers: markers), to: file, isPrivate: true) {
       let ownerKey = privateOwnerKey(origin: origin, owner: owner)
+      var changed = false
       for marker in markers {
-        privateEvictedIDs[ownerKey]?.remove(marker.id)
+        if privateEvictedIDs[ownerKey]?.remove(marker.id) != nil {
+          changed = true
+        }
       }
+      if privateEvictedIDs[ownerKey]?.isEmpty == true {
+        privateEvictedIDs.removeValue(forKey: ownerKey)
+      }
+      if changed { persistPrivateEvictions() }
     }
   }
 
@@ -190,29 +203,45 @@ actor OfflinePlaceCache {
     if let hook = beforeRemoveFavoriteHook { await hook() }
     guard !owner.isEmpty else { return }
     privateGeneration = UUID()
-    privateEvictedIDs[privateOwnerKey(origin: origin, owner: owner), default: []].insert(id)
+    let ownerKey = privateOwnerKey(origin: origin, owner: owner)
+    // Persist the tombstone outside the cache directory BEFORE filesystem work so a relaunch
+    // after traversal denial or failed deletion can never resurrect the revoked marker.
+    privateEvictedIDs[ownerKey, default: []].insert(id)
+    persistPrivateEvictions()
     let prefix =
       "favorites_\(Self.hashKey(origin.absoluteString))_\(Self.hashKey(owner))_"
-    guard let files = try? FileManager.default.contentsOfDirectory(
-      at: directory, includingPropertiesForKeys: nil)
-    else { return }
+    let files: [URL]
+    do {
+      files = try FileManager.default.contentsOfDirectory(
+        at: directory, includingPropertiesForKeys: nil)
+    } catch {
+      if Self.isConfirmedMissingDirectory(error) {
+        privateEvictedIDs[ownerKey]?.remove(id)
+        if privateEvictedIDs[ownerKey]?.isEmpty == true {
+          privateEvictedIDs.removeValue(forKey: ownerKey)
+        }
+        persistPrivateEvictions()
+      }
+      return
+    }
+    var allCleaned = true
     for file in files where file.lastPathComponent.hasPrefix(prefix) && file.pathExtension == "json" {
       guard isAuthorized?() ?? true else {
         // Without offline private-cache permission (e.g. .liveOnly or expired session),
         // evict the snapshot wholesale without reading or rewriting its private contents.
-        _ = deleteSnapshot(at: file)
+        if !deleteSnapshot(at: file) { allCleaned = false }
         continue
       }
       guard let snapshot = decodeSnapshot(at: file) else {
         // Delete unreadable/corrupt snapshots rather than skipping and letting a revoked marker
         // reappear if the file becomes readable after relaunch.
-        _ = deleteSnapshot(at: file)
+        if !deleteSnapshot(at: file) { allCleaned = false }
         continue
       }
       let filtered = snapshot.markers.filter { $0.id != id }
       if filtered.count != snapshot.markers.count {
         guard isAuthorized?() ?? true else {
-          _ = deleteSnapshot(at: file)
+          if !deleteSnapshot(at: file) { allCleaned = false }
           continue
         }
         if filtered.isEmpty
@@ -221,14 +250,21 @@ actor OfflinePlaceCache {
         {
           // If atomic rewrite fails (e.g. disk full) or becomes empty, remove the snapshot file
           // rather than leaving the revoked private marker readable on disk.
-          _ = deleteSnapshot(at: file)
+          if !deleteSnapshot(at: file) { allCleaned = false }
         }
       }
+    }
+    if allCleaned {
+      privateEvictedIDs[ownerKey]?.remove(id)
+      if privateEvictedIDs[ownerKey]?.isEmpty == true {
+        privateEvictedIDs.removeValue(forKey: ownerKey)
+      }
+      persistPrivateEvictions()
     }
   }
 
   /// Immediately invalidates any in-flight private writes and removes every private cache file.
-  /// Retains in-memory eviction IDs unless directory enumeration confirms absence or every file deletes.
+  /// Retains persisted eviction tombstones unless absence is confirmed or every file deletes.
   func clearPrivateData() {
     privateGeneration = UUID()
     let files: [URL]
@@ -238,6 +274,7 @@ actor OfflinePlaceCache {
     } catch {
       if Self.isConfirmedMissingDirectory(error) {
         privateEvictedIDs.removeAll()
+        persistPrivateEvictions()
       }
       return
     }
@@ -249,12 +286,13 @@ actor OfflinePlaceCache {
     }
     if allRemoved {
       privateEvictedIDs.removeAll()
+      persistPrivateEvictions()
     }
   }
 
   /// Prunes private cache files belonging to any other owner or origin while preserving
   /// `owner`'s cached favorites on cold-start session restoration.
-  /// Retains non-preserved eviction IDs unless absence is confirmed or every target file deletes.
+  /// Retains non-preserved eviction tombstones unless absence is confirmed or every target file deletes.
   func clearPrivateData(exceptOwner owner: String, origin: URL?) {
     privateGeneration = UUID()
     let keepOwnerKey: String? = origin.flatMap {
@@ -276,6 +314,7 @@ actor OfflinePlaceCache {
         } else {
           privateEvictedIDs.removeAll()
         }
+        persistPrivateEvictions()
       }
       return
     }
@@ -292,6 +331,7 @@ actor OfflinePlaceCache {
       } else {
         privateEvictedIDs.removeAll()
       }
+      persistPrivateEvictions()
     }
   }
 
@@ -315,6 +355,22 @@ actor OfflinePlaceCache {
     let lang = Self.safeToken(language)
     return directory.appendingPathComponent(
       "favorites_\(Self.hashKey(origin.absoluteString))_\(Self.hashKey(owner))_\(lang).json")
+  }
+
+  private func persistPrivateEvictions() {
+    let serialized = privateEvictedIDs.mapValues { Array($0).sorted() }
+    if serialized.isEmpty {
+      UserDefaults.standard.removeObject(forKey: evictionDefaultsKey)
+    } else if let data = try? JSONEncoder().encode(serialized) {
+      UserDefaults.standard.set(data, forKey: evictionDefaultsKey)
+    }
+  }
+
+  private static func loadPersistedPrivateEvictions(forKey key: String) -> [String: Set<Int64>] {
+    guard let data = UserDefaults.standard.data(forKey: key),
+      let decoded = try? JSONDecoder().decode([String: [Int64]].self, from: data)
+    else { return [:] }
+    return decoded.mapValues(Set.init)
   }
 
   private static func isConfirmedMissingDirectory(_ error: any Error) -> Bool {

@@ -19,11 +19,13 @@ enum SessionCookieIdentification: Equatable, Sendable {
 /// Snapshot only this service's persistent cookies synchronously in the device-only Keychain.
 struct SessionCookieVault: Sendable {
   typealias KeychainWriter = @Sendable ([String: Any], [String: Any]) -> OSStatus
+  typealias KeychainReader = @Sendable ([String: Any]) -> (OSStatus, Data?)
 
   let origin: URL
   let service: String
   let installSentinelKey: String
   private let writeKeychain: KeychainWriter
+  private let readKeychain: KeychainReader
   static let defaultSessionCookieName = "LYCORIS_SESSION"
   static let defaultService = "com.lycoris.maps.session-cookies"
   static let defaultInstallSentinelKey = "com.lycoris.maps.session-cookies.installed"
@@ -33,12 +35,20 @@ struct SessionCookieVault: Sendable {
     origin: URL,
     service: String = SessionCookieVault.defaultService,
     installSentinelKey: String = SessionCookieVault.defaultInstallSentinelKey,
-    writeKeychain: KeychainWriter? = nil
+    writeKeychain: KeychainWriter? = nil,
+    readKeychain: KeychainReader? = nil
   ) {
     self.origin = origin
     self.service = service
     self.installSentinelKey = installSentinelKey
     self.writeKeychain = writeKeychain ?? Self.defaultKeychainWrite
+    self.readKeychain = readKeychain ?? Self.defaultKeychainRead
+  }
+
+  private static func defaultKeychainRead(_ query: [String: Any]) -> (OSStatus, Data?) {
+    var value: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &value)
+    return (status, value as? Data)
   }
 
   private static func defaultKeychainWrite(
@@ -239,7 +249,20 @@ struct SessionCookieVault: Sendable {
       }
       guard removedAny else { return }
       let remaining = storage.cookies(for: cookieURL) ?? []
-      let priorId = loadStoredPayload()?.identification
+      let priorId: StoredIdentification?
+      switch readStoredPayload() {
+      case .found(let payload):
+        priorId = payload.identification
+      case .notFound:
+        priorId = nil
+      case .unreadable:
+        // Cannot safely rewrite without knowing prior identification; delete the Keychain
+        // jar and owner so relaunch can never restore the revoked cookie.
+        SecItemDelete(key as CFDictionary)
+        SecItemDelete(ownerKey as CFDictionary)
+        return
+      }
+      var persisted = false
       if let data = try? JSONEncoder().encode(
         StoredVaultPayload(
           cookies: Self.makeRecords(remaining, now: now), identification: priorId))
@@ -248,7 +271,13 @@ struct SessionCookieVault: Sendable {
           kSecValueData as String: data,
           kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        _ = writeKeychain(key, attributes)
+        persisted = (writeKeychain(key, attributes) == errSecSuccess)
+      }
+      if !persisted {
+        // Never leave the revoked cookie persisted in Keychain across relaunch.
+        SecItemDelete(key as CFDictionary)
+        SecItemDelete(ownerKey as CFDictionary)
+        return
       }
       switch activeIdentification() {
       case .known(let expectedName):
@@ -269,8 +298,27 @@ struct SessionCookieVault: Sendable {
     now: Date = Date()
   ) throws {
     let cookies = storage.cookies(for: cookieURL) ?? []
-    let effectiveId: StoredIdentification? =
-      sessionCookie.map(StoredIdentification.init) ?? loadStoredPayload()?.identification
+    let effectiveId: StoredIdentification?
+    if let sessionCookie {
+      effectiveId = StoredIdentification(sessionCookie)
+    } else {
+      switch readStoredPayload() {
+      case .found(let prior):
+        if let priorId = prior.identification {
+          effectiveId = priorId
+        } else if !prior.cookies.isEmpty {
+          effectiveId = StoredIdentification(Self.inferLegacyIdentification(from: prior.cookies))
+        } else {
+          effectiveId = nil
+        }
+      case .notFound:
+        effectiveId = nil
+      case .unreadable(let status):
+        // Never overwrite an unreadable vault payload with nil identification (which would
+        // weaken a .liveOnly multi-cookie requirement to surviving cookies).
+        throw SessionStorageFailure(status: status)
+      }
+    }
     // Persist the cookie jar AND its identification atomically in a single Keychain item
     // so a failed Keychain write can never leave an updated jar paired with stale metadata.
     let payload = StoredVaultPayload(
@@ -380,15 +428,39 @@ struct SessionCookieVault: Sendable {
     }
   }
 
-  private func loadStoredPayload() -> StoredVaultPayload? {
+  private enum PayloadReadResult {
+    case found(StoredVaultPayload)
+    case notFound
+    case unreadable(OSStatus)
+  }
+
+  private func readStoredPayload() -> PayloadReadResult {
     var query = key
     query[kSecReturnData as String] = true
     query[kSecMatchLimit as String] = kSecMatchLimitOne
-    var value: CFTypeRef?
-    guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
-      let data = value as? Data
-    else { return nil }
-    return try? Self.decodePayload(data)
+    let (status, data) = readKeychain(query)
+    if status == errSecItemNotFound { return .notFound }
+    guard status == errSecSuccess,
+      let data,
+      let payload = try? Self.decodePayload(data)
+    else { return .unreadable(status == errSecSuccess ? errSecDecode : status) }
+    return .found(payload)
+  }
+
+  private func loadStoredPayload() -> StoredVaultPayload? {
+    if case .found(let payload) = readStoredPayload() {
+      return payload
+    }
+    return nil
+  }
+
+  private static func inferLegacyIdentification(
+    from cookies: [StoredCookie]
+  ) -> SessionCookieIdentification {
+    if cookies.contains(where: { $0.httpOnly && $0.name == Self.defaultSessionCookieName }) {
+      return .known(Self.defaultSessionCookieName)
+    }
+    return .liveOnly(Set(cookies.filter(\.httpOnly).map(\.name)))
   }
 
   private func activeIdentification() -> SessionCookieIdentification {
@@ -399,12 +471,7 @@ struct SessionCookieVault: Sendable {
       return stored
     }
     // Unmigrated pre-1.2.0 payload (no identification persisted yet).
-    if payload.cookies.contains(where: { $0.httpOnly && $0.name == Self.defaultSessionCookieName })
-    {
-      return .known(Self.defaultSessionCookieName)
-    }
-    let httpOnlyNames = Set(payload.cookies.filter(\.httpOnly).map(\.name))
-    return .liveOnly(httpOnlyNames)
+    return Self.inferLegacyIdentification(from: payload.cookies)
   }
 
   func clear(from storage: HTTPCookieStorage? = nil) {

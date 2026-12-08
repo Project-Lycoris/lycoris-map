@@ -1426,6 +1426,14 @@ struct Release120Tests {
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir.path)
     let loaded = await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en")
     #expect(loaded?.map(\.id) == [999])
+    // R13 P2 #3: Even across relaunch (brand-new OfflinePlaceCache instance on the same directory!),
+    // the persisted eviction tombstone STILL suppresses revoked marker 998!
+    let relaunchedCache = OfflinePlaceCache(directory: cacheDir)
+    let loadedAfterRelaunch = await relaunchedCache.loadFavorites(
+      origin: origin, owner: "owner-1", language: "en")
+    #expect(loadedAfterRelaunch?.map(\.id) == [999])
+    // Clean up persisted tombstone after test.
+    await relaunchedCache.clearPrivateData()
 
     // 2. Transition from .known("auth_token") to .liveOnly(["auth_token", "analytics_session"])
     //    writes jar + identification in a SINGLE Keychain item (never split-brain).
@@ -1500,6 +1508,107 @@ struct Release120Tests {
     vault.saveOwner("owner-B", matching: storage, now: now)
     #expect(vault.loadOwner(matching: storage, now: now) == nil)
     #expect(vault.hasValidWarmSession(matching: storage, owner: "owner-B", now: now))
+  }
+
+  // MARK: - R13 P2 #1 & #2: Unreadable Vault Fails Update & Failed Revocation Write Deletes Jar
+
+  @Test func unreadableVaultFailsNonAuthUpdateAndFailedRevocationWriteClearsPersistedJar() throws {
+    let host = "r13-vault-hardening-\(UUID().uuidString).example.invalid"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let failReads = Mutex<Bool>(false)
+    let failWrites = Mutex<Bool>(false)
+
+    let vault = SessionCookieVault(
+      origin: origin, service: service, installSentinelKey: sentinel,
+      writeKeychain: { query, attributes in
+        if failWrites.withLock({ $0 }) { return errSecIO }
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+          var item = query
+          item.merge(attributes) { _, new in new }
+          return SecItemAdd(item as CFDictionary, nil)
+        }
+        return status
+      },
+      readKeychain: { query in
+        if failReads.withLock({ $0 }) { return (errSecInteractionNotAllowed, nil) }
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &value)
+        return (status, value as? Data)
+      })
+    defer {
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+    }
+
+    let storage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    let authCookie = try #require(
+      HTTPCookie(properties: [
+        .name: "auth_token", .value: "short-auth", .domain: host, .path: "/",
+        .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(60),
+      ]))
+    let analyticsCookie = try #require(
+      HTTPCookie(properties: [
+        .name: "analytics_session", .value: "long-an", .domain: host, .path: "/",
+        .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(7200),
+      ]))
+    let prefsCookie = try #require(
+      HTTPCookie(properties: [
+        .name: "prefs", .value: "dark", .domain: host, .path: "/",
+        .secure: "TRUE", .expires: now.addingTimeInterval(3600),
+      ]))
+
+    try vault.applyAcceptedCookies(
+      [authCookie, analyticsCookie], into: storage,
+      sessionCookie: .liveOnly(["auth_token", "analytics_session"]), now: now)
+
+    // R13 P2 #1: Simulate Keychain read failure during an ordinary non-auth Set-Cookie update
+    // after auth_token expired -> update MUST fail (NOT overwrite .liveOnly with nil!).
+    failReads.withLock { $0 = true }
+    #expect(throws: SessionStorageFailure(status: errSecInteractionNotAllowed)) {
+      try vault.applyAcceptedCookies(
+        [prefsCookie], into: storage, sessionCookie: nil, now: now.addingTimeInterval(120))
+    }
+    // Once reads recover, the original 2-cookie .liveOnly requirement is intact -> rejected at +120s!
+    failReads.withLock { $0 = false }
+    #expect(
+      !vault.hasValidWarmSession(
+        matching: storage, owner: "owner-1", now: now.addingTimeInterval(120)))
+
+    // R13 P2 #2: Simulate Keychain write failure during applyRevocationsOnly -> Keychain jar
+    // MUST be deleted so relaunch cannot reinstall the revoked session cookie!
+    let rootSession = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "revokable-tok", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    let revokeSession = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(-10),
+      ]))
+    try vault.applyAcceptedCookies(
+      [rootSession], into: storage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-revoked", matching: storage, now: now)
+
+    failWrites.withLock { $0 = true }
+    vault.applyRevocationsOnly(from: [revokeSession], into: storage, now: now)
+    failWrites.withLock { $0 = false }
+
+    let relaunched = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: relaunched, now: now)
+    #expect((relaunched.cookies(for: origin) ?? []).isEmpty)
+    #expect(vault.loadOwner(matching: relaunched, now: now) == nil)
   }
 
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
