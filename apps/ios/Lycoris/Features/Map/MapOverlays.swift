@@ -3,9 +3,22 @@ import SwiftUI
 struct AccountPresentationScope: Equatable, Sendable {
   let owner: String
   let epoch: UUID
+  let privateViewGeneration: UInt64
 
-  func matches(owner currentOwner: String?, epoch currentEpoch: UUID) -> Bool {
-    owner == currentOwner && epoch == currentEpoch
+  init(owner: String, epoch: UUID, privateViewGeneration: UInt64 = 0) {
+    self.owner = owner
+    self.epoch = epoch
+    self.privateViewGeneration = privateViewGeneration
+  }
+
+  func matches(
+    owner currentOwner: String?,
+    epoch currentEpoch: UUID,
+    privateViewGeneration currentGeneration: UInt64 = 0
+  ) -> Bool {
+    owner == currentOwner
+      && epoch == currentEpoch
+      && privateViewGeneration == currentGeneration
   }
 }
 

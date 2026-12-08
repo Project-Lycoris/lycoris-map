@@ -40,7 +40,9 @@ final class AccountStore {
   /// triggers `expire()` and wipes that owner's private disk snapshot.
   @ObservationIgnored private var suspendedOfflineOwner: String?
   @ObservationIgnored private var hasSuspendedOfflineSession = false
-  @ObservationIgnored private var privateViewGeneration: UInt64 = 0
+  /// Observable generation bumped on every suspension or private-data invalidation so SwiftUI
+  /// views (e.g. open Share / Navigate sheets on `MapScreen`) dismiss immediately on suspension.
+  private(set) var privateViewGeneration: UInt64 = 0
   var currentPrivateViewGeneration: UInt64 { privateViewGeneration }
   private var libraryGeneration = UUID()
   private var detailGeneration = UUID()
@@ -87,6 +89,7 @@ final class AccountStore {
     guard language != value else { return }
     language = value
     if user != nil {
+      guard revalidateActiveSession() else { return }
       message = nil
       bookmarkTask?.cancel()
       bookmarkRevision = UUID()
@@ -191,6 +194,13 @@ final class AccountStore {
               // Keychain outage); immediately revoke read-only cache and wipe private disk data.
               expire()
               hasVerifiedIdentity = false
+            } else if let cache = offlineCache {
+              // Cold-start offline launch after cookie expired while terminated: wipe any leftover
+              // private disk snapshots and persist a clear watermark without touching `.liveOnly`
+              // online session cookies in Keychain.
+              enqueueCacheOp {
+                await cache.clearPrivateData()
+              }
             }
           case .temporarilyUnavailable:
             // Transient Keychain read failure: withhold in-memory private rows, close open detail,
@@ -648,7 +658,7 @@ final class AccountStore {
   }
 
   func toggleBookmark(_ id: Int64, marker: Marker? = nil) async {
-    guard id > 0, !isBusy, let owner = user?.publicId else { return }
+    guard id > 0, !isBusy, let owner = user?.publicId, revalidateActiveSession() else { return }
     let token = epoch
     let startSuspension = privateViewGeneration
     let startEvictionVersion = markerEvictionVersion(for: id)
@@ -724,7 +734,7 @@ final class AccountStore {
       let values = try await api.places(
         "api/markers/me/favorites/details", language: requestLanguage)
       guard matches(owner, token), revision == bookmarkRevision, language == requestLanguage,
-        !Task.isCancelled
+        !Task.isCancelled, revalidateActiveSession()
       else { return }
       let filtered = values.filter { (evictedMarkers[$0.id] ?? 0) <= startClock }
       if acceptBookmarks(filtered, revision: revision) {
@@ -766,6 +776,9 @@ final class AccountStore {
 
   private func readLibrary(generation: UUID) async {
     guard let owner = user?.publicId, generation == libraryGeneration else { return }
+    guard revalidateActiveSession(), matches(owner, epoch), generation == libraryGeneration else {
+      return
+    }
     let token = epoch
     let revision = bookmarkRevision
     let requestLanguage = language
@@ -783,7 +796,8 @@ final class AccountStore {
       let favoritesStartClock = evictionClock
       let values = try await api.places(
         "api/markers/me/favorites/details", language: requestLanguage)
-      guard matches(owner, token), generation == libraryGeneration, language == requestLanguage
+      guard matches(owner, token), generation == libraryGeneration, language == requestLanguage,
+        revalidateActiveSession()
       else { return }
       let filtered = values.filter { (evictedMarkers[$0.id] ?? 0) <= favoritesStartClock }
       if acceptBookmarks(filtered, revision: revision) {
@@ -792,12 +806,14 @@ final class AccountStore {
       bookmarkStatusLoading = false
       let createdStartClock = evictionClock
       let own = try await api.places("api/markers/me/created", language: requestLanguage)
-      guard matches(owner, token), generation == libraryGeneration, language == requestLanguage
+      guard matches(owner, token), generation == libraryGeneration, language == requestLanguage,
+        revalidateActiveSession()
       else { return }
       created = own.filter { (evictedMarkers[$0.id] ?? 0) <= createdStartClock }
       do {
         let fetched = try await api.submissions(language: requestLanguage)
-        guard matches(owner, token), generation == libraryGeneration, language == requestLanguage
+        guard matches(owner, token), generation == libraryGeneration, language == requestLanguage,
+          revalidateActiveSession()
         else { return }
         if let fetched {
           submissionsSupported = true
@@ -819,7 +835,8 @@ final class AccountStore {
       if user?.avatarUrl != nil {
         do {
           let bytes = try await api.send(AccountRequest(path: "api/me/avatar"))
-          guard matches(owner, token), generation == libraryGeneration else { return }
+          guard matches(owner, token), generation == libraryGeneration, revalidateActiveSession()
+          else { return }
           avatar = bytes
         } catch {
           guard matches(owner, token), generation == libraryGeneration else { return }
@@ -895,7 +912,7 @@ final class AccountStore {
 
   func select(_ marker: Marker) {
     closeDetail()
-    guard let owner = user?.publicId else { return }
+    guard let owner = user?.publicId, revalidateActiveSession() else { return }
     let token = epoch
     let generation = detailGeneration
     selectedMarker = marker
@@ -908,13 +925,16 @@ final class AccountStore {
         guard current.id == marker.id, current.point != nil else {
           throw PlaceFailure.invalidResponse
         }
-        guard matches(owner, token), generation == detailGeneration else { return }
+        guard matches(owner, token), generation == detailGeneration, revalidateActiveSession() else {
+          return
+        }
         selectedMarker = current
         detailState = .loaded
         if let url = PlacePresentation.imageURL(current.markImage, baseURL: api.baseURL) {
           do {
             let bytes = try await api.send(AccountRequest(path: String(url.path.dropFirst())))
-            guard matches(owner, token), generation == detailGeneration else { return }
+            guard matches(owner, token), generation == detailGeneration, revalidateActiveSession()
+            else { return }
             selectedPhoto = bytes
           } catch {
             guard matches(owner, token), generation == detailGeneration else { return }

@@ -2130,7 +2130,9 @@ struct Release120Tests {
     #expect(store.user?.publicId == "owner-A")
     #expect(!(liveStorage.cookies(for: origin) ?? []).isEmpty)
 
-    // Empty bookmarks + Keychain outage BEFORE catch block: closes open detail and withholds cache.
+    // Empty bookmarks + Keychain outage BEFORE catch block:
+    // 1) select() refuses to open a new private detail while Keychain is unreadable.
+    // 2) an already-open detail is closed and cache is withheld when loadLibrary() runs under outage.
     let freshMidStore = AccountStore(api: api, offlineCache: cache, initialLanguage: "en")
     R17SwitchAndTransientProtocol.configure(host: host, mode: .validMeAFavoritesOffline)
     await freshMidStore.restore()
@@ -2138,7 +2140,11 @@ struct Release120Tests {
     #expect(freshMidStore.user?.publicId == "owner-A")
     #expect(freshMidStore.bookmarks.isEmpty)
     freshMidStore.select(favMarker)
+    #expect(freshMidStore.selectedMarker == nil)
+    failReads.withLock { $0 = false }
+    freshMidStore.select(favMarker)
     #expect(freshMidStore.selectedMarker?.id == 1030)
+    failReads.withLock { $0 = true }
     await freshMidStore.loadLibrary()
     #expect(freshMidStore.selectedMarker == nil)
     #expect(freshMidStore.bookmarks.isEmpty)
@@ -2538,6 +2544,122 @@ struct Release120Tests {
     let loadedFresh = await recoveredCache.loadFavorites(
       origin: origin, owner: "owner-A", language: "en", isAuthorized: { true })
     #expect(loadedFresh?.map(\.id) == [1036])
+  }
+
+  // MARK: - R22 P2 #1–#3: Cold-Start Offline Expiry Wipe, Suspended Language Switch, & Share Scope Invalidation
+
+  @Test func coldStartOfflineExpiryWipesDiskLanguageSwitchRespectsSuspensionAndScopeInvalidatesShare()
+    async throws
+  {
+    let dir = tempDir("r22-three-p2s")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let host = "r22-p2-\(UUID().uuidString.lowercased()).example.test"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    let evictionKey = "com.lycoris.maps.offline-cache.evictions.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let failReads = Mutex<Bool>(false)
+    let vault = SessionCookieVault(
+      origin: origin, service: service, installSentinelKey: sentinel,
+      readKeychain: { query in
+        if failReads.withLock({ $0 }) { return (errSecInteractionNotAllowed, nil) }
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item as? Data)
+      })
+    defer {
+      failReads.withLock { $0 = false }
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+      UserDefaults.standard.removeObject(forKey: evictionKey)
+      R17SwitchAndTransientProtocol.clear(host: host)
+    }
+
+    let favA = makeMarker(id: 1037, title: "Private R22 Fav", isPublic: false, reviewStatus: "PENDING")
+    let favPayload = try JSONEncoder().encode([favA])
+
+    // 1. R22 P2 #1: Cookie expired while app was terminated, next launch is cold-start offline.
+    // Even with zero in-memory state (offlineCachedOwner == nil), restore() MUST wipe A's disk snapshot!
+    let cache = OfflinePlaceCache(directory: dir, evictionDefaultsKey: evictionKey)
+    let seedGen = await cache.currentPrivateGeneration()
+    await cache.saveFavorites(
+      [favA], origin: origin, owner: "owner-A", language: "en", generation: seedGen,
+      isAuthorized: { true })
+    let coldConfig = URLSessionConfiguration.ephemeral
+    coldConfig.protocolClasses = [R17SwitchAndTransientProtocol.self]
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .offline)
+    let coldAPI = AccountAPI(
+      baseURL: origin, session: URLSession(configuration: coldConfig), cookieVault: vault,
+      restoreFromVault: true)
+    let coldStore = AccountStore(api: coldAPI, offlineCache: cache, initialLanguage: "en")
+    await coldStore.restore()
+    await coldStore.flushPendingCacheOperations()
+    let leftoverAfterColdOfflineExpiry = await cache.loadFavorites(
+      origin: origin, owner: "owner-A", language: "en", isAuthorized: { true })
+    #expect(leftoverAfterColdOfflineExpiry == nil)
+
+    // 2. R22 P2 #2 & #3: Signed-in user hits transient Keychain outage ->
+    //    - privateViewGeneration bumps so AccountPresentationScope invalidates open Share/Navigate sheets
+    //    - changing language (or calling loadLibrary / select) while suspended MUST NOT repopulate rows!
+    let activeConfig = URLSessionConfiguration.ephemeral
+    activeConfig.protocolClasses = [R17SwitchAndTransientProtocol.self]
+    let storage = try #require(activeConfig.httpCookieStorage)
+    let cookieA = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "tok-A", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    try vault.applyAcceptedCookies(
+      [cookieA], into: storage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-A", matching: storage, now: now)
+
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .validMeA, favoritesData: favPayload)
+    let activeAPI = AccountAPI(
+      baseURL: origin, session: URLSession(configuration: activeConfig), cookieVault: vault)
+    let activeStore = AccountStore(api: activeAPI, offlineCache: cache, initialLanguage: "en")
+    await activeStore.restore()
+    await activeStore.loadLibrary()
+    #expect(activeStore.user?.publicId == "owner-A")
+    #expect(activeStore.bookmarks.map(\.id) == [1037])
+
+    // Capture Share / Navigate presentation scope while private view is active.
+    let genBefore = activeStore.privateViewGeneration
+    let shareScope = AccountPresentationScope(
+      owner: "owner-A", epoch: activeStore.epoch, privateViewGeneration: genBefore)
+    #expect(
+      shareScope.matches(
+        owner: activeStore.user?.publicId, epoch: activeStore.epoch,
+        privateViewGeneration: activeStore.privateViewGeneration))
+
+    // Keychain becomes unreadable -> suspension bumps observable privateViewGeneration,
+    // invalidating Share/Navigate scope even while user & epoch survive!
+    failReads.withLock { $0 = true }
+    #expect(!activeStore.revalidateActiveSession())
+    #expect(activeStore.bookmarks.isEmpty)
+    #expect(activeStore.privateViewGeneration != genBefore)
+    #expect(
+      !shareScope.matches(
+        owner: activeStore.user?.publicId, epoch: activeStore.epoch,
+        privateViewGeneration: activeStore.privateViewGeneration))
+
+    // Changing language while Keychain is STILL unreadable MUST NOT repopulate suspended library!
+    activeStore.updateLanguage("zh")
+    await activeStore.loadLibrary()
+    activeStore.select(favA)
+    try await Task.sleep(for: .milliseconds(40))
+    #expect(activeStore.bookmarks.isEmpty)
+    #expect(activeStore.selectedMarker == nil)
+    #expect(activeStore.user?.publicId == "owner-A")
+
+    // Once Keychain recovers, library reloads normally without re-login.
+    failReads.withLock { $0 = false }
+    await activeStore.loadLibrary()
+    #expect(activeStore.bookmarks.map(\.id) == [1037])
   }
 
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry

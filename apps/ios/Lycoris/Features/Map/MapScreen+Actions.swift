@@ -55,7 +55,8 @@ extension MapScreen {
     guard account.selectedMarker != nil else { return nil }
     guard let owner = account.user?.publicId ?? account.selectedOfflineOwner, !owner.isEmpty
     else { return nil }
-    return AccountPresentationScope(owner: owner, epoch: account.epoch)
+    return AccountPresentationScope(
+      owner: owner, epoch: account.epoch, privateViewGeneration: account.privateViewGeneration)
   }
 
   func dismissModalForTransition() {
@@ -69,13 +70,16 @@ extension MapScreen {
   func invalidatePrivatePresentations() {
     let currentOwner = account.user?.publicId ?? account.selectedOfflineOwner
     let currentEpoch = account.epoch
+    let currentGeneration = account.privateViewGeneration
     if let navScope = pendingNavigation?.scope,
-      !navScope.matches(owner: currentOwner, epoch: currentEpoch)
+      !navScope.matches(
+        owner: currentOwner, epoch: currentEpoch, privateViewGeneration: currentGeneration)
     {
       pendingNavigation = nil
     }
     if case .share(_, let shareScope) = modal, let shareScope,
-      !shareScope.matches(owner: currentOwner, epoch: currentEpoch)
+      !shareScope.matches(
+        owner: currentOwner, epoch: currentEpoch, privateViewGeneration: currentGeneration)
     {
       dismissModalForTransition()
     }
@@ -293,7 +297,10 @@ extension MapScreen {
         return
       }
       let currentOwner = account.user?.publicId ?? account.selectedOfflineOwner
-      guard scope.matches(owner: currentOwner, epoch: account.epoch) else {
+      guard scope.matches(
+        owner: currentOwner, epoch: account.epoch,
+        privateViewGeneration: account.privateViewGeneration)
+      else {
         invalidatePrivatePresentations()
         return
       }

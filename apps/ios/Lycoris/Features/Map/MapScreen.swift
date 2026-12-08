@@ -606,6 +606,15 @@ struct MapScreen: View {
           contribution.synchronize()
         }
       }
+      .onChange(of: account.privateViewGeneration) { _, _ in
+        invalidatePrivatePresentations()
+        if let pending = queuedLink, pending.ownerPublicId != nil {
+          queuedLink = nil
+        }
+        if case .link(let active) = modal, active.ownerPublicId != nil {
+          dismissModalForTransition()
+        }
+      }
       .onChange(of: account.epoch) { _, _ in
         contribution.synchronize()
         invalidatePrivatePresentations()
