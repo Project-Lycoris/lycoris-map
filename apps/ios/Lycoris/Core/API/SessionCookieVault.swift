@@ -25,7 +25,6 @@ struct SessionCookieVault: Sendable {
   let installSentinelKey: String
   private let writeKeychain: KeychainWriter
   static let defaultSessionCookieName = "LYCORIS_SESSION"
-  private static let liveOnlyPrefix = "__LYCORIS_LIVE_ONLY__:"
   static let defaultService = "com.lycoris.maps.session-cookies"
   static let defaultInstallSentinelKey = "com.lycoris.maps.session-cookies.installed"
   private static let vaultLock = Mutex<Void>(())
@@ -131,29 +130,23 @@ struct SessionCookieVault: Sendable {
   }
 
   private func restoreSnapshot(into storage: HTTPCookieStorage, now: Date = Date()) {
-    var query = key
-    query[kSecReturnData as String] = true
-    query[kSecMatchLimit as String] = kSecMatchLimitOne
-    var value: CFTypeRef?
-    let readStatus = SecItemCopyMatching(query as CFDictionary, &value)
-    guard readStatus == errSecSuccess,
-      let data = value as? Data,
-      let allStored = try? Self.decodeRecords(data),
-      let cookies = try? Self.decode(data, now: now)
-    else { return }
+    guard let payload = loadStoredPayload() else { return }
+    let cookies = Self.cookies(from: payload.cookies, now: now)
     // The snapshot also records an empty jar after logout, overriding any stale cookies.
     for cookie in matchingCookies(in: storage) { storage.deleteCookie(cookie) }
     for cookie in cookies {
       storage.setCookie(cookie)
     }
-    // Migrate pre-1.2.0 upgraded Keychain snapshots safely:
+    // Migrate pre-1.2.0 upgraded Keychain snapshots safely in a single atomic vault payload:
     // - If `LYCORIS_SESSION` existed in the snapshot (live OR expired), bind `.known("LYCORIS_SESSION")`.
     // - Otherwise, NEVER promote an unverified non-default cookie to offline proof; bind `.liveOnly`
     //   for the live persistent HttpOnly names so upgraded custom-cookie online sessions survive
     //   without ever allowing an analytics cookie to unlock offline favorites.
-    if storedIdentification() == nil, !allStored.isEmpty {
-      if allStored.contains(where: { $0.httpOnly && $0.name == Self.defaultSessionCookieName }) {
-        persistIdentification(.known(Self.defaultSessionCookieName))
+    if payload.identification == nil, !payload.cookies.isEmpty {
+      let migrated: SessionCookieIdentification
+      if payload.cookies.contains(where: { $0.httpOnly && $0.name == Self.defaultSessionCookieName })
+      {
+        migrated = .known(Self.defaultSessionCookieName)
         if !Self.hasValidSessionCookie(
           in: cookies, sessionCookieName: Self.defaultSessionCookieName, now: now)
         {
@@ -164,9 +157,17 @@ struct SessionCookieVault: Sendable {
           cookies.filter {
             $0.isHTTPOnly && !$0.isSessionOnly && ($0.expiresDate ?? .distantPast) > now
           }.map(\.name))
-        if !liveHttpOnlyNames.isEmpty {
-          persistIdentification(.liveOnly(liveHttpOnlyNames))
-        }
+        migrated = .liveOnly(liveHttpOnlyNames)
+        SecItemDelete(ownerKey as CFDictionary)
+      }
+      if let encoded = try? JSONEncoder().encode(
+        StoredVaultPayload(cookies: payload.cookies, identification: StoredIdentification(migrated)))
+      {
+        let attributes: [String: Any] = [
+          kSecValueData as String: encoded,
+          kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        _ = writeKeychain(key, attributes)
       }
     }
   }
@@ -238,12 +239,16 @@ struct SessionCookieVault: Sendable {
       }
       guard removedAny else { return }
       let remaining = storage.cookies(for: cookieURL) ?? []
-      if let data = try? Self.encode(remaining, now: now) {
+      let priorId = loadStoredPayload()?.identification
+      if let data = try? JSONEncoder().encode(
+        StoredVaultPayload(
+          cookies: Self.makeRecords(remaining, now: now), identification: priorId))
+      {
         let attributes: [String: Any] = [
           kSecValueData as String: data,
           kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
+        _ = writeKeychain(key, attributes)
       }
       switch activeIdentification() {
       case .known(let expectedName):
@@ -264,17 +269,23 @@ struct SessionCookieVault: Sendable {
     now: Date = Date()
   ) throws {
     let cookies = storage.cookies(for: cookieURL) ?? []
-    let data = try Self.encode(cookies, now: now)
+    let effectiveId: StoredIdentification? =
+      sessionCookie.map(StoredIdentification.init) ?? loadStoredPayload()?.identification
+    // Persist the cookie jar AND its identification atomically in a single Keychain item
+    // so a failed Keychain write can never leave an updated jar paired with stale metadata.
+    let payload = StoredVaultPayload(
+      cookies: Self.makeRecords(cookies, now: now),
+      identification: effectiveId)
+    let data = try JSONEncoder().encode(payload)
     let attributes: [String: Any] = [
       kSecValueData as String: data,
       kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
     ]
     let status = writeKeychain(key, attributes)
     guard status == errSecSuccess else { throw SessionStorageFailure(status: status) }
-    if let sessionCookie {
+    if sessionCookie != nil {
       // A fresh login/register replacing the session cookie must never inherit a prior owner binding.
       SecItemDelete(ownerKey as CFDictionary)
-      persistIdentification(sessionCookie)
     }
     switch activeIdentification() {
     case .known(let expectedName):
@@ -369,37 +380,31 @@ struct SessionCookieVault: Sendable {
     }
   }
 
-  private func persistIdentification(_ identification: SessionCookieIdentification) {
-    switch identification {
-    case .known(let name) where !name.isEmpty:
-      storeKeychainString(name, for: sessionCookieNameKey)
-    case .liveOnly(let names):
-      let encoded =
-        (try? JSONEncoder().encode(names.sorted())).flatMap { String(data: $0, encoding: .utf8) }
-        ?? "[]"
-      storeKeychainString("\(Self.liveOnlyPrefix)\(encoded)", for: sessionCookieNameKey)
-      SecItemDelete(ownerKey as CFDictionary)
-    default:
-      break
-    }
-  }
-
-  private func storedIdentification() -> SessionCookieIdentification? {
-    guard let stored = loadKeychainString(for: sessionCookieNameKey), !stored.isEmpty else {
-      return nil
-    }
-    if stored.hasPrefix(Self.liveOnlyPrefix) {
-      let raw = String(stored.dropFirst(Self.liveOnlyPrefix.count))
-      let names =
-        (raw.data(using: .utf8).flatMap { try? JSONDecoder().decode([String].self, from: $0) })
-        ?? []
-      return .liveOnly(Set(names))
-    }
-    return .known(stored)
+  private func loadStoredPayload() -> StoredVaultPayload? {
+    var query = key
+    query[kSecReturnData as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    var value: CFTypeRef?
+    guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
+      let data = value as? Data
+    else { return nil }
+    return try? Self.decodePayload(data)
   }
 
   private func activeIdentification() -> SessionCookieIdentification {
-    storedIdentification() ?? .known(Self.defaultSessionCookieName)
+    guard let payload = loadStoredPayload() else {
+      return .liveOnly([])
+    }
+    if let stored = payload.identification?.identification {
+      return stored
+    }
+    // Unmigrated pre-1.2.0 payload (no identification persisted yet).
+    if payload.cookies.contains(where: { $0.httpOnly && $0.name == Self.defaultSessionCookieName })
+    {
+      return .known(Self.defaultSessionCookieName)
+    }
+    let httpOnlyNames = Set(payload.cookies.filter(\.httpOnly).map(\.name))
+    return .liveOnly(httpOnlyNames)
   }
 
   func clear(from storage: HTTPCookieStorage? = nil) {
@@ -414,31 +419,6 @@ struct SessionCookieVault: Sendable {
       SecItemDelete(ownerKey as CFDictionary)
       SecItemDelete(sessionCookieNameKey as CFDictionary)
     }
-  }
-
-  private func storeKeychainString(_ value: String, for itemKey: [String: Any]) {
-    guard let data = value.data(using: .utf8) else { return }
-    let attributes: [String: Any] = [
-      kSecValueData as String: data,
-      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-    ]
-    let status = SecItemUpdate(itemKey as CFDictionary, attributes as CFDictionary)
-    if status == errSecItemNotFound {
-      var item = itemKey
-      item.merge(attributes) { _, new in new }
-      SecItemAdd(item as CFDictionary, nil)
-    }
-  }
-
-  private func loadKeychainString(for itemKey: [String: Any]) -> String? {
-    var query = itemKey
-    query[kSecReturnData as String] = true
-    query[kSecMatchLimit as String] = kSecMatchLimitOne
-    var value: CFTypeRef?
-    guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
-      let data = value as? Data
-    else { return nil }
-    return String(data: data, encoding: .utf8)
   }
 
   private func loadBoundOwner() -> BoundOwnerRecord? {
@@ -480,25 +460,32 @@ struct SessionCookieVault: Sendable {
     validSessionCookie(in: cookies, sessionCookieName: sessionCookieName, now: now) != nil
   }
 
+  private static func makeRecords(_ cookies: [HTTPCookie], now: Date) -> [StoredCookie] {
+    cookies.compactMap { cookie -> StoredCookie? in
+      guard let expires = cookie.expiresDate, expires > now, !cookie.isSessionOnly else {
+        return nil
+      }
+      return StoredCookie(
+        name: cookie.name, value: cookie.value, domain: cookie.domain,
+        path: cookie.path, secure: cookie.isSecure, httpOnly: cookie.isHTTPOnly,
+        expires: expires, ports: cookie.portList?.map(\.intValue))
+    }
+  }
+
   static func encode(_ cookies: [HTTPCookie], now: Date = Date()) throws -> Data {
-    try JSONEncoder().encode(
-      cookies.compactMap { cookie -> StoredCookie? in
-        guard let expires = cookie.expiresDate, expires > now, !cookie.isSessionOnly else {
-          return nil
-        }
-        return StoredCookie(
-          name: cookie.name, value: cookie.value, domain: cookie.domain,
-          path: cookie.path, secure: cookie.isSecure, httpOnly: cookie.isHTTPOnly,
-          expires: expires, ports: cookie.portList?.map(\.intValue))
-      })
+    try JSONEncoder().encode(makeRecords(cookies, now: now))
   }
 
-  private static func decodeRecords(_ data: Data) throws -> [StoredCookie] {
-    try JSONDecoder().decode([StoredCookie].self, from: data)
+  private static func decodePayload(_ data: Data) throws -> StoredVaultPayload {
+    if let payload = try? JSONDecoder().decode(StoredVaultPayload.self, from: data) {
+      return payload
+    }
+    let legacy = try JSONDecoder().decode([StoredCookie].self, from: data)
+    return StoredVaultPayload(cookies: legacy, identification: nil)
   }
 
-  static func decode(_ data: Data, now: Date = Date()) throws -> [HTTPCookie] {
-    try decodeRecords(data).compactMap { record in
+  private static func cookies(from records: [StoredCookie], now: Date) -> [HTTPCookie] {
+    records.compactMap { record in
       guard record.expires > now else { return nil }
       var properties: [HTTPCookiePropertyKey: Any] = [
         .name: record.name, .value: record.value, .domain: record.domain,
@@ -513,6 +500,10 @@ struct SessionCookieVault: Sendable {
       return HTTPCookie(properties: properties)
     }
   }
+
+  static func decode(_ data: Data, now: Date = Date()) throws -> [HTTPCookie] {
+    cookies(from: try decodePayload(data).cookies, now: now)
+  }
 }
 
 struct SessionStorageFailure: Error, Equatable { let status: OSStatus }
@@ -520,6 +511,31 @@ struct SessionStorageFailure: Error, Equatable { let status: OSStatus }
 private struct BoundOwnerRecord: Codable {
   let publicId: String
   let sessionCookieDigest: String
+}
+
+private struct StoredVaultPayload: Codable {
+  let cookies: [StoredCookie]
+  let identification: StoredIdentification?
+}
+
+private enum StoredIdentification: Codable, Equatable {
+  case known(String)
+  case liveOnly([String])
+
+  init(_ value: SessionCookieIdentification) {
+    switch value {
+    case .known(let name): self = .known(name)
+    case .liveOnly(let names): self = .liveOnly(names.sorted())
+    }
+  }
+
+  var identification: SessionCookieIdentification? {
+    switch self {
+    case .known(let name) where !name.isEmpty: return .known(name)
+    case .liveOnly(let names): return .liveOnly(Set(names))
+    default: return nil
+    }
+  }
 }
 
 private struct StoredCookie: Codable {

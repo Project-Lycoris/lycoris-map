@@ -1385,6 +1385,123 @@ struct Release120Tests {
     #expect(await cache2.loadFavorites(origin: origin, owner: "owner-1", language: "en") == nil)
   }
 
+  // MARK: - R12 P2s: Traversal-Denied Cleanup Preserves Filter & Atomic Jar+Identification Commit
+
+  @Test func traversalDeniedCleanupRetainsEvictionFilterAndKnownToLiveOnlyCommitsAtomically()
+    async throws
+  {
+    // 1. Parent directory denying traversal (chmod 000) causes fileExists == false AND
+    //    contentsOfDirectory to fail with EACCES -> clearPrivateData MUST retain privateEvictedIDs!
+    let parentDir = tempDir("r12-parent-noperm")
+    let cacheDir = parentDir.appendingPathComponent("cache", isDirectory: true)
+    defer {
+      try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir.path)
+      try? FileManager.default.removeItem(at: parentDir)
+    }
+    let origin = URL(string: "https://traversal-cleanup.example.test")!
+    let favA = makeMarker(id: 998, title: "Revoked Private", isPublic: false, reviewStatus: "PENDING")
+    let favB = makeMarker(id: 999, title: "Kept Private", isPublic: false, reviewStatus: "PENDING")
+    let blockDelete = Mutex<Bool>(false)
+    let cache = OfflinePlaceCache(
+      directory: cacheDir,
+      writeData: { data, url, options in
+        if blockDelete.withLock({ $0 }) { throw CocoaError(.fileWriteOutOfSpace) }
+        try data.write(to: url, options: options)
+      },
+      removeFile: { url in
+        if blockDelete.withLock({ $0 }) { throw CocoaError(.fileWriteNoPermission) }
+        try FileManager.default.removeItem(at: url)
+      })
+    let gen = await cache.currentPrivateGeneration()
+    await cache.saveFavorites(
+      [favA, favB], origin: origin, owner: "owner-1", language: "en", generation: gen)
+
+    blockDelete.withLock { $0 = true }
+    await cache.removeFavorite(id: 998, origin: origin, owner: "owner-1")
+    // Deny traversal on parent directory so fileExists(atPath: cacheDir.path) returns false!
+    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: parentDir.path)
+    await cache.clearPrivateData()
+    await cache.clearPrivateData(exceptOwner: "other-owner", origin: origin)
+    // Restore traversal permission -> surviving file MUST STILL suppress revoked marker 998!
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir.path)
+    let loaded = await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en")
+    #expect(loaded?.map(\.id) == [999])
+
+    // 2. Transition from .known("auth_token") to .liveOnly(["auth_token", "analytics_session"])
+    //    writes jar + identification in a SINGLE Keychain item (never split-brain).
+    let host = "atomic-id-\(UUID().uuidString).example.invalid"
+    let vaultOrigin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let writeCount = Mutex<Int>(0)
+    let failNextWrite = Mutex<Bool>(false)
+    let vault = SessionCookieVault(
+      origin: vaultOrigin, service: service, installSentinelKey: sentinel,
+      writeKeychain: { query, attributes in
+        writeCount.withLock { $0 += 1 }
+        if failNextWrite.withLock({ $0 }) { return errSecIO }
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+          var item = query
+          item.merge(attributes) { _, new in new }
+          return SecItemAdd(item as CFDictionary, nil)
+        }
+        return status
+      })
+    defer {
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+    }
+
+    let storage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    let authA = try #require(
+      HTTPCookie(properties: [
+        .name: "auth_token", .value: "tok-a", .domain: host, .path: "/",
+        .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    let authB = try #require(
+      HTTPCookie(properties: [
+        .name: "auth_token", .value: "tok-b", .domain: host, .path: "/",
+        .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    let analytics = try #require(
+      HTTPCookie(properties: [
+        .name: "analytics_session", .value: "an-b", .domain: host, .path: "/",
+        .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(7200),
+      ]))
+
+    try vault.applyAcceptedCookies(
+      [authA], into: storage, sessionCookie: .known("auth_token"), now: now)
+    vault.saveOwner("owner-A", matching: storage, now: now)
+
+    // Failing the single atomic write during transition to .liveOnly rolls back cleanly to authA.
+    failNextWrite.withLock { $0 = true }
+    #expect(throws: SessionStorageFailure(status: errSecIO)) {
+      try vault.applyAcceptedCookies(
+        [authB, analytics], into: storage,
+        sessionCookie: .liveOnly(["auth_token", "analytics_session"]), now: now)
+    }
+    #expect(vault.loadOwner(matching: storage, now: now) == "owner-A")
+
+    // Succeeding the single atomic write commits BOTH cookies AND .liveOnly in 1 Keychain write,
+    // so saveOwner cannot bind the new cookies for offline access!
+    failNextWrite.withLock { $0 = false }
+    writeCount.withLock { $0 = 0 }
+    try vault.applyAcceptedCookies(
+      [authB, analytics], into: storage,
+      sessionCookie: .liveOnly(["auth_token", "analytics_session"]), now: now)
+    #expect(writeCount.withLock { $0 } == 1)
+    vault.saveOwner("owner-B", matching: storage, now: now)
+    #expect(vault.loadOwner(matching: storage, now: now) == nil)
+    #expect(vault.hasValidWarmSession(matching: storage, owner: "owner-B", now: now))
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()

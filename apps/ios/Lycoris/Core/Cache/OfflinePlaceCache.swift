@@ -228,16 +228,19 @@ actor OfflinePlaceCache {
   }
 
   /// Immediately invalidates any in-flight private writes and removes every private cache file.
-  /// Retains in-memory eviction IDs if enumeration or any file deletion fails.
+  /// Retains in-memory eviction IDs unless directory enumeration confirms absence or every file deletes.
   func clearPrivateData() {
     privateGeneration = UUID()
-    if !FileManager.default.fileExists(atPath: directory.path) {
-      privateEvictedIDs.removeAll()
+    let files: [URL]
+    do {
+      files = try FileManager.default.contentsOfDirectory(
+        at: directory, includingPropertiesForKeys: nil)
+    } catch {
+      if Self.isConfirmedMissingDirectory(error) {
+        privateEvictedIDs.removeAll()
+      }
       return
     }
-    guard let files = try? FileManager.default.contentsOfDirectory(
-      at: directory, includingPropertiesForKeys: nil)
-    else { return }
     var allRemoved = true
     for file in files where file.lastPathComponent.hasPrefix("favorites_") {
       if !deleteSnapshot(at: file) {
@@ -251,7 +254,7 @@ actor OfflinePlaceCache {
 
   /// Prunes private cache files belonging to any other owner or origin while preserving
   /// `owner`'s cached favorites on cold-start session restoration.
-  /// Retains non-preserved eviction IDs if enumeration or deletion fails.
+  /// Retains non-preserved eviction IDs unless absence is confirmed or every target file deletes.
   func clearPrivateData(exceptOwner owner: String, origin: URL?) {
     privateGeneration = UUID()
     let keepOwnerKey: String? = origin.flatMap {
@@ -262,17 +265,20 @@ actor OfflinePlaceCache {
       guard !owner.isEmpty else { return nil }
       return "favorites_\(Self.hashKey($0.absoluteString))_\(Self.hashKey(owner))_"
     }
-    if !FileManager.default.fileExists(atPath: directory.path) {
-      if let keepOwnerKey {
-        privateEvictedIDs = privateEvictedIDs.filter { $0.key == keepOwnerKey }
-      } else {
-        privateEvictedIDs.removeAll()
+    let files: [URL]
+    do {
+      files = try FileManager.default.contentsOfDirectory(
+        at: directory, includingPropertiesForKeys: nil)
+    } catch {
+      if Self.isConfirmedMissingDirectory(error) {
+        if let keepOwnerKey {
+          privateEvictedIDs = privateEvictedIDs.filter { $0.key == keepOwnerKey }
+        } else {
+          privateEvictedIDs.removeAll()
+        }
       }
       return
     }
-    guard let files = try? FileManager.default.contentsOfDirectory(
-      at: directory, includingPropertiesForKeys: nil)
-    else { return }
     var allRemoved = true
     for file in files where file.lastPathComponent.hasPrefix("favorites_") {
       if let keepPrefix, file.lastPathComponent.hasPrefix(keepPrefix) { continue }
@@ -309,6 +315,20 @@ actor OfflinePlaceCache {
     let lang = Self.safeToken(language)
     return directory.appendingPathComponent(
       "favorites_\(Self.hashKey(origin.absoluteString))_\(Self.hashKey(owner))_\(lang).json")
+  }
+
+  private static func isConfirmedMissingDirectory(_ error: any Error) -> Bool {
+    let nsError = error as NSError
+    if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+      return true
+    }
+    if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+      return true
+    }
+    if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+      return isConfirmedMissingDirectory(underlying)
+    }
+    return false
   }
 
   @discardableResult
