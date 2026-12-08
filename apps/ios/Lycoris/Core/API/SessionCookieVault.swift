@@ -161,11 +161,8 @@ struct SessionCookieVault: Sendable {
 
   private func flushPendingWipe() -> Bool {
     guard UserDefaults.standard.bool(forKey: pendingWipeKey) else { return true }
-    let s1 = deleteKeychain(key)
-    let s2 = deleteKeychain(ownerKey)
-    let ok1 = (s1 == errSecSuccess || s1 == errSecItemNotFound)
-    let ok2 = (s2 == errSecSuccess || s2 == errSecItemNotFound)
-    if ok1 && ok2 {
+    let status = deleteKeychain(key)
+    if status == errSecSuccess || status == errSecItemNotFound {
       UserDefaults.standard.removeObject(forKey: pendingWipeKey)
       return true
     }
@@ -175,13 +172,6 @@ struct SessionCookieVault: Sendable {
   private func schedulePendingWipe() {
     UserDefaults.standard.set(true, forKey: pendingWipeKey)
     _ = flushPendingWipe()
-  }
-
-  private func deleteOwnerOrScheduleWipe() {
-    let status = deleteKeychain(ownerKey)
-    if status != errSecSuccess && status != errSecItemNotFound {
-      schedulePendingWipe()
-    }
   }
 
   private func restoreSnapshot(into storage: HTTPCookieStorage, now: Date = Date()) {
@@ -208,21 +198,18 @@ struct SessionCookieVault: Sendable {
       if payload.cookies.contains(where: { $0.httpOnly && $0.name == Self.defaultSessionCookieName })
       {
         migrated = .known(Self.defaultSessionCookieName)
-        if !Self.hasValidSessionCookie(
-          in: cookies, sessionCookieName: Self.defaultSessionCookieName, now: now)
-        {
-          deleteOwnerOrScheduleWipe()
-        }
       } else {
         let liveHttpOnlyNames = Set(
           cookies.filter {
             $0.isHTTPOnly && !$0.isSessionOnly && ($0.expiresDate ?? .distantPast) > now
           }.map(\.name))
         migrated = .liveOnly(liveHttpOnlyNames)
-        deleteOwnerOrScheduleWipe()
       }
       if let encoded = try? JSONEncoder().encode(
-        StoredVaultPayload(cookies: payload.cookies, identification: StoredIdentification(migrated)))
+        StoredVaultPayload(
+          cookies: payload.cookies,
+          identification: StoredIdentification(migrated),
+          boundOwner: nil))
       {
         let attributes: [String: Any] = [
           kSecValueData as String: encoded,
@@ -334,9 +321,16 @@ struct SessionCookieVault: Sendable {
       }
       let removedFromVault = filteredStored.count != priorPayload.cookies.count
       guard removedFromStorage || removedFromVault else { return }
+      let remaining = Self.cookies(from: filteredStored, now: now)
+      let resolvedId = Self.resolvedIdentification(from: priorPayload)
+      let retainedOwner = Self.validatedBoundOwner(
+        priorPayload.boundOwner, identification: resolvedId, cookies: remaining, now: now)
       var persisted = false
       if let data = try? JSONEncoder().encode(
-        StoredVaultPayload(cookies: filteredStored, identification: priorPayload.identification))
+        StoredVaultPayload(
+          cookies: filteredStored,
+          identification: priorPayload.identification,
+          boundOwner: retainedOwner))
       {
         let attributes: [String: Any] = [
           kSecValueData as String: data,
@@ -347,18 +341,6 @@ struct SessionCookieVault: Sendable {
       if !persisted {
         // Never leave the revoked cookie persisted in Keychain across relaunch.
         schedulePendingWipe()
-        return
-      }
-      let remaining = Self.cookies(from: filteredStored, now: now)
-      switch activeIdentification() {
-      case .known(let expectedName):
-        if !Self.hasValidSessionCookie(
-          in: remaining, sessionCookieName: expectedName, now: now)
-        {
-          deleteOwnerOrScheduleWipe()
-        }
-      case .liveOnly:
-        deleteOwnerOrScheduleWipe()
       }
     }
   }
@@ -368,6 +350,21 @@ struct SessionCookieVault: Sendable {
     sessionCookie: SessionCookieIdentification? = nil,
     now: Date = Date()
   ) throws {
+    // If an earlier startup reinstall wipe failed transiently and Keychain has now recovered,
+    // complete the service-wide wipe BEFORE persisting new credentials so the next launch
+    // does not erase this newly authenticated session.
+    if !UserDefaults.standard.bool(forKey: installSentinelKey) {
+      let serviceQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: service,
+      ]
+      let wipeStatus = deleteKeychain(serviceQuery)
+      guard wipeStatus == errSecSuccess || wipeStatus == errSecItemNotFound else {
+        throw SessionStorageFailure(status: wipeStatus)
+      }
+      UserDefaults.standard.set(true, forKey: installSentinelKey)
+      UserDefaults.standard.removeObject(forKey: pendingWipeKey)
+    }
     if sessionCookie == nil, UserDefaults.standard.bool(forKey: pendingWipeKey) {
       guard flushPendingWipe() else {
         throw SessionStorageFailure(status: errSecIO)
@@ -375,8 +372,12 @@ struct SessionCookieVault: Sendable {
     }
     let cookies = storage.cookies(for: cookieURL) ?? []
     let effectiveId: StoredIdentification?
+    let effectiveOwner: BoundOwnerRecord?
     if let sessionCookie {
+      // Fresh login/register atomically replaces cookies, identification, and clears any prior
+      // owner binding in a single Keychain item write (zero multi-item split-brain).
       effectiveId = StoredIdentification(sessionCookie)
+      effectiveOwner = nil
     } else {
       switch readStoredPayload() {
       case .found(let prior):
@@ -387,19 +388,23 @@ struct SessionCookieVault: Sendable {
         } else {
           effectiveId = nil
         }
+        let resolvedId = effectiveId?.identification ?? Self.inferLegacyIdentification(from: prior.cookies)
+        effectiveOwner = Self.validatedBoundOwner(
+          prior.boundOwner, identification: resolvedId, cookies: cookies, now: now)
       case .notFound:
         effectiveId = nil
+        effectiveOwner = nil
       case .unreadable(let status):
         // Never overwrite an unreadable vault payload with nil identification (which would
         // weaken a .liveOnly multi-cookie requirement to surviving cookies).
         throw SessionStorageFailure(status: status)
       }
     }
-    // Persist the cookie jar AND its identification atomically in a single Keychain item
-    // so a failed Keychain write can never leave an updated jar paired with stale metadata.
+    // Persist the cookie jar, identification, and bound owner atomically in ONE Keychain item.
     let payload = StoredVaultPayload(
       cookies: Self.makeRecords(cookies, now: now),
-      identification: effectiveId)
+      identification: effectiveId,
+      boundOwner: effectiveOwner)
     let data = try JSONEncoder().encode(payload)
     let attributes: [String: Any] = [
       kSecValueData as String: data,
@@ -410,16 +415,6 @@ struct SessionCookieVault: Sendable {
     // A fresh accepted login/register cleanly replaces any prior revoked jar.
     if sessionCookie != nil {
       UserDefaults.standard.removeObject(forKey: pendingWipeKey)
-      // A fresh login/register replacing the session cookie must never inherit a prior owner binding.
-      _ = deleteKeychain(ownerKey)
-    }
-    switch activeIdentification() {
-    case .known(let expectedName):
-      if !Self.hasValidSessionCookie(in: cookies, sessionCookieName: expectedName, now: now) {
-        deleteOwnerOrScheduleWipe()
-      }
-    case .liveOnly:
-      deleteOwnerOrScheduleWipe()
     }
   }
 
@@ -443,26 +438,36 @@ struct SessionCookieVault: Sendable {
     let trimmed = publicId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
     Self.vaultLock.withLock { _ in
-      // Cryptographically bind the offline owner to the exact live session cookie value so
-      // even a mid-switch crash or failed Keychain delete can never pair cookie B with owner A.
+      // Cryptographically bind the offline owner to the exact live session cookie value inside
+      // the single atomic vault payload so cookie, identification, and owner never diverge.
       guard !UserDefaults.standard.bool(forKey: pendingWipeKey),
-        case .known(let expectedName) = activeIdentification(),
         let storage,
+        case .found(let prior) = readStoredPayload()
+      else { return }
+      let resolvedId = Self.resolvedIdentification(from: prior)
+      let boundOwner: BoundOwnerRecord?
+      if case .known(let expectedName) = resolvedId,
         let cookie = Self.validSessionCookie(
           in: storage.cookies(for: cookieURL) ?? [],
           sessionCookieName: expectedName,
-          now: now),
-        let data = try? JSONEncoder().encode(
-          BoundOwnerRecord(publicId: trimmed, sessionCookieDigest: Self.cookieDigest(cookie)))
-      else {
-        SecItemDelete(ownerKey as CFDictionary)
-        return
+          now: now)
+      {
+        boundOwner = BoundOwnerRecord(
+          publicId: trimmed, sessionCookieDigest: Self.cookieDigest(cookie))
+      } else {
+        boundOwner = nil
       }
+      guard let data = try? JSONEncoder().encode(
+        StoredVaultPayload(
+          cookies: prior.cookies,
+          identification: prior.identification,
+          boundOwner: boundOwner))
+      else { return }
       let attributes: [String: Any] = [
         kSecValueData as String: data,
         kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
       ]
-      _ = writeKeychain(ownerKey, attributes)
+      _ = writeKeychain(key, attributes)
     }
   }
 
@@ -470,16 +475,16 @@ struct SessionCookieVault: Sendable {
   /// session cookie exists right now AND its exact value matches the bound owner digest.
   func loadOwner(matching storage: HTTPCookieStorage?, now: Date = Date()) -> String? {
     Self.vaultLock.withLock { _ in
-      guard !UserDefaults.standard.bool(forKey: pendingWipeKey), let storage else { return nil }
-      let cookies = storage.cookies(for: cookieURL) ?? []
-      guard case .known(let expectedName) = activeIdentification(),
-        let cookie = Self.validSessionCookie(
-          in: cookies, sessionCookieName: expectedName, now: now),
-        let bound = loadBoundOwner(),
-        !bound.publicId.isEmpty,
-        bound.sessionCookieDigest == Self.cookieDigest(cookie)
+      guard !UserDefaults.standard.bool(forKey: pendingWipeKey),
+        let storage,
+        let payload = loadStoredPayload()
       else { return nil }
-      return bound.publicId
+      let cookies = storage.cookies(for: cookieURL) ?? []
+      let resolvedId = Self.resolvedIdentification(from: payload)
+      guard let validOwner = Self.validatedBoundOwner(
+        payload.boundOwner, identification: resolvedId, cookies: cookies, now: now)
+      else { return nil }
+      return validOwner.publicId
     }
   }
 
@@ -493,17 +498,18 @@ struct SessionCookieVault: Sendable {
     matching storage: HTTPCookieStorage?, owner: String, now: Date = Date()
   ) -> Bool {
     Self.vaultLock.withLock { _ in
-      guard !UserDefaults.standard.bool(forKey: pendingWipeKey), let storage else { return false }
+      guard !UserDefaults.standard.bool(forKey: pendingWipeKey),
+        let storage,
+        let payload = loadStoredPayload()
+      else { return false }
       let cookies = storage.cookies(for: cookieURL) ?? []
-      switch activeIdentification() {
-      case .known(let expectedName):
-        guard
-          let cookie = Self.validSessionCookie(
-            in: cookies, sessionCookieName: expectedName, now: now),
-          let bound = loadBoundOwner(),
-          !bound.publicId.isEmpty
+      let resolvedId = Self.resolvedIdentification(from: payload)
+      switch resolvedId {
+      case .known:
+        guard let validOwner = Self.validatedBoundOwner(
+          payload.boundOwner, identification: resolvedId, cookies: cookies, now: now)
         else { return false }
-        return bound.publicId == owner && bound.sessionCookieDigest == Self.cookieDigest(cookie)
+        return validOwner.publicId == owner
       case .liveOnly(let names):
         guard !names.isEmpty else { return false }
         return names.allSatisfy { name in
@@ -511,6 +517,30 @@ struct SessionCookieVault: Sendable {
         }
       }
     }
+  }
+
+  private static func resolvedIdentification(
+    from payload: StoredVaultPayload
+  ) -> SessionCookieIdentification {
+    if let stored = payload.identification?.identification {
+      return stored
+    }
+    return inferLegacyIdentification(from: payload.cookies)
+  }
+
+  private static func validatedBoundOwner(
+    _ bound: BoundOwnerRecord?,
+    identification: SessionCookieIdentification,
+    cookies: [HTTPCookie],
+    now: Date
+  ) -> BoundOwnerRecord? {
+    guard case .known(let expectedName) = identification,
+      let cookie = validSessionCookie(in: cookies, sessionCookieName: expectedName, now: now),
+      let bound,
+      !bound.publicId.isEmpty,
+      bound.sessionCookieDigest == cookieDigest(cookie)
+    else { return nil }
+    return bound
   }
 
   private enum PayloadReadResult {
@@ -548,17 +578,6 @@ struct SessionCookieVault: Sendable {
     return .liveOnly(Set(cookies.filter(\.httpOnly).map(\.name)))
   }
 
-  private func activeIdentification() -> SessionCookieIdentification {
-    guard let payload = loadStoredPayload() else {
-      return .liveOnly([])
-    }
-    if let stored = payload.identification?.identification {
-      return stored
-    }
-    // Unmigrated pre-1.2.0 payload (no identification persisted yet).
-    return Self.inferLegacyIdentification(from: payload.cookies)
-  }
-
   func clear(from storage: HTTPCookieStorage? = nil) {
     Self.vaultLock.withLock { _ in
       purgeLegacySharedCookies()
@@ -567,28 +586,15 @@ struct SessionCookieVault: Sendable {
           storage.deleteCookie(cookie)
         }
       }
-      let s1 = deleteKeychain(key)
-      let s2 = deleteKeychain(ownerKey)
+      let status = deleteKeychain(key)
+      _ = deleteKeychain(ownerKey)
       _ = deleteKeychain(sessionCookieNameKey)
-      let ok1 = (s1 == errSecSuccess || s1 == errSecItemNotFound)
-      let ok2 = (s2 == errSecSuccess || s2 == errSecItemNotFound)
-      if ok1 && ok2 {
+      if status == errSecSuccess || status == errSecItemNotFound {
         UserDefaults.standard.removeObject(forKey: pendingWipeKey)
       } else {
         UserDefaults.standard.set(true, forKey: pendingWipeKey)
       }
     }
-  }
-
-  private func loadBoundOwner() -> BoundOwnerRecord? {
-    var query = ownerKey
-    query[kSecReturnData as String] = true
-    query[kSecMatchLimit as String] = kSecMatchLimitOne
-    var value: CFTypeRef?
-    guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
-      let data = value as? Data
-    else { return nil }
-    return try? JSONDecoder().decode(BoundOwnerRecord.self, from: data)
   }
 
   private static func cookieDigest(_ cookie: HTTPCookie) -> String {
@@ -640,7 +646,7 @@ struct SessionCookieVault: Sendable {
       return payload
     }
     let legacy = try JSONDecoder().decode([StoredCookie].self, from: data)
-    return StoredVaultPayload(cookies: legacy, identification: nil)
+    return StoredVaultPayload(cookies: legacy, identification: nil, boundOwner: nil)
   }
 
   private static func cookies(from records: [StoredCookie], now: Date) -> [HTTPCookie] {
@@ -675,6 +681,7 @@ private struct BoundOwnerRecord: Codable {
 private struct StoredVaultPayload: Codable {
   let cookies: [StoredCookie]
   let identification: StoredIdentification?
+  let boundOwner: BoundOwnerRecord?
 }
 
 private enum StoredIdentification: Codable, Equatable {

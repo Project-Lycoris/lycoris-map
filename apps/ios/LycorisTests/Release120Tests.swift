@@ -1800,17 +1800,55 @@ struct Release120Tests {
     #expect((secondLaunchJar.cookies(for: origin) ?? []).isEmpty)
     #expect(vault.loadOwner(matching: secondLaunchJar, now: now) == nil)
 
-    // 2. R15 P2 #1: Revocation where jar write succeeds but owner delete fails MUST schedule pending wipe.
+    // 1b. R16 P2 #2: Failed reinstall wipe at startup -> Keychain recovers -> same-launch login
+    //     completes the reinstall wipe BEFORE persisting, so next launch keeps the new session!
     try vault.applyAcceptedCookies(
       [sessionCookie], into: secondLaunchJar,
       sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
-    vault.saveOwner("owner-rev", matching: secondLaunchJar, now: now)
+    vault.saveOwner("stale-install", matching: secondLaunchJar, now: now)
+    UserDefaults.standard.removeObject(forKey: sentinel)
     failDeletes.withLock { $0 = true }
-    vault.applyRevocationsOnly(from: [revokeCookie], into: secondLaunchJar, now: now)
+    let sameLaunchJar = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: sameLaunchJar, now: now)
+    #expect(!UserDefaults.standard.bool(forKey: sentinel))
+
+    failDeletes.withLock { $0 = false }
+    let freshLoginCookie = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "fresh-same-launch",
+        .domain: host, .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    try vault.applyAcceptedCookies(
+      [freshLoginCookie], into: sameLaunchJar,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("same-launch-owner", matching: sameLaunchJar, now: now)
+    #expect(UserDefaults.standard.bool(forKey: sentinel))
+    let nextLaunchJar = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: nextLaunchJar, now: now)
+    #expect(vault.loadOwner(matching: nextLaunchJar, now: now) == "same-launch-owner")
+
+    // 2. R15/R16 P2 #1: Single atomic Keychain payload clears boundOwner on BOTH revocation and
+    //    fresh login even when deleteKeychain fails (zero multi-item split-brain).
+    failDeletes.withLock { $0 = true }
+    vault.applyRevocationsOnly(from: [revokeCookie], into: nextLaunchJar, now: now)
     failDeletes.withLock { $0 = false }
     let afterOwnerDeleteRetry = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
     vault.restore(into: afterOwnerDeleteRetry, now: now)
     #expect(vault.loadOwner(matching: afterOwnerDeleteRetry, now: now) == nil)
+
+    try vault.applyAcceptedCookies(
+      [sessionCookie], into: afterOwnerDeleteRetry,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-before-switch", matching: afterOwnerDeleteRetry, now: now)
+    failDeletes.withLock { $0 = true }
+    try vault.applyAcceptedCookies(
+      [freshLoginCookie], into: afterOwnerDeleteRetry,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    failDeletes.withLock { $0 = false }
+    let afterSwitchRelaunch = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: afterSwitchRelaunch, now: now)
+    #expect(vault.loadOwner(matching: afterSwitchRelaunch, now: now) == nil)
 
     // 3. R15 P2 #3: Accepted 2xx revocation whose Keychain write fails MUST NOT roll back the revoked cookie.
     try vault.applyAcceptedCookies(
