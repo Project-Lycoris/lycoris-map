@@ -192,7 +192,16 @@ async fn viewport(
         )
         .await
     {
-        Ok(markers) => json_markers(&markers),
+        Ok(markers) => {
+            let mut response = json_markers(&markers);
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(
+                    "public, max-age=30, s-maxage=30, stale-while-revalidate=300",
+                ),
+            );
+            response
+        }
         Err(error) => error_response(error),
     }
 }

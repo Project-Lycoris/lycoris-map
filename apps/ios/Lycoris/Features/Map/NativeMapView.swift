@@ -116,10 +116,6 @@ struct NativeMapView: UIViewRepresentable {
       })
     let ids = Set(places.filter { $0.point.flatMap(coordinateSpace.coordinate) != nil }.map(\.id))
     map.removeAnnotations(existing.filter { !ids.contains($0.key) }.map(\.value))
-    let clusteredPins = Set(
-      map.annotations.compactMap { $0 as? MKClusterAnnotation }
-        .flatMap { $0.memberAnnotations.compactMap { ($0 as? PlaceAnnotation)?.place.id } }
-    )
     for place in places {
       guard let point = place.point, let coordinate = coordinateSpace.coordinate(for: point)
       else { continue }
@@ -131,12 +127,7 @@ struct NativeMapView: UIViewRepresentable {
         {
           pin.coordinate = coordinate
         }
-        if place.id == selectedPlaceID, clusteredPins.contains(place.id) {
-          // MapKit does not uncluster an existing member solely on clusteringIdentifier mutation;
-          // re-adding forces viewFor with clusteringIdentifier = nil and .required priority.
-          map.removeAnnotation(pin)
-          map.addAnnotation(pin)
-        } else if (needsRefresh || placeChanged), let view = map.view(for: pin) {
+        if (needsRefresh || placeChanged), let view = map.view(for: pin) {
           coordinator.configure(view, for: pin)
         }
       } else {
@@ -465,9 +456,9 @@ struct NativeMapView: UIViewRepresentable {
       // The 43pt asset includes a shadow below its tip at y=39. Anchor the tip,
       // not the image bottom, to the geographic point.
       view.centerOffset = CGPoint(x: 0, y: isSelected ? -17.5 * Self.selectedPinScale : -17.5)
-      view.clusteringIdentifier =
-        (parent.isSelectingLocation || isSelected) ? nil : "lycoris.place"
-      view.displayPriority = isSelected ? .required : .defaultHigh
+      // Show every place pin individually without MapKit clustering or collision hiding.
+      view.clusteringIdentifier = nil
+      view.displayPriority = .required
       view.zPriority = isSelected ? .defaultSelected : .defaultUnselected
       view.accessibilityLabel = PlaceAccessibility.placeLabel(
         pin.place, language: language, now: parent.metadataNow)

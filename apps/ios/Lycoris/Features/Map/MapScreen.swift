@@ -566,6 +566,7 @@ struct MapScreen: View {
           }
           mapCoordinates.resolveIfNeeded()
           connectivity.start()
+          store.preloadPublicMarkersIfNeeded()
           contribution.connect(account)
           await account.restore()
           contribution.synchronize()
@@ -592,6 +593,7 @@ struct MapScreen: View {
           if !location.isAuthorized { store.revokeLocation() }
           requestStartupLocation()
           store.retryFailedRequests()
+          store.preloadPublicMarkersIfNeeded()
           account.revalidateActiveSession()
           Task {
             await account.restore()

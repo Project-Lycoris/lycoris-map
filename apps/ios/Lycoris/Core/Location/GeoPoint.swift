@@ -73,6 +73,35 @@ struct MapViewport: Equatable, Sendable {
         east: min(180, bounds.east + 0.02))
     }
   }
+
+  /// Returns viewport bounds expanded by `factor` on every edge, preserving antimeridian splits.
+  func bufferedBounds(factor: Double = 0.55) -> [MarkerBounds] {
+    guard !bounds.isEmpty else { return [] }
+    if bounds.count == 1 {
+      return bounds[0].expanded(by: factor)
+    }
+    let minSouth = bounds.map(\.south).min() ?? -90
+    let maxNorth = bounds.map(\.north).max() ?? 90
+    let totalLngSpan = bounds.reduce(0.0) { $0 + max(0, $1.east - $1.west) }
+    let padLat = max(maxNorth - minSouth, 0.01) * factor
+    let padLng = max(totalLngSpan, 0.01) * factor
+    let newSouth = max(-90, minSouth - padLat)
+    let newNorth = min(90, maxNorth + padLat)
+    if totalLngSpan + 2 * padLng >= 360 {
+      return [MarkerBounds(south: newSouth, west: -180, north: newNorth, east: 180)]
+    }
+    let westSegment = bounds[0]
+    let eastSegment = bounds[1]
+    let expandedWest = max(-180, westSegment.west - padLng)
+    let expandedEast = min(180, eastSegment.east + padLng)
+    if expandedWest <= expandedEast {
+      return [MarkerBounds(south: newSouth, west: -180, north: newNorth, east: 180)]
+    }
+    return [
+      MarkerBounds(south: newSouth, west: expandedWest, north: newNorth, east: 180),
+      MarkerBounds(south: newSouth, west: -180, north: newNorth, east: expandedEast),
+    ]
+  }
 }
 
 struct MapFocus: Equatable {

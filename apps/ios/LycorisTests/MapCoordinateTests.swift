@@ -172,7 +172,11 @@ struct MapCoordinateTests {
       if await api.count() > 0 { break }
       try await Task.sleep(for: .milliseconds(5))
     }
-    #expect(await api.requests == viewport.bounds.map { .list(.viewport($0)) })
+    #expect(await api.requests == viewport.bufferedBounds().map { .list(.viewport($0)) })
+    #expect(
+      viewport.bounds.allSatisfy { target in
+        viewport.bufferedBounds().contains { $0.contains(target) }
+      })
     await api.finish(0, .success([sampleMarker(1)]))
     try await waitFor { store.viewportState == .loaded }
     let place = try #require(store.mapPlaces.first)
