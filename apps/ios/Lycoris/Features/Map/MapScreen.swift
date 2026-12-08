@@ -32,6 +32,7 @@ struct MapScreen: View {
   @State var contributionIntent: ContributionIntent?
   @State var queuedContribution: ContributionIntent?
   @State var queuedLink: QueuedPlaceLink?
+  @State var presentedModalID: String?
   @State var dismissingModalForLink = false
   @State var chooseLocationAfterDismiss = false
   @State var contributionError: String?
@@ -40,7 +41,7 @@ struct MapScreen: View {
   @State var pendingBookmark: Int64?
   @State var bookmarkIntent = UUID()
   @State var showsAccountError = false
-  @State var dismissedBannerFailure: MapBannerFailure?
+  @State var dismissedBannerFailures: Set<MapBannerFailure> = []
   @Environment(\.scenePhase) var scenePhase
   /// One shared clock for every place's real-time opening status. All rows,
   /// details and sheets read this instead of each starting their own timer.
@@ -176,7 +177,8 @@ struct MapScreen: View {
         selectingLocation: selectingLocation,
         usesSidebar: adaptive.usesSidebar,
         sidebarContentVisible: sidebarContentVisible,
-        detent: detent
+        detent: detent,
+        dismissed: dismissedBannerFailures
       )
 
       ZStack(alignment: .topLeading) {
@@ -330,7 +332,7 @@ struct MapScreen: View {
           )
         }
 
-        if let banner = bannerFailure, dismissedBannerFailure != banner {
+        if let banner = bannerFailure {
           let noticeLeading = adaptive.usesSidebar && !selectingLocation ? filterLeading : 0
           let noticeTrailing: CGFloat = adaptive.usesSidebar && !selectingLocation ? 72 : 0
           let topClearance: CGFloat =
@@ -339,7 +341,7 @@ struct MapScreen: View {
           MapErrorNotice(
             failure: banner.failure,
             onRetry: { retryBannerFailure(banner.source) },
-            onDismiss: { dismissedBannerFailure = banner }
+            onDismiss: { dismissedBannerFailures.insert(banner) }
           )
           .padding(.horizontal, adaptive.usesSidebar ? 12 : 22)
           .frame(width: max(0, layout.viewport.width - noticeLeading - noticeTrailing))
@@ -429,6 +431,7 @@ struct MapScreen: View {
       .sheet(
         item: $modal,
         onDismiss: {
+          presentedModalID = nil
           dismissingModalForLink = false
           pendingBookmark = nil
           bookmarkIntent = UUID()
@@ -438,7 +441,7 @@ struct MapScreen: View {
             beginContribution(intent)
           } else if let pending = queuedLink {
             queuedLink = nil
-            modal = .link(pending.link)
+            modal = .link(pending)
           } else if chooseLocationAfterDismiss {
             chooseLocationAfterDismiss = false
             enterLocationSelection(
@@ -446,50 +449,67 @@ struct MapScreen: View {
           }
         }
       ) { item in
-        switch item {
-        case .share(let place): PlaceShareSheet(place: place)
-        case .cluster(let places):
-          ClusterPlacesSheet(places: places, language: preferences.language) { chosen in
-            dismissingModalForLink = true
-            modal = nil
-            selectPlace(chosen)
-          }
-        case .settingsHome: SettingsHomeSheet(preferences: preferences)
-        case .settings(let destination):
-          SettingsSheet(preferences: preferences, destination: destination)
-        case .mapAppearance(let center):
-          MapAppearanceSheet(
-            preferences: preferences, center: center, coordinateSpace: mapCoordinates.space
-          )
-          .navigationTransition(.zoom(sourceID: "map-appearance", in: appearanceTransition))
-        case .link(let link):
-          PlaceLinkSheet(link: link, account: account) { marker, access in
-            guard case .link(let current) = modal, current == link else { return }
-            dismissingModalForLink = true
-            modal = nil
-            openResolvedLink(marker, access: access)
-          }
-        case .account(let destination):
-          AccountSheet(
-            store: account, destination: destination, contributions: contribution,
-            onDraft: { id in
-              do {
-                try contribution.openDraft(id)
-                modal = .contribution(editID: nil)
-              } catch {
-                contributionError = String(appLocalized: "Could not read the saved contribution.")
+        Group {
+          switch item {
+          case .share(let place, _): PlaceShareSheet(place: place)
+          case .cluster(let places):
+            ClusterPlacesSheet(places: places, language: preferences.language) { chosen in
+              dismissingModalForLink = presentedModalID == item.id
+              modal = nil
+              selectPlace(chosen)
+            }
+          case .settingsHome: SettingsHomeSheet(preferences: preferences)
+          case .settings(let destination):
+            SettingsSheet(preferences: preferences, destination: destination)
+          case .mapAppearance(let center):
+            MapAppearanceSheet(
+              preferences: preferences, center: center, coordinateSpace: mapCoordinates.space
+            )
+            .navigationTransition(.zoom(sourceID: "map-appearance", in: appearanceTransition))
+          case .link(let pending):
+            PlaceLinkSheet(
+              link: pending.link,
+              account: account,
+              onPublicMarkerUnavailable: { id in
+                store.removeUnavailable(id, clearSelected: true)
               }
-            }, onAuthenticated: resumeAuthenticatedAction,
-            onOpenSubmission: openSubmissionMarker,
-            onSelect: selectAccountPlace)
-        case .contribution(let editID):
-          ContributionSheet(store: contribution, editID: editID) {
-            chooseLocationAfterDismiss = true
-            modal = nil
+            ) { marker, access in
+              guard case .link(let current) = modal, current.link == pending.link else { return }
+              dismissingModalForLink = presentedModalID == item.id
+              modal = nil
+              openResolvedLink(marker, access: access)
+            }
+          case .account(let destination):
+            AccountSheet(
+              store: account, destination: destination, contributions: contribution,
+              onDraft: { id in
+                do {
+                  try contribution.openDraft(id)
+                  modal = .contribution(editID: nil)
+                } catch {
+                  contributionError = String(appLocalized: "Could not read the saved contribution.")
+                }
+              }, onAuthenticated: resumeAuthenticatedAction,
+              onOpenSubmission: openSubmissionMarker,
+              onSelect: selectAccountPlace)
+          case .contribution(let editID):
+            ContributionSheet(store: contribution, editID: editID) {
+              chooseLocationAfterDismiss = true
+              modal = nil
+            }
           }
         }
+        .onAppear { presentedModalID = item.id }
       }
-      .onChange(of: loadStateSnapshot) { _, _ in dismissedBannerFailure = nil }
+      .onChange(of: loadStateSnapshot) { _, _ in
+        dismissedBannerFailures = MapErrorPresentation.pruneDismissed(
+          dismissedBannerFailures,
+          accountDetail: account.detailState,
+          storeDetail: store.detailState,
+          results: store.resultsState,
+          viewport: store.viewportState
+        )
+      }
       .alert("Account", isPresented: $showsAccountError) {
         Button("OK", role: .cancel) {}
       } message: {
@@ -569,7 +589,7 @@ struct MapScreen: View {
           if !location.isAuthorized { store.revokeLocation() }
           requestStartupLocation()
           store.retryFailedRequests()
-          account.revalidateOfflineOwner()
+          account.revalidateActiveSession()
           Task {
             await account.restore()
             contribution.synchronize()
@@ -587,8 +607,14 @@ struct MapScreen: View {
       }
       .onChange(of: account.epoch) { _, _ in
         contribution.synchronize()
+        invalidatePrivatePresentations()
         if let pending = queuedLink, !pending.survivesIdentityChange(currentOwner: account.user?.publicId) {
           queuedLink = nil
+        }
+        if case .link(let active) = modal,
+          !active.survivesIdentityChange(currentOwner: account.user?.publicId)
+        {
+          dismissModalForTransition()
         }
         if account.user == nil {
           if sidebarDestination == .bookmarks { sidebarDestination = .search }
@@ -596,12 +622,16 @@ struct MapScreen: View {
           locationDraftID = nil
           pickedLocation = nil
           chooseLocationAfterDismiss = false
-          if case .contribution = modal { modal = nil }
+          if case .contribution = modal { dismissModalForTransition() }
         }
       }
       .onChange(of: account.user?.publicId) { old, new in
+        invalidatePrivatePresentations()
         if let pending = queuedLink, !pending.survivesIdentityChange(currentOwner: new) {
           queuedLink = nil
+        }
+        if case .link(let active) = modal, !active.survivesIdentityChange(currentOwner: new) {
+          dismissModalForTransition()
         }
         if old != nil, old != new {
           selectingLocation = false
@@ -609,8 +639,7 @@ struct MapScreen: View {
           pickedLocation = nil
           chooseLocationAfterDismiss = false
           queuedContribution = nil
-          if case .contribution = modal { modal = nil }
-          if case .link = modal { modal = nil }
+          if case .contribution = modal { dismissModalForTransition() }
         }
       }
       .onChange(of: account.detailState) { _, state in

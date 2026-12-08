@@ -27,7 +27,24 @@ struct Release120Tests {
     #expect(api.session.configuration.httpShouldSetCookies == false)
   }
 
-  // MARK: - P0-1: Offline Private Favorite Isolation Across Reconnect, Logout, and Account Switch
+  // MARK: - P0-1: Private/Offline Selections Never Enter Public PlaceStore
+
+  @Test func publicPlaceStoreRejectsPrivateAndUnapprovedMarkers() {
+    let api = DeferredMarkers()
+    let store = PlaceStore(api: api)
+    let privateMarker = makeMarker(
+      id: 901, title: "Private Pin", isPublic: false, reviewStatus: "PENDING")
+    let unapprovedMarker = makeMarker(
+      id: 902, title: "Pending Public", isPublic: true, reviewStatus: "PENDING")
+
+    store.select(store.presentation(privateMarker))
+    #expect(store.selectedPlace == nil)
+    store.select(store.presentation(unapprovedMarker))
+    #expect(store.selectedPlace == nil)
+    store.selectResolvedPublic(privateMarker, cachedFailure: .network)
+    #expect(store.selectedPlace == nil)
+    store.stop()
+  }
 
   @Test func offlinePrivateFavoriteStaysInAccountStoreUpgradesOnReconnectAndClearsOnLogout()
     async throws
@@ -46,7 +63,8 @@ struct Release120Tests {
     let offlineMarkerAPI = StubMarkerService(
       baseURL: origin, outcome: .failure(PlaceFailure.network))
     let accountAPI = StubLinkAccountService(
-      baseURL: origin, privateMarkers: [302: privateFav], failMeOffline: true)
+      baseURL: origin, privateMarkers: [302: privateFav], failMeOffline: true,
+      tracksPersistentSession: true)
     accountAPI.recordSessionOwner("owner-1")
     let account = AccountStore(api: accountAPI, offlineCache: cache, initialLanguage: "en")
 
@@ -83,13 +101,13 @@ struct Release120Tests {
     #expect(account.selectedOfflineOwner == nil)
   }
 
-  // MARK: - P0-2: Confirmed Public 404 Evicts Public Cache Across All Languages
+  // MARK: - P0-2: Public 404 Invalidates In-Flight Viewport Writers & Evicts All-Language Cache
 
-  @Test func confirmedPublic404EvictsCachedPublicMarkerAcrossAllLanguages() async throws {
-    let dir = tempDir("p0-2-public-404")
+  @Test func public404CancelsInFlightViewportAndPreventsStaleDiskResurrection() async throws {
+    let dir = tempDir("p0-2-viewport-race")
     defer { try? FileManager.default.removeItem(at: dir) }
     let cache = OfflinePlaceCache(directory: dir)
-    let origin = URL(string: "https://evict.example.test")!
+    let origin = URL(string: "https://evict-race.example.test")!
 
     let publicEn = makeMarker(
       id: 500, title: "Public En", isPublic: true, reviewStatus: "APPROVED", contentLanguage: "en")
@@ -98,17 +116,34 @@ struct Release120Tests {
     await cache.savePublicMarkers([publicEn], origin: origin, language: "en")
     await cache.savePublicMarkers([publicZh], origin: origin, language: "zh")
 
-    // Public lookup returns 404 (marker made private or deactivated); guest sees unavailable.
+    // Start a viewport fetch that will deliver marker 500 AFTER the 404 finishes.
+    let deferredAPI = OriginDeferredMarkers(baseURL: origin)
+    let placeStore = PlaceStore(api: deferredAPI, language: "en", offlineCache: cache)
+    let viewport = try #require(
+      MapViewport(rect: MKMapRect.world, center: CLLocationCoordinate2D(latitude: 31, longitude: 121)))
+    placeStore.viewportChanged(viewport, debounce: false)
+    for _ in 0..<200 where await deferredAPI.count() < 1 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+
+    // Confirmed public 404 via link triggers both store invalidation and cache eviction.
     let link = try #require(PlaceLink(url: URL(string: "https://lycoris-map.com/maps?markerId=500")!))
     let api404 = StubMarkerService(
       baseURL: origin,
       outcome: .failure(MarkerRequestFailure(failure: .unavailable, status: 404, requestID: nil)))
-    let guestAPI = StubLinkAccountService(baseURL: origin, identity: nil)
-    let guestAccount = AccountStore(api: guestAPI, offlineCache: cache, initialLanguage: "en")
+    let guestAccount = AccountStore(
+      api: StubLinkAccountService(baseURL: origin, identity: nil),
+      offlineCache: cache, initialLanguage: "en")
 
     let onlineResult = await PlaceLinkResolver.resolve(
-      link: link, account: guestAccount, markerAPI: api404, offlineCache: cache)
+      link: link, account: guestAccount, markerAPI: api404, offlineCache: cache,
+      onPublicMarkerUnavailable: { id in placeStore.removeUnavailable(id, clearSelected: true) })
     #expect(onlineResult == .failed(.unavailable))
+
+    // Deliver the held pre-404 viewport response containing marker 500 -> MUST be rejected.
+    await deferredAPI.finish(0, .success([publicEn]))
+    await Task.yield()
+    #expect(placeStore.viewportMarkers.isEmpty)
     #expect(await cache.loadPublicMarker(id: 500, origin: origin, language: "en") == nil)
     #expect(await cache.loadPublicMarker(id: 500, origin: origin, language: "zh") == nil)
 
@@ -117,90 +152,148 @@ struct Release120Tests {
     let offlineResult = await PlaceLinkResolver.resolve(
       link: link, account: guestAccount, markerAPI: apiOffline, offlineCache: cache)
     #expect(offlineResult == .failed(.network))
+    placeStore.stop()
   }
 
-  @Test func confirmedPublic404StillEvictsPublicCacheEvenWhenOwnerPrivateFetchSucceeds() async throws
+  // MARK: - P0-3: Authenticated 404 Evicts Owner's In-Memory & Offline Favorites
+
+  @Test func authenticated404EvictsBookmarkFromMemoryAndDiskSoOfflineLinkCannotReopenIt() async throws
   {
-    let dir = tempDir("p0-2-owner-evict")
+    let dir = tempDir("p0-3-auth-404")
     defer { try? FileManager.default.removeItem(at: dir) }
     let cache = OfflinePlaceCache(directory: dir)
-    let origin = URL(string: "https://owner-evict.example.test")!
+    let origin = URL(string: "https://auth404.example.test")!
 
-    let oldPublic = makeMarker(
-      id: 501, title: "Formerly Public", isPublic: true, reviewStatus: "APPROVED")
-    let nowPrivate = makeMarker(
-      id: 501, title: "Now Private", isPublic: false, reviewStatus: "PENDING")
-    await cache.savePublicMarkers([oldPublic], origin: origin, language: "en")
+    let formerPublic = makeMarker(
+      id: 555, title: "Former Public Place", isPublic: true, reviewStatus: "APPROVED")
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "user-b", privateMarkers: [:],
+      favoriteList: [formerPublic], tracksPersistentSession: true)
+    accountAPI.recordSessionOwner("user-b")
+    let account = AccountStore(api: accountAPI, offlineCache: cache, initialLanguage: "en")
+    await account.restore()
+    await account.loadLibrary()
+    #expect(account.bookmarks.map(\.id) == [555])
+    let gen = await cache.currentPrivateGeneration()
+    await cache.saveFavorites(
+      [formerPublic], origin: origin, owner: "user-b", language: "en", generation: gen)
+    await cache.saveFavorites(
+      [formerPublic], origin: origin, owner: "user-b", language: "zh", generation: gen)
 
+    // Owner A makes marker 555 private -> both public and B's authenticated detail return 404.
+    await accountAPI.setFavoriteList([])
     let api404 = StubMarkerService(
       baseURL: origin,
       outcome: .failure(MarkerRequestFailure(failure: .unavailable, status: 404, requestID: nil)))
-    let ownerAPI = StubLinkAccountService(baseURL: origin, privateMarkers: [501: nowPrivate])
-    let ownerAccount = AccountStore(api: ownerAPI, offlineCache: cache, initialLanguage: "en")
-    let link = try #require(PlaceLink(url: URL(string: "lycoris://maps?markerId=501")!))
+    let link = try #require(PlaceLink(url: URL(string: "lycoris://maps?markerId=555")!))
+    let denied = await PlaceLinkResolver.resolve(
+      link: link, account: account, markerAPI: api404, offlineCache: cache)
+    #expect(denied == .failed(.unavailable))
+    #expect(account.bookmarks.isEmpty)
+    #expect(await cache.loadFavorites(origin: origin, owner: "user-b", language: "en")?.isEmpty != false)
+    #expect(await cache.loadFavorites(origin: origin, owner: "user-b", language: "zh")?.isEmpty != false)
 
-    let resolved = await PlaceLinkResolver.resolve(
-      link: link, account: ownerAccount, markerAPI: api404, offlineCache: cache)
-    if case .opened(let marker, access: .authenticated(let owner, _)) = resolved {
-      #expect(marker.id == 501 && owner == "owner-1")
-    } else {
-      Issue.record("Expected owner authenticated resolution, got \(resolved)")
-    }
-    // Public cache copy must be gone so another account/guest cannot open it offline.
-    #expect(await cache.loadPublicMarker(id: 501, origin: origin, language: "en") == nil)
+    // Going offline afterward as B MUST NOT reopen marker 555.
+    let apiOffline = StubMarkerService(baseURL: origin, outcome: .failure(PlaceFailure.network))
+    let offlineRetry = await PlaceLinkResolver.resolve(
+      link: link, account: account, markerAPI: apiOffline, offlineCache: cache)
+    #expect(offlineRetry == .failed(.network))
   }
 
-  // MARK: - P0-3: Expired Local Session Cookie Revokes Offline Private Favorite
+  // MARK: - P0-4: Local Cookie Expiry (Warm Session & Unrelated Non-Session Cookie)
 
-  @Test func expiredLocalCookieBlocksOfflineFavoriteLinkAndClearsCachedSelection() async throws {
-    let dir = tempDir("p0-3-cookie-expiry")
+  @Test func warmSignedInSessionExpiresLocallyWhenCookieLapsesOffline() async throws {
+    let dir = tempDir("p0-4-warm-expiry")
     defer { try? FileManager.default.removeItem(at: dir) }
     let cache = OfflinePlaceCache(directory: dir)
-    let origin = URL(string: "https://expiry.example.test")!
+    let origin = URL(string: "https://warm-expiry.example.test")!
 
     let privateFav = makeMarker(
-      id: 601, title: "Expiring Favorite", isPublic: false, reviewStatus: "PENDING")
-    let gen = await cache.currentPrivateGeneration()
-    await cache.saveFavorites(
-      [privateFav], origin: origin, owner: "owner-1", language: "en", generation: gen)
-
-    let accountAPI = StubLinkAccountService(baseURL: origin, failMeOffline: true)
+      id: 602, title: "Warm Private Favorite", isPublic: false, reviewStatus: "PENDING")
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "owner-1", privateMarkers: [602: privateFav],
+      favoriteList: [privateFav], tracksPersistentSession: true)
     accountAPI.recordSessionOwner("owner-1")
     let account = AccountStore(api: accountAPI, offlineCache: cache, initialLanguage: "en")
-
-    // Cold-start offline succeeds while cookie is valid.
     await account.restore()
-    #expect(account.offlineCachedOwner == "owner-1")
-    #expect(account.bookmarks.map(\.id) == [601])
-    #expect(account.selectOfflineFavorite(privateFav, owner: "owner-1", token: account.epoch))
-    #expect(account.selectedMarker?.id == 601)
+    await account.loadLibrary()
+    #expect(account.user?.publicId == "owner-1")
+    #expect(account.bookmarks.map(\.id) == [602])
 
-    // Cookie expires locally while device stays offline (persistedSessionOwner() now returns nil).
+    // Keep process alive, go offline, and let the local session cookie expire.
+    await accountAPI.setFailMeOffline(true)
     accountAPI.clearSession()
 
     let offlineMarkerAPI = StubMarkerService(
       baseURL: origin, outcome: .failure(PlaceFailure.network))
-    let link = try #require(PlaceLink(url: URL(string: "lycoris://maps?markerId=601")!))
+    let link = try #require(PlaceLink(url: URL(string: "lycoris://maps?markerId=602")!))
     let result = await PlaceLinkResolver.resolve(
       link: link, account: account, markerAPI: offlineMarkerAPI, offlineCache: cache)
     #expect(result == .failed(.network))
-    #expect(account.offlineCachedOwner == nil)
-    #expect(account.selectedMarker == nil)
+    #expect(account.user == nil)
     #expect(account.bookmarks.isEmpty)
+    #expect(account.selectedMarker == nil)
   }
 
-  // MARK: - P1-5: Transient Identity-Check Outage Keeps Private Link Retryable
+  @Test func sessionCookieVaultRejectsUnrelatedPersistentCookieWhenSessionCookieExpired() throws {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let expiredSession = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "expired",
+        .domain: "api.example.test", .path: "/", .secure: "TRUE",
+        HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(-10),
+      ]))
+    let unrelatedCookie = try #require(
+      HTTPCookie(properties: [
+        .name: "__cf_bm", .value: "cdn-token",
+        .domain: "api.example.test", .path: "/", .secure: "TRUE",
+        HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    let validSession = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "live",
+        .domain: "api.example.test", .path: "/", .secure: "TRUE",
+        HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
 
-  @Test func transientIdentityRestoreFailurePreservesRetryableErrorOnPrivateLink() async throws {
-    let origin = URL(string: "https://transient-me.example.test")!
+    #expect(
+      !SessionCookieVault.hasValidSessionCookie(
+        in: [expiredSession, unrelatedCookie], now: now))
+    #expect(
+      SessionCookieVault.hasValidSessionCookie(
+        in: [unrelatedCookie, validSession], now: now))
+  }
+
+  // MARK: - P1-4 (Round 2): Post-Login Timeout After Earlier Guest 401 Keeps Link Retryable
+
+  @Test func postLoginTimeoutAfterGuest401ResetsVerifiedIdentityAndPreservesRetryableFailure()
+    async throws
+  {
+    let origin = URL(string: "https://post-login-timeout.example.test")!
+    let accountAPI = StubLinkAccountService(baseURL: origin, identity: nil)
+    let account = AccountStore(api: accountAPI, initialLanguage: "en")
+
+    // 1. Start as confirmed guest (401 -> hasVerifiedIdentity == true).
+    await account.restore()
+    #expect(account.user == nil && account.hasVerifiedIdentity)
+
+    // 2. Login POST succeeds, but subsequent /api/me and reconciliation time out.
+    await accountAPI.setLoginSucceedsButMeTimesOut(true)
+    let loggedIn = await account.authenticate(
+      username: "owner", email: "", password: "secret", register: false)
+    #expect(!loggedIn)
+    #expect(account.user == nil)
+    #expect(!account.hasVerifiedIdentity)
+    #expect(account.lastRestoreFailure == .timeout)
+
+    // 3. Private link must NOT treat this undecided session as a permanent non-retryable 404.
     let api404 = StubMarkerService(
       baseURL: origin,
       outcome: .failure(MarkerRequestFailure(failure: .unavailable, status: 404, requestID: nil)))
-    let accountAPI = StubLinkAccountService(
-      baseURL: origin, failMeError: URLError(.timedOut))
-    let account = AccountStore(api: accountAPI, initialLanguage: "en")
     let link = try #require(PlaceLink(url: URL(string: "lycoris://maps?markerId=777")!))
-
     let result = await PlaceLinkResolver.resolve(
       link: link, account: account, markerAPI: api404, offlineCache: nil)
     #expect(result == .failed(.timeout))
@@ -209,251 +302,204 @@ struct Release120Tests {
     }
   }
 
-  // MARK: - P2-4: Deterministic Epoch Cancellation (401 Expiry & Independent Account Switch)
+  // MARK: - P2-5: Deterministic In-Flight Epoch Change Followed by Late HTTP 200 -> .cancelled
 
-  @Test func placeLinkCancelsDeterministicallyOn401AndOnLateSuccessAfterAccountSwitch() async throws
-  {
-    let origin = URL(string: "https://epoch-det.example.test")!
+  @Test func late200PrivateResponseAfterInFlightEpochInvalidationIsCancelled() async throws {
+    let origin = URL(string: "https://epoch-inflight.example.test")!
     let api404 = StubMarkerService(
       baseURL: origin,
       outcome: .failure(MarkerRequestFailure(failure: .unavailable, status: 404, requestID: nil)))
     let link = try #require(PlaceLink(url: URL(string: "lycoris://maps?markerId=404")!))
 
-    // Case A: 401 expiry during private fetch.
-    let gate1 = DeferredFetchGate()
-    let api1 = StubLinkAccountService(baseURL: origin, markerGate: gate1)
-    let account1 = AccountStore(api: api1, initialLanguage: "en")
-    await account1.restore()
-    let task1 = Task {
-      await PlaceLinkResolver.resolve(
-        link: link, account: account1, markerAPI: api404, offlineCache: nil)
-    }
-    await gate1.waitUntilEntered()
-    await gate1.resume(with: .failure(AccountFailure(status: 401)))
-    #expect(await task1.value == .cancelled)
-
-    // Case B: Late HTTP 200 success after an independent account switch (owner-1 -> owner-2)
-    // must be rejected as `.cancelled` and never open owner-1's private marker under owner-2.
-    let gate2 = DeferredFetchGate()
-    let api2 = StubLinkAccountService(baseURL: origin, markerGate: gate2)
-    let account2 = AccountStore(api: api2, initialLanguage: "en")
-    await account2.restore()
-    #expect(account2.user?.publicId == "owner-1")
+    let gate = DeferredFetchGate()
+    let accountAPI = StubLinkAccountService(baseURL: origin, markerGate: gate)
+    let account = AccountStore(api: accountAPI, initialLanguage: "en")
+    await account.restore()
+    #expect(account.user?.publicId == "owner-1")
+    let initialEpoch = account.epoch
 
     let oldOwnerMarker = makeMarker(
       id: 404, title: "Owner 1 Secret", isPublic: false, reviewStatus: "PENDING")
     let encodedMarker = try JSONEncoder().encode(oldOwnerMarker)
 
-    let task2 = Task {
+    // Start private link fetch and suspend inside GET /api/markers/404.
+    let resolveTask = Task {
       await PlaceLinkResolver.resolve(
-        link: link, account: account2, markerAPI: api404, offlineCache: nil)
+        link: link, account: account, markerAPI: api404, offlineCache: nil)
     }
-    await gate2.waitUntilEntered()
-    // Complete with HTTP 200 while simultaneously switching identity on the next read.
-    await api2.setIdentity("owner-2")
-    let switchTask = Task {
-      // Simulate another auth flow switching identity once the gate finishes.
-      await account2.waitForIdle()
-      await account2.logout()
+    await gate.waitUntilEntered()
+
+    // While the GET is in flight, trigger an independent library 401 -> advances epoch & clears user!
+    await accountAPI.setFailFavorites401(true)
+    account.reloadLibrary()
+    for _ in 0..<200 where account.epoch == initialEpoch || account.user != nil {
+      try await Task.sleep(for: .milliseconds(5))
     }
-    await gate2.resume(with: .success(encodedMarker))
-    // Wait for both tasks; either task2 returned owner-1's epoch (rejected by caller) or `.cancelled`.
-    let result2 = await task2.value
-    await switchTask.value
-    #expect(account2.user == nil)
-    switch result2 {
-    case .cancelled:
-      break
-    case .opened(_, access: .authenticated(let owner, let token)):
-      // Even if task2 resolved before logout ran, its captured (owner, epoch) no longer matches
-      // the live store, so MapScreen.openResolvedLink refuses to present it.
-      #expect(account2.user?.publicId != owner || account2.epoch != token)
-    default:
-      Issue.record("Unexpected resolution: \(result2)")
-    }
+    #expect(account.epoch != initialEpoch)
+    #expect(account.user == nil)
+
+    // Now deliver the late HTTP 200 for Owner 1's private marker -> MUST be cancelled!
+    await gate.resume(with: .success(encodedMarker))
+    #expect(await resolveTask.value == .cancelled)
   }
 
-  // MARK: - P1-3 & P1-4: Source-Aware Banner Suppression & Manual Retry
+  // MARK: - P2-2 & P2-3: Superseded Cache Read Guard & Resolved Public Cache Handoff
 
-  @Test func bannerFailureSuppressesOnlyInlineSourceAndPreservesIndependentMapFailures() {
-    // 1. Detail failure visible in phone nearby panel -> suppressed (no duplicate banner).
-    #expect(
-      MapErrorPresentation.bannerFailure(
-        accountDetail: .idle,
-        storeDetail: .failed(.unavailable),
-        results: .idle,
-        viewport: .loaded,
-        hasSelectedPlace: true,
-        usingAccountDetail: false,
-        hasBrowse: false,
-        showingBookmarks: false,
-        selectingLocation: false,
-        usesSidebar: false,
-        sidebarContentVisible: true,
-        detent: .nearby
-      ) == nil)
+  @Test func closingDetailDuringOfflineCacheReadNeverPublishesOrphanedFailure() async throws {
+    let dir = tempDir("p2-2-cache-close")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = OfflinePlaceCache(directory: dir)
+    let origin = URL(string: "https://close-cache.example.test")!
+    let marker = makeMarker(id: 700, title: "Station", isPublic: true, reviewStatus: "APPROVED")
+    await cache.savePublicMarkers([marker], origin: origin, language: "en")
 
-    // 2. iPad detail loaded, user pans map and viewport fails -> independent viewport failure IS shown!
-    #expect(
-      MapErrorPresentation.bannerFailure(
-        accountDetail: .idle,
-        storeDetail: .loaded,
-        results: .idle,
-        viewport: .failed(.network),
-        hasSelectedPlace: true,
-        usingAccountDetail: false,
-        hasBrowse: false,
-        showingBookmarks: false,
-        selectingLocation: false,
-        usesSidebar: true,
-        sidebarContentVisible: true,
-        detent: .expanded
-      ) == MapBannerFailure(source: .viewport, failure: .network))
-
-    // 3. iPad search results loaded, viewport fails -> independent viewport failure IS shown!
-    #expect(
-      MapErrorPresentation.bannerFailure(
-        accountDetail: .idle,
-        storeDetail: .idle,
-        results: .loaded,
-        viewport: .failed(.rateLimited),
-        hasSelectedPlace: false,
-        usingAccountDetail: false,
-        hasBrowse: true,
-        showingBookmarks: false,
-        selectingLocation: false,
-        usesSidebar: true,
-        sidebarContentVisible: true,
-        detent: .expanded
-      ) == MapBannerFailure(source: .viewport, failure: .rateLimited))
-
-    // 4. Location picker hides open sidebar -> viewport failure IS surfaced in top banner!
-    #expect(
-      MapErrorPresentation.bannerFailure(
-        accountDetail: .idle,
-        storeDetail: .idle,
-        results: .idle,
-        viewport: .failed(.network),
-        hasSelectedPlace: false,
-        usingAccountDetail: false,
-        hasBrowse: false,
-        showingBookmarks: false,
-        selectingLocation: true,
-        usesSidebar: true,
-        sidebarContentVisible: true,
-        detent: .expanded
-      ) == MapBannerFailure(source: .viewport, failure: .network))
-
-    // 5. Home panel visible & not selecting location -> viewport failure rendered inline in MapPanelContent.
-    #expect(
-      MapErrorPresentation.bannerFailure(
-        accountDetail: .idle,
-        storeDetail: .idle,
-        results: .idle,
-        viewport: .failed(.network),
-        hasSelectedPlace: false,
-        usingAccountDetail: false,
-        hasBrowse: false,
-        showingBookmarks: false,
-        selectingLocation: false,
-        usesSidebar: false,
-        sidebarContentVisible: true,
-        detent: .expanded
-      ) == nil)
-  }
-
-  @Test func manualViewportRetryWorksForRateLimitedAndInvalidResponseFailures() async throws {
-    let api = DeferredMarkers()
-    let store = PlaceStore(api: api)
-    let viewport = try #require(
-      MapViewport(rect: MKMapRect.world, center: CLLocationCoordinate2D(latitude: 31, longitude: 121)))
-    store.viewportChanged(viewport, debounce: false)
+    let api = OriginDeferredMarkers(baseURL: origin)
+    let store = PlaceStore(api: api, language: "en", offlineCache: cache)
+    store.select(store.presentation(marker))
     for _ in 0..<200 where await api.count() < 1 {
       try await Task.sleep(for: .milliseconds(5))
     }
-    await api.finish(0, .failure(PlaceFailure.rateLimited))
-    for _ in 0..<200 where store.viewportState != .failed(.rateLimited) {
-      try await Task.sleep(for: .milliseconds(5))
-    }
-    #expect(store.viewportState == .failed(.rateLimited))
-
-    // Automatic recovery intentionally skips 429; explicit manual retry must start a new request.
-    store.retryFailedRequests()
-    #expect(await api.count() == 1)
-
-    store.retryViewport()
-    for _ in 0..<200 where await api.count() < 2 {
-      try await Task.sleep(for: .milliseconds(5))
-    }
-    #expect(await api.count() == 2)
-    await api.finish(1, .success([sampleMarker(1)]))
-    for _ in 0..<200 where store.viewportState != .loaded {
-      try await Task.sleep(for: .milliseconds(5))
-    }
-    #expect(store.viewportState == .loaded)
+    await api.finish(0, .failure(PlaceFailure.network))
+    store.closeDetail()
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(store.selectedPlace == nil)
+    #expect(store.detailState == .idle)
     store.stop()
   }
 
-  // MARK: - P1-1, P1-2, P2-1: Deep-Link Queuing, Dismissal Race, Guest 401, and Radius Protection
+  @Test func resolvedPublicOfflineLinkPopulatesPlaceStoreWithoutSecondNetworkFetch() async throws {
+    let dir = tempDir("p2-3-no-second-get")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = OfflinePlaceCache(directory: dir)
+    let origin = URL(string: "https://cached-public.example.test")!
+    let marker = makeMarker(id: 701, title: "Cached Public", isPublic: true, reviewStatus: "APPROVED")
+    await cache.savePublicMarkers([marker], origin: origin, language: "en")
 
-  @Test func incomingDeepLinkHandlesDismissalRaceProtectsRangeEditAndSurvivesGuest401() throws {
-    let urlA = try #require(URL(string: "https://lycoris-map.com/maps?markerId=42"))
-    let urlB = try #require(URL(string: "https://lycoris-map.com/maps?markerId=99"))
-    let invalid = try #require(URL(string: "lycoris://maps?markerId=0"))
-    let linkA = try #require(PlaceLink(url: urlA))
-    let linkB = try #require(PlaceLink(url: urlB))
-    let existingLink = try #require(PlaceLink(url: URL(string: "lycoris://maps?markerId=1")!))
-    let samplePlace = PlacePresentation(
-      marker: makeMarker(id: 1, title: "Place 1", isPublic: true, reviewStatus: "APPROVED"),
-      origin: nil, located: false, baseURL: nil)
+    let offlineAPI = StubMarkerService(baseURL: origin, outcome: .failure(PlaceFailure.network))
+    let account = AccountStore(
+      api: StubLinkAccountService(baseURL: origin, identity: nil),
+      offlineCache: cache, initialLanguage: "en")
+    let link = try #require(PlaceLink(url: URL(string: "https://lycoris-map.com/maps?markerId=701")!))
+    let resolved = await PlaceLinkResolver.resolve(
+      link: link, account: account, markerAPI: offlineAPI, offlineCache: cache)
 
-    // Invalid or selecting location -> error.
-    #expect(MapLinkDisposition.evaluate(url: invalid, modal: nil, selectingLocation: false) == .error)
-    #expect(MapLinkDisposition.evaluate(url: urlA, modal: nil, selectingLocation: true) == .error)
-
-    // Idle -> open now.
-    #expect(
-      MapLinkDisposition.evaluate(url: urlA, modal: nil, selectingLocation: false) == .openNow(linkA)
-    )
-
-    // Two links during one dismissal: first dismisses & queues A, second queues B while dismissing!
-    #expect(
-      MapLinkDisposition.evaluate(
-        url: urlA, modal: .settings(.about), selectingLocation: false, isDismissingModal: false)
-        == .dismissAndQueue(linkA))
-    #expect(
-      MapLinkDisposition.evaluate(
-        url: urlB, modal: nil, selectingLocation: false, isDismissingModal: true)
-        == .queueWhileDismissing(linkB))
-
-    // Read-only modals dismiss cleanly.
-    for readOnly: MapModal in [
-      .link(existingLink), .share(samplePlace), .cluster([samplePlace]),
-      .mapAppearance(nil), .settings(.language), .settings(.searchType),
-      .settings(.source), .settings(.about),
-    ] {
-      #expect(
-        MapLinkDisposition.evaluate(url: urlA, modal: readOnly, selectingLocation: false)
-          == .dismissAndQueue(linkA))
+    guard case .opened(let cachedMarker, access: .publicPlace(cachedFailure: .network)) = resolved
+    else {
+      Issue.record("Expected offline public cache hit with .network, got \(resolved)")
+      return
     }
 
-    // Active edit modals (including range editor & iPad SettingsHome which can push range) are protected.
+    let deferred = OriginDeferredMarkers(baseURL: origin)
+    let store = PlaceStore(api: deferred, language: "en", offlineCache: cache)
+    store.selectResolvedPublic(cachedMarker, cachedFailure: .network)
+    #expect(store.selectedPlace?.id == "701")
+    #expect(store.detailState == .failed(.network))
+    #expect(await deferred.count() == 0)
+    store.stop()
+  }
+
+  // MARK: - P2-1: Dismissing One Banner Reveals Independent Viewport Failure & Prunes Per-Source
+
+  @Test func dismissingResultsBannerRevealsIndependentViewportFailureAndPrunesPerSource() {
+    let resultsBanner = MapBannerFailure(source: .results, failure: .network)
+    let viewportBanner = MapBannerFailure(source: .viewport, failure: .rateLimited)
+
+    // Both results and viewport failed while detail is open -> results surfaces first.
+    let first = MapErrorPresentation.bannerFailure(
+      accountDetail: .idle, storeDetail: .loaded,
+      results: .failed(.network), viewport: .failed(.rateLimited),
+      hasSelectedPlace: true, usingAccountDetail: false, hasBrowse: true,
+      showingBookmarks: false, selectingLocation: false,
+      usesSidebar: true, sidebarContentVisible: true, detent: .expanded,
+      dismissed: []
+    )
+    #expect(first == resultsBanner)
+
+    // Dismissing results MUST immediately reveal the independent viewport failure!
+    let second = MapErrorPresentation.bannerFailure(
+      accountDetail: .idle, storeDetail: .loaded,
+      results: .failed(.network), viewport: .failed(.rateLimited),
+      hasSelectedPlace: true, usingAccountDetail: false, hasBrowse: true,
+      showingBookmarks: false, selectingLocation: false,
+      usesSidebar: true, sidebarContentVisible: true, detent: .expanded,
+      dismissed: [resultsBanner]
+    )
+    #expect(second == viewportBanner)
+
+    // Unrelated viewport recovery MUST NOT bring back the dismissed results banner.
+    let prunedAfterViewportLoads = MapErrorPresentation.pruneDismissed(
+      [resultsBanner],
+      accountDetail: .idle, storeDetail: .loaded,
+      results: .failed(.network), viewport: .loaded)
+    #expect(prunedAfterViewportLoads == [resultsBanner])
+
+    // Retrying results (.loading) prunes the dismissed entry so a later failure reappears.
+    let prunedAfterResultsRetry = MapErrorPresentation.pruneDismissed(
+      [resultsBanner],
+      accountDetail: .idle, storeDetail: .loaded,
+      results: .loading, viewport: .loaded)
+    #expect(prunedAfterResultsRetry.isEmpty)
+  }
+
+  // MARK: - P1-1, P1-2, P1-3: Scope Invalidation, Two-Links Before Presentation, Guest/Expired 401
+
+  @Test func incomingDeepLinkReplacesUnpresentedModalInPlaceAndProtectsTransitions() throws {
+    let urlA = try #require(URL(string: "https://lycoris-map.com/maps?markerId=42"))
+    let urlB = try #require(URL(string: "https://lycoris-map.com/maps?markerId=99"))
+    let linkA = try #require(PlaceLink(url: urlA))
+    let linkB = try #require(PlaceLink(url: urlB))
+
+    // Link B arrives after Link A set modal = .link(A), BEFORE SwiftUI presented A -> replaces in-place!
+    #expect(
+      MapLinkDisposition.evaluate(
+        url: urlB,
+        modal: .link(QueuedPlaceLink(link: linkA, ownerPublicId: nil)),
+        selectingLocation: false,
+        isModalPresented: false,
+        isDismissingModal: false
+      ) == .openNow(linkB))
+
+    // Once A IS onscreen, Link B dismisses & queues; Link C during dismissal queues cleanly.
+    #expect(
+      MapLinkDisposition.evaluate(
+        url: urlB,
+        modal: .link(QueuedPlaceLink(link: linkA, ownerPublicId: nil)),
+        selectingLocation: false,
+        isModalPresented: true,
+        isDismissingModal: false
+      ) == .dismissAndQueue(linkB))
+    #expect(
+      MapLinkDisposition.evaluate(
+        url: urlB,
+        modal: nil,
+        selectingLocation: false,
+        isModalPresented: false,
+        isDismissingModal: true
+      ) == .queueWhileDismissing(linkB))
+
+    // Protected range / SettingsHome / account / contribution / protected transitions return .error.
     for protected: MapModal in [
       .settings(.range), .settingsHome, .account(.profile), .contribution(editID: nil),
     ] {
       #expect(
-        MapLinkDisposition.evaluate(url: urlA, modal: protected, selectingLocation: false) == .error)
+        MapLinkDisposition.evaluate(
+          url: urlA, modal: protected, selectingLocation: false, isModalPresented: true) == .error)
     }
 
-    // P1-2: External queued public link survives guest 401 (nil -> nil); account submission link does not survive logout.
-    let externalQueued = QueuedPlaceLink(link: linkA, ownerPublicId: nil)
-    #expect(externalQueued.survivesIdentityChange(currentOwner: nil))
-    #expect(externalQueued.survivesIdentityChange(currentOwner: "owner-1"))
+    // External active link survives A -> nil 401; account-scoped submission link does not.
+    let externalLink = QueuedPlaceLink(link: linkA, ownerPublicId: nil)
+    #expect(externalLink.survivesIdentityChange(currentOwner: nil))
+    let submissionLink = QueuedPlaceLink(link: linkA, ownerPublicId: "owner-1")
+    #expect(!submissionLink.survivesIdentityChange(currentOwner: nil))
 
-    let submissionQueued = QueuedPlaceLink(link: linkA, ownerPublicId: "owner-1")
-    #expect(submissionQueued.survivesIdentityChange(currentOwner: "owner-1"))
-    #expect(!submissionQueued.survivesIdentityChange(currentOwner: nil))
-    #expect(!submissionQueued.survivesIdentityChange(currentOwner: "owner-2"))
+    // AccountPresentationScope invalidates Share & Navigate on owner or epoch change.
+    let epoch1 = UUID()
+    let epoch2 = UUID()
+    let scope = AccountPresentationScope(owner: "owner-1", epoch: epoch1)
+    #expect(scope.matches(owner: "owner-1", epoch: epoch1))
+    #expect(!scope.matches(owner: "owner-1", epoch: epoch2))
+    #expect(!scope.matches(owner: nil, epoch: epoch1))
+    #expect(!scope.matches(owner: "owner-2", epoch: epoch1))
   }
 
   // MARK: - Localization
@@ -496,6 +542,30 @@ private struct StubMarkerService: MarkerServing {
   }
 }
 
+private actor OriginDeferredMarkers: MarkerServing {
+  nonisolated let baseURL: URL?
+  private var requests: [Int] = []
+  private var pending: [Int: CheckedContinuation<[Marker], any Error>] = [:]
+
+  init(baseURL: URL) { self.baseURL = baseURL }
+
+  func markers(_ query: MarkerQuery, language: String) async throws -> [Marker] {
+    try await enqueue()
+  }
+  func detail(id: Int64, language: String) async throws -> Marker {
+    try await enqueue()[0]
+  }
+  private func enqueue() async throws -> [Marker] {
+    let index = requests.count
+    requests.append(index)
+    return try await withCheckedThrowingContinuation { pending[index] = $0 }
+  }
+  func finish(_ index: Int, _ result: Result<[Marker], any Error>) {
+    pending.removeValue(forKey: index)?.resume(with: result)
+  }
+  func count() -> Int { requests.count }
+}
+
 /// Deterministic two-way handshake gate that never drops results or hangs regardless of scheduling order.
 private actor DeferredFetchGate {
   private var entered = false
@@ -535,37 +605,55 @@ private actor DeferredFetchGate {
 
 private actor StubLinkAccountService: AccountServing {
   nonisolated let baseURL: URL?
+  nonisolated let tracksPersistentSession: Bool
   private nonisolated let ownerBox = Mutex<String?>(nil)
   var identity: String?
   var privateMarkers: [Int64: Marker]
+  var favoriteList: [Marker]
   var failMeOffline: Bool
   var failMeError: (any Error)?
+  var failFavorites401 = false
+  var loginSucceedsButMeTimesOut = false
   let markerGate: DeferredFetchGate?
 
   init(
     baseURL: URL?,
     identity: String? = "owner-1",
     privateMarkers: [Int64: Marker] = [:],
+    favoriteList: [Marker] = [],
     failMeOffline: Bool = false,
     failMeError: (any Error)? = nil,
-    markerGate: DeferredFetchGate? = nil
+    markerGate: DeferredFetchGate? = nil,
+    tracksPersistentSession: Bool = false
   ) {
     self.baseURL = baseURL
     self.identity = identity
     self.privateMarkers = privateMarkers
+    self.favoriteList = favoriteList
     self.failMeOffline = failMeOffline
     self.failMeError = failMeError
     self.markerGate = markerGate
+    self.tracksPersistentSession = tracksPersistentSession
   }
 
   func setFailMeOffline(_ value: Bool) { failMeOffline = value }
   func setIdentity(_ value: String?) { identity = value }
+  func setFavoriteList(_ value: [Marker]) { favoriteList = value }
+  func setFailFavorites401(_ value: Bool) { failFavorites401 = value }
+  func setLoginSucceedsButMeTimesOut(_ value: Bool) { loginSucceedsButMeTimesOut = value }
 
   nonisolated func clearSession() { ownerBox.withLock { $0 = nil } }
   nonisolated func recordSessionOwner(_ publicId: String) { ownerBox.withLock { $0 = publicId } }
   nonisolated func persistedSessionOwner() -> String? { ownerBox.withLock { $0 } }
 
   func send(_ request: AccountRequest) async throws -> Data {
+    if request.method == "POST", request.path == "api/login" {
+      if loginSucceedsButMeTimesOut {
+        identity = "owner-1"
+        failMeError = URLError(.timedOut)
+      }
+      return Data(#"{"code":0,"data":{"publicId":"owner-1","username":"owner"}}"#.utf8)
+    }
     if request.method == "POST", request.path == "api/logout" {
       identity = nil
       clearSession()
@@ -577,10 +665,11 @@ private actor StubLinkAccountService: AccountServing {
       guard let identity else { throw AccountFailure(status: 401) }
       return Data("{\"code\":0,\"data\":{\"publicId\":\"\(identity)\",\"username\":\"owner\"}}".utf8)
     }
-    if request.path == "api/markers/me/favorites/details"
-      || request.path == "api/markers/me/created"
-      || request.path == "api/markers/me/submissions"
-    {
+    if request.path == "api/markers/me/favorites/details" {
+      if failFavorites401 { throw AccountFailure(status: 401) }
+      return try JSONEncoder().encode(favoriteList)
+    }
+    if request.path == "api/markers/me/created" || request.path == "api/markers/me/submissions" {
       return Data("[]".utf8)
     }
     if request.path.hasPrefix("api/markers/"),

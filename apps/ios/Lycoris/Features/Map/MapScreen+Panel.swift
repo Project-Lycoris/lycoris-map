@@ -138,7 +138,7 @@ extension MapScreen {
           if store.isPreview {
             showsUnavailableAction = true
           } else {
-            modal = .share(selectedPlace)
+            modal = .share(selectedPlace, scope: activeAccountPresentationScope)
           }
         },
         onNavigate: { navigate(selectedPlace) },

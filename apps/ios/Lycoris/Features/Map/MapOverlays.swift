@@ -1,32 +1,17 @@
 import SwiftUI
 
-enum MapModal: Identifiable {
-  case account(AccountDestination)
-  case share(PlacePresentation)
-  case cluster([PlacePresentation])
-  case contribution(editID: Int64? = nil)
-  case settings(SettingsDestination)
-  case settingsHome
-  case mapAppearance(GeoPoint?)
-  case link(PlaceLink)
+struct AccountPresentationScope: Equatable, Sendable {
+  let owner: String
+  let epoch: UUID
 
-  var id: String {
-    switch self {
-    case .account: "account"
-    case .share(let place): "share-\(place.id)"
-    case .cluster(let places): "cluster-\(places.map(\.id).joined(separator: "-"))"
-    case .contribution(let id): "contribution-\(id.map(String.init) ?? "new")"
-    case .settingsHome: "settings-home"
-    case .settings(let destination): "settings-\(destination.rawValue)"
-    case .mapAppearance: "map-appearance"
-    case .link(let link): "link-\(link.id)"
-    }
+  func matches(owner currentOwner: String?, epoch currentEpoch: UUID) -> Bool {
+    owner == currentOwner && epoch == currentEpoch
   }
 }
 
 struct QueuedPlaceLink: Equatable, Sendable {
   let link: PlaceLink
-  /// `nil` for external Universal Links / custom URLs (public-first, survives guest 401);
+  /// `nil` for external Universal Links / custom URLs (public-first, survives guest/expired 401);
   /// set for account-scoped navigation (e.g. My Submissions) so logout/switch discards it.
   let ownerPublicId: String?
 
@@ -36,9 +21,34 @@ struct QueuedPlaceLink: Equatable, Sendable {
   }
 }
 
+enum MapModal: Identifiable {
+  case account(AccountDestination)
+  case share(PlacePresentation, scope: AccountPresentationScope? = nil)
+  case cluster([PlacePresentation])
+  case contribution(editID: Int64? = nil)
+  case settings(SettingsDestination)
+  case settingsHome
+  case mapAppearance(GeoPoint?)
+  case link(QueuedPlaceLink)
+
+  var id: String {
+    switch self {
+    case .account: "account"
+    case .share(let place, _): "share-\(place.id)"
+    case .cluster(let places): "cluster-\(places.map(\.id).joined(separator: "-"))"
+    case .contribution(let id): "contribution-\(id.map(String.init) ?? "new")"
+    case .settingsHome: "settings-home"
+    case .settings(let destination): "settings-\(destination.rawValue)"
+    case .mapAppearance: "map-appearance"
+    case .link(let pending): "link-\(pending.link.id)"
+    }
+  }
+}
+
 struct PendingNavigation {
   let place: PlacePresentation
   let apps: [NavigationApp]
+  var scope: AccountPresentationScope? = nil
 }
 
 enum ContributionIntent {
@@ -46,8 +56,8 @@ enum ContributionIntent {
   case edit(Int64)
 }
 
-struct MapBannerFailure: Equatable, Sendable {
-  enum Source: Equatable, Sendable {
+struct MapBannerFailure: Hashable, Sendable {
+  enum Source: Hashable, Sendable {
     case accountDetail
     case storeDetail
     case results
@@ -59,7 +69,8 @@ struct MapBannerFailure: Equatable, Sendable {
 }
 
 /// Decides which failure (if any) should be surfaced in the floating top error notice,
-/// suppressing ONLY the specific failure source already rendered inline by the visible UI.
+/// suppressing ONLY the specific failure source already rendered inline and skipping
+/// failures the user explicitly dismissed until their source state changes.
 enum MapErrorPresentation {
   static func bannerFailure(
     accountDetail: PlaceStore.LoadState,
@@ -73,7 +84,8 @@ enum MapErrorPresentation {
     selectingLocation: Bool,
     usesSidebar: Bool,
     sidebarContentVisible: Bool,
-    detent: MapPanelDetent
+    detent: MapPanelDetent,
+    dismissed: Set<MapBannerFailure> = []
   ) -> MapBannerFailure? {
     let inlinePanelVisible =
       !selectingLocation && (usesSidebar ? sidebarContentVisible : detent != .collapsed)
@@ -101,10 +113,35 @@ enum MapErrorPresentation {
     ]
     for (source, state) in candidates where source != inlineSource {
       if case .failed(let failure) = state {
-        return MapBannerFailure(source: source, failure: failure)
+        let candidate = MapBannerFailure(source: source, failure: failure)
+        if !dismissed.contains(candidate) {
+          return candidate
+        }
       }
     }
     return nil
+  }
+
+  /// Retains only dismissed entries whose source is still in that exact failure state,
+  /// so unrelated load-state transitions never re-open a dismissed banner while retrying
+  /// the dismissed source cleanly resets it.
+  static func pruneDismissed(
+    _ dismissed: Set<MapBannerFailure>,
+    accountDetail: PlaceStore.LoadState,
+    storeDetail: PlaceStore.LoadState,
+    results: PlaceStore.LoadState,
+    viewport: PlaceStore.LoadState
+  ) -> Set<MapBannerFailure> {
+    dismissed.filter { item in
+      let currentState: PlaceStore.LoadState =
+        switch item.source {
+        case .accountDetail: accountDetail
+        case .storeDetail: storeDetail
+        case .results: results
+        case .viewport: viewport
+        }
+      return currentState == .failed(item.failure)
+    }
   }
 }
 
@@ -118,6 +155,7 @@ enum MapLinkDisposition: Equatable {
     url: URL,
     modal: MapModal?,
     selectingLocation: Bool,
+    isModalPresented: Bool = true,
     isDismissingModal: Bool = false
   ) -> MapLinkDisposition {
     guard let link = PlaceLink(url: url), !selectingLocation else {
@@ -132,7 +170,9 @@ enum MapLinkDisposition: Equatable {
     switch modal {
     case .link, .share, .cluster, .mapAppearance,
       .settings(.language), .settings(.searchType), .settings(.source), .settings(.about):
-      return .dismissAndQueue(link)
+      // If SwiftUI has not yet presented the pending modal, replace it in-place rather
+      // than toggling modal -> nil (which could coalesce without firing `onDismiss`).
+      return isModalPresented ? .dismissAndQueue(link) : .openNow(link)
     case .settings(.range), .settingsHome, .account, .contribution:
       return .error
     }
@@ -195,7 +235,7 @@ struct MapErrorNotice: View {
             Text("Try again")
               .font(.subheadline.weight(.medium))
               .foregroundStyle(Color.accentColor)
-              .frame(minHeight: 44, alignment: .leading)
+              .frame(minWidth: 44, minHeight: 44, alignment: .leading)
               .contentShape(Rectangle())
           }
           .buttonStyle(.plain)

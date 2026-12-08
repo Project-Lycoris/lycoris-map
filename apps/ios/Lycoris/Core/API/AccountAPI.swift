@@ -63,16 +63,23 @@ struct AccountRequest: Sendable {
 
 protocol AccountServing: Sendable {
   var baseURL: URL? { get }
+  var tracksPersistentSession: Bool { get }
   func send(_ request: AccountRequest) async throws -> Data
   func clearSession()
   func recordSessionOwner(_ publicId: String)
   func persistedSessionOwner() -> String?
+  func hasValidLocalSession(for owner: String) -> Bool
 }
 
 extension AccountServing {
+  var tracksPersistentSession: Bool { false }
   func clearSession() {}
   func recordSessionOwner(_ publicId: String) {}
   func persistedSessionOwner() -> String? { nil }
+  func hasValidLocalSession(for owner: String) -> Bool {
+    guard tracksPersistentSession else { return true }
+    return persistedSessionOwner() == owner
+  }
 }
 
 /// Only this session carries account cookies. Cookies live in an isolated ephemeral
@@ -103,6 +110,8 @@ struct AccountAPI: AccountServing {
     self.session = session ?? URLSession(configuration: configuration)
   }
 
+  var tracksPersistentSession: Bool { cookieVault != nil }
+
   func clearSession() {
     cookieVault?.clear(from: cookieStorage)
   }
@@ -113,6 +122,11 @@ struct AccountAPI: AccountServing {
 
   func persistedSessionOwner() -> String? {
     cookieVault?.loadOwner(matching: cookieStorage)
+  }
+
+  func hasValidLocalSession(for owner: String) -> Bool {
+    guard let cookieVault else { return true }
+    return cookieVault.loadOwner(matching: cookieStorage) == owner
   }
 
   func send(_ input: AccountRequest) async throws -> Data {
@@ -142,7 +156,9 @@ struct AccountAPI: AccountServing {
     if response.value(forHTTPHeaderField: "Set-Cookie") != nil,
       let storage = cookieStorage
     {
-      try cookieVault?.save(from: storage)
+      let detectedSessionName = Self.detectSessionCookieName(
+        from: response, path: input.path, fallbackURL: request.url ?? baseURL)
+      try cookieVault?.save(from: storage, sessionCookieName: detectedSessionName)
     }
     guard (200..<300).contains(response.statusCode) else {
       let decoded = try? JSONDecoder().decode(ServiceErrorBody.self, from: data)
@@ -154,6 +170,27 @@ struct AccountAPI: AccountServing {
         retryAfterSeconds: headerRetry ?? decoded?.data?.retryAfterSeconds)
     }
     return data
+  }
+
+  private static func detectSessionCookieName(
+    from response: HTTPURLResponse, path: String, fallbackURL: URL
+  ) -> String? {
+    guard ["api/login", "api/register"].contains(path) else { return nil }
+    var headers: [String: String] = [:]
+    for (k, v) in response.allHeaderFields {
+      if let key = k as? String, let value = v as? String { headers[key] = value }
+    }
+    let setCookies = HTTPCookie.cookies(
+      withResponseHeaderFields: headers, for: response.url ?? fallbackURL)
+    let persistentHttpOnly = setCookies.filter { cookie in
+      cookie.isHTTPOnly && !cookie.isSessionOnly && (cookie.expiresDate ?? .distantPast) > Date()
+    }
+    if persistentHttpOnly.contains(where: { $0.name == SessionCookieVault.defaultSessionCookieName })
+    {
+      return SessionCookieVault.defaultSessionCookieName
+    }
+    return persistentHttpOnly.first(where: { $0.name.localizedCaseInsensitiveContains("session") })?
+      .name
   }
 }
 

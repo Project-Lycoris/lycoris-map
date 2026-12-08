@@ -16,6 +16,7 @@ actor OfflinePlaceCache {
 
   private let directory: URL
   private let maxPublicMarkers: Int
+  private var publicGeneration = UUID()
   private var privateGeneration = UUID()
 
   init(directory: URL? = nil, maxPublicMarkers: Int = 500) {
@@ -28,7 +29,12 @@ actor OfflinePlaceCache {
 
   // MARK: - Public Viewport Cache
 
-  func savePublicMarkers(_ markers: [Marker], origin: URL, language: String) {
+  func currentPublicGeneration() -> UUID { publicGeneration }
+
+  func savePublicMarkers(
+    _ markers: [Marker], origin: URL, language: String, generation: UUID? = nil
+  ) {
+    if let generation, generation != publicGeneration { return }
     let publicOnly = markers.filter { marker in
       guard marker.id > 0, marker.point != nil else { return false }
       if marker.isPublic == false { return false }
@@ -68,6 +74,7 @@ actor OfflinePlaceCache {
   }
 
   func removePublicMarker(id: Int64, origin: URL) {
+    publicGeneration = UUID()
     let prefix = "public_viewport_\(Self.hashKey(origin.absoluteString))_"
     guard let files = try? FileManager.default.contentsOfDirectory(
       at: directory, includingPropertiesForKeys: nil)
@@ -102,6 +109,7 @@ actor OfflinePlaceCache {
 
   func removeFavorite(id: Int64, origin: URL, owner: String) {
     guard !owner.isEmpty else { return }
+    privateGeneration = UUID()
     let prefix =
       "favorites_\(Self.hashKey(origin.absoluteString))_\(Self.hashKey(owner))_"
     guard let files = try? FileManager.default.contentsOfDirectory(

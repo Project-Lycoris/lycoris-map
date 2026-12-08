@@ -162,6 +162,20 @@ final class AccountStore {
     }
   }
 
+  /// Revalidates that an unexpired local session cookie backs either the live signed-in user
+  /// or the read-only offline cache. Immediately expires and wipes private state if lapsed.
+  @discardableResult
+  func revalidateActiveSession() -> Bool {
+    if let owner = user?.publicId {
+      guard api.hasValidLocalSession(for: owner) else {
+        expire()
+        return false
+      }
+      return true
+    }
+    return revalidateOfflineOwner() != nil
+  }
+
   /// Revalidates that an unexpired persisted session cookie still backs the offline cache.
   /// If the local cookie has expired or belongs to another owner, immediately wipes read-only
   /// favorites, offline selections, and private disk snapshots.
@@ -246,6 +260,8 @@ final class AccountStore {
     isBusy = true
     invalidatePrivateData()
     user = nil
+    hasVerifiedIdentity = false
+    lastRestoreFailure = nil
     message = nil
     defer {
       isBusy = false
@@ -631,6 +647,11 @@ final class AccountStore {
           libraryGeneration = UUID()
           bookmarks.removeAll { $0.id == marker.id }
           created.removeAll { $0.id == marker.id }
+          if let cache = offlineCache, let origin = api.baseURL {
+            enqueueCacheOp {
+              await cache.removeFavorite(id: marker.id, origin: origin, owner: owner)
+            }
+          }
           reloadLibrary()
         }
         if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
@@ -649,6 +670,25 @@ final class AccountStore {
         detailState = .failed(failure)
       }
     }
+  }
+
+  /// Evicts a marker denied with an authenticated 404 from this owner's in-memory library
+  /// and all-language offline favorite snapshots so it cannot be reopened offline later.
+  func removeUnavailableMarker(_ id: Int64, owner: String, token: UUID) async {
+    guard matches(owner, token) else { return }
+    libraryTask?.cancel()
+    libraryGeneration = UUID()
+    bookmarks.removeAll { $0.id == id }
+    created.removeAll { $0.id == id }
+    if selectedMarker?.id == id { closeDetail() }
+    if let cache = offlineCache, let origin = api.baseURL {
+      enqueueCacheOp {
+        await cache.removeFavorite(id: id, origin: origin, owner: owner)
+      }
+      await cacheOpsTask?.value
+    }
+    guard matches(owner, token) else { return }
+    reloadLibrary()
   }
 
   func deleteMarker(_ id: Int64) async -> Bool {
@@ -834,9 +874,12 @@ final class AccountStore {
       return true
     } catch {
       if (error as? AccountFailure)?.status == 401 {
+        lastRestoreFailure = nil
         expire()
         return true
       } else {
+        hasVerifiedIdentity = false
+        lastRestoreFailure = Self.mapRestoreFailure(error)
         message = failureMessage(error)
         return false
       }

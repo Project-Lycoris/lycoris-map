@@ -6,6 +6,7 @@ import Synchronization
 /// Snapshot only this service's persistent cookies synchronously in the device-only Keychain.
 struct SessionCookieVault: Sendable {
   let origin: URL
+  static let defaultSessionCookieName = "LYCORIS_SESSION"
   private static let service = "com.lycoris.maps.session-cookies"
   private static let installSentinelKey = "com.lycoris.maps.session-cookies.installed"
   private static let vaultLock = Mutex<Void>(())
@@ -27,6 +28,13 @@ struct SessionCookieVault: Sendable {
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: Self.service,
       kSecAttrAccount as String: "owner:\(origin.absoluteString)",
+    ]
+  }
+  private var sessionCookieNameKey: [String: Any] {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: Self.service,
+      kSecAttrAccount as String: "session-cookie-name:\(origin.absoluteString)",
     ]
   }
 
@@ -77,7 +85,7 @@ struct SessionCookieVault: Sendable {
     }
   }
 
-  func save(from storage: HTTPCookieStorage) throws {
+  func save(from storage: HTTPCookieStorage, sessionCookieName: String? = nil) throws {
     try Self.vaultLock.withLock { _ in
       let cookies = storage.cookies(for: cookieURL) ?? []
       let data = try Self.encode(cookies)
@@ -94,7 +102,12 @@ struct SessionCookieVault: Sendable {
       } else if status != errSecSuccess {
         throw SessionStorageFailure(status: status)
       }
-      if !Self.hasValidPersistentCookie(in: cookies) {
+      if let sessionCookieName, !sessionCookieName.isEmpty {
+        storeKeychainString(sessionCookieName, for: sessionCookieNameKey)
+      }
+      let expectedName = sessionCookieName ?? loadKeychainString(for: sessionCookieNameKey)
+        ?? Self.defaultSessionCookieName
+      if !Self.hasValidSessionCookie(in: cookies, sessionCookieName: expectedName) {
         SecItemDelete(ownerKey as CFDictionary)
       }
     }
@@ -120,18 +133,15 @@ struct SessionCookieVault: Sendable {
   /// Returns the last verified owner publicId ONLY when a valid unexpired session cookie exists.
   func loadOwner(matching storage: HTTPCookieStorage?, now: Date = Date()) -> String? {
     Self.vaultLock.withLock { _ in
+      let expectedName = loadKeychainString(for: sessionCookieNameKey)
+        ?? Self.defaultSessionCookieName
       guard let storage,
-        Self.hasValidPersistentCookie(in: storage.cookies(for: cookieURL) ?? [], now: now)
+        Self.hasValidSessionCookie(
+          in: storage.cookies(for: cookieURL) ?? [],
+          sessionCookieName: expectedName,
+          now: now)
       else { return nil }
-      var query = ownerKey
-      query[kSecReturnData as String] = true
-      query[kSecMatchLimit as String] = kSecMatchLimitOne
-      var value: CFTypeRef?
-      guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
-        let data = value as? Data,
-        let owner = String(data: data, encoding: .utf8),
-        !owner.isEmpty
-      else { return nil }
+      guard let owner = loadKeychainString(for: ownerKey), !owner.isEmpty else { return nil }
       return owner
     }
   }
@@ -146,14 +156,47 @@ struct SessionCookieVault: Sendable {
       }
       SecItemDelete(key as CFDictionary)
       SecItemDelete(ownerKey as CFDictionary)
+      SecItemDelete(sessionCookieNameKey as CFDictionary)
     }
   }
 
-  private static func hasValidPersistentCookie(in cookies: [HTTPCookie], now: Date = Date()) -> Bool
-  {
+  private func storeKeychainString(_ value: String, for itemKey: [String: Any]) {
+    guard let data = value.data(using: .utf8) else { return }
+    let attributes: [String: Any] = [
+      kSecValueData as String: data,
+      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+    ]
+    let status = SecItemUpdate(itemKey as CFDictionary, attributes as CFDictionary)
+    if status == errSecItemNotFound {
+      var item = itemKey
+      item.merge(attributes) { _, new in new }
+      SecItemAdd(item as CFDictionary, nil)
+    }
+  }
+
+  private func loadKeychainString(for itemKey: [String: Any]) -> String? {
+    var query = itemKey
+    query[kSecReturnData as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    var value: CFTypeRef?
+    guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
+      let data = value as? Data
+    else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+
+  static func hasValidSessionCookie(
+    in cookies: [HTTPCookie],
+    sessionCookieName: String = defaultSessionCookieName,
+    now: Date = Date()
+  ) -> Bool {
     cookies.contains { cookie in
-      guard let expires = cookie.expiresDate else { return false }
-      return expires > now && !cookie.isSessionOnly
+      guard cookie.name == sessionCookieName,
+        cookie.isHTTPOnly,
+        !cookie.isSessionOnly,
+        let expires = cookie.expiresDate
+      else { return false }
+      return expires > now
     }
   }
 

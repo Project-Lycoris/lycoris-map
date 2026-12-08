@@ -48,14 +48,48 @@ extension MapScreen {
     account.updateLanguage(preferences.language.rawValue)
   }
 
+  var activeAccountPresentationScope: AccountPresentationScope? {
+    guard account.selectedMarker != nil else { return nil }
+    guard let owner = account.user?.publicId ?? account.selectedOfflineOwner, !owner.isEmpty
+    else { return nil }
+    return AccountPresentationScope(owner: owner, epoch: account.epoch)
+  }
+
+  func dismissModalForTransition() {
+    guard let current = modal else { return }
+    if presentedModalID == current.id {
+      dismissingModalForLink = true
+    }
+    modal = nil
+  }
+
+  func invalidatePrivatePresentations() {
+    let currentOwner = account.user?.publicId ?? account.selectedOfflineOwner
+    let currentEpoch = account.epoch
+    if let navScope = pendingNavigation?.scope,
+      !navScope.matches(owner: currentOwner, epoch: currentEpoch)
+    {
+      pendingNavigation = nil
+    }
+    if case .share(_, let shareScope) = modal, let shareScope,
+      !shareScope.matches(owner: currentOwner, epoch: currentEpoch)
+    {
+      dismissModalForTransition()
+    }
+  }
+
   func handleOpenURL(_ url: URL) {
+    let protectedTransition =
+      selectingLocation || chooseLocationAfterDismiss || queuedContribution != nil
+    let modalCurrentlyPresented = modal != nil && presentedModalID == modal?.id
     switch MapLinkDisposition.evaluate(
-      url: url, modal: modal, selectingLocation: selectingLocation,
+      url: url, modal: modal, selectingLocation: protectedTransition,
+      isModalPresented: modalCurrentlyPresented,
       isDismissingModal: dismissingModalForLink)
     {
     case .openNow(let link):
       isSearchFocused = false
-      modal = .link(link)
+      modal = .link(QueuedPlaceLink(link: link, ownerPublicId: nil))
     case .dismissAndQueue(let link):
       isSearchFocused = false
       queuedLink = QueuedPlaceLink(link: link, ownerPublicId: nil)
@@ -71,10 +105,19 @@ extension MapScreen {
 
   func openResolvedLink(_ marker: Marker, access: PlaceLinkAccess) {
     switch access {
-    case .publicPlace:
-      selectPlace(store.presentation(marker))
+    case .publicPlace(let cachedFailure):
+      sidebarContentVisible = true
+      cancelVoiceSearch()
+      account.closeDetail()
+      isSearchFocused = false
+      withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86)) {
+        store.selectResolvedPublic(marker, cachedFailure: cachedFailure)
+        detent = .nearby
+      }
     case .authenticated(let owner, let token):
-      guard account.user?.publicId == owner, account.epoch == token else { return }
+      guard account.user?.publicId == owner, account.epoch == token,
+        account.revalidateActiveSession()
+      else { return }
       selectAccountPlace(marker)
     case .offlineFavorite(let owner, let token):
       guard account.selectOfflineFavorite(marker, owner: owner, token: token) else { return }
@@ -110,16 +153,28 @@ extension MapScreen {
     }
   }
 
+  func matchingAccountMarker(for place: PlacePresentation) -> Marker? {
+    guard
+      account.user != nil || account.offlineCachedOwner != nil
+        || account.selectedOfflineOwner != nil
+    else { return nil }
+    if let selected = account.selectedMarker, String(selected.id) == place.id {
+      return selected
+    }
+    return (account.bookmarks + account.created).first(where: { String($0.id) == place.id })
+  }
+
   func selectPlace(_ place: PlacePresentation) {
-    sidebarContentVisible = true
-    cancelVoiceSearch()
-    if account.user != nil,
-      let marker = (account.bookmarks + account.created).first(where: { String($0.id) == place.id }
-      )
-    {
+    if let marker = matchingAccountMarker(for: place) {
       selectAccountPlace(marker)
       return
     }
+    // Private or unapproved markers must never enter the public PlaceStore.
+    if place.isPublic == false || (place.reviewStatus != nil && place.reviewStatus != "APPROVED") {
+      return
+    }
+    sidebarContentVisible = true
+    cancelVoiceSearch()
     account.closeDetail()
     isSearchFocused = false
     withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86)) {
@@ -195,7 +250,8 @@ extension MapScreen {
     if apps.count <= 1, let app = apps.first {
       launchNavigation(app, place: place)
     } else if !apps.isEmpty {
-      pendingNavigation = PendingNavigation(place: place, apps: apps)
+      pendingNavigation = PendingNavigation(
+        place: place, apps: apps, scope: activeAccountPresentationScope)
     }
   }
 
@@ -222,13 +278,14 @@ extension MapScreen {
       if modal != nil || dismissingModalForLink {
         queuedLink = pending
       } else {
-        modal = .link(link)
+        modal = .link(pending)
       }
     }
   }
 
   func selectAccountPlace(_ marker: Marker) {
     if account.user != nil {
+      guard account.revalidateActiveSession() else { return }
       sidebarContentVisible = true
       cancelVoiceSearch()
       isSearchFocused = false
