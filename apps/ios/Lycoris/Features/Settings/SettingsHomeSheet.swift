@@ -11,7 +11,9 @@ struct SettingsHomeSheet: View {
         row("Search Type", value: preferences.searchType.title(language: preferences.language),
             destination: .searchType)
         row("Searching Range", value: AppPreferences.radiusLabel(preferences.radius), destination: .range)
-        row("Map Source", value: String(appLocalized: "Apple Maps"), destination: .source)
+        row(
+          "Map Source", value: String(appLocalized: "Apple Maps", language: preferences.language),
+          destination: .source)
         row("About Lycoris Maps", value: "", destination: .about)
       }
       .environment(\.defaultMinListRowHeight, 44)

@@ -3,59 +3,82 @@ import MapKit
 import SwiftUI
 
 struct MapScreen: View {
-  @State private var preferences = AppPreferences()
-  @Namespace private var appearanceTransition
-  @State private var locationDenied = false
-  @State private var awaitsLocationAuthorization = false
-  @State private var linkError = false
-  @State private var voice = VoiceSearchController()
-  @State private var showsVoiceSearch = false
-  @State private var voiceTask: Task<Void, Never>?
-  @Environment(\.openURL) private var openURL
-  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-  @State private var detent: MapPanelDetent
-  @State private var sidebarDestination = MapSidebarDestination.search
-  @State private var sidebarContentVisible = true
-  @State private var store: PlaceStore
-  @State private var location = LocationProvider()
-  @State private var connectivity = ConnectivityMonitor()
-  @State private var mapCoordinates: MapCoordinateResolver
-  @State private var showsCoordinateError = false
-  @State private var account: AccountStore
-  @State private var contribution = ContributionStore()
-  @State private var measuredDetail: (id: String, height: CGFloat)?
-  @State private var selectingLocation = false
-  @State private var locationDraftID: UUID?
-  @State private var pickedLocation: GeoPoint?
-  @State private var locationPickFeedback = 0
-  @State private var screenCenter: GeoPoint?
-  @State private var contributionIntent: ContributionIntent?
-  @State private var queuedContribution: ContributionIntent?
-  @State private var queuedLink: PlaceLink?
-  @State private var chooseLocationAfterDismiss = false
-  @State private var contributionError: String?
-  @State private var modal: MapModal?
-  @State private var filterBarHeight: CGFloat = 0
-  @State private var pendingBookmark: Int64?
-  @State private var bookmarkIntent = UUID()
-  @State private var showsAccountError = false
-  @State private var dismissedPlaceFailure: PlaceFailure?
-  @Environment(\.scenePhase) private var scenePhase
+  @State var preferences = AppPreferences()
+  @Namespace var appearanceTransition
+  @State var locationDenied = false
+  @State var awaitsLocationAuthorization = false
+  @State var linkError = false
+  @State var voice = VoiceSearchController()
+  @State var showsVoiceSearch = false
+  @State var voiceTask: Task<Void, Never>?
+  @Environment(\.openURL) var openURL
+  @Environment(\.dynamicTypeSize) var dynamicTypeSize
+  @State var detent: MapPanelDetent
+  @State var sidebarDestination = MapSidebarDestination.search
+  @State var sidebarContentVisible = true
+  @State var store: PlaceStore
+  @State var location = LocationProvider()
+  @State var connectivity = ConnectivityMonitor()
+  @State var mapCoordinates: MapCoordinateResolver
+  @State var showsCoordinateError = false
+  @State var account: AccountStore
+  @State var contribution = ContributionStore()
+  @State var measuredDetail: (id: String, height: CGFloat)?
+  @State var selectingLocation = false
+  @State var locationDraftID: UUID?
+  @State var pickedLocation: GeoPoint?
+  @State var locationPickFeedback = 0
+  @State var screenCenter: GeoPoint?
+  @State var contributionIntent: ContributionIntent?
+  @State var queuedContribution: ContributionIntent?
+  @State var queuedLink: PlaceLink?
+  @State var chooseLocationAfterDismiss = false
+  @State var contributionError: String?
+  @State var modal: MapModal?
+  @State var filterBarHeight: CGFloat = 0
+  @State var pendingBookmark: Int64?
+  @State var bookmarkIntent = UUID()
+  @State var showsAccountError = false
+  @State var dismissedPlaceFailure: PlaceFailure?
+  @Environment(\.scenePhase) var scenePhase
   /// One shared clock for every place's real-time opening status. All rows,
   /// details and sheets read this instead of each starting their own timer.
-  @State private var metadataNow = Date()
-  @State private var showsLocationError = false
-  @State private var showsNavigationError = false
-  @State private var pendingNavigation: PendingNavigation?
-  private var selectedPlace: PlacePresentation? {
+  @State var metadataNow = Date()
+  @State var showsLocationError = false
+  @State var showsNavigationError = false
+  @State var pendingNavigation: PendingNavigation?
+  @State var showsUnavailableAction = false
+  let bookmarks: [PlacePresentation]
+  @GestureState var dragTranslation: CGFloat = 0
+  @State var contentDragTop: CGFloat?
+  @State var panelGestureGeneration = 0
+  @State var query = ""
+  @State var keyboardHeight: CGFloat = 0
+  @FocusState var isSearchFocused: Bool
+  @Environment(\.accessibilityReduceMotion) var reduceMotion
+  @Environment(\.accessibilityVoiceOverEnabled) var voiceOverEnabled
+  @ScaledMetric(relativeTo: .subheadline) var searchHeight: CGFloat = 38
+  @ScaledMetric(relativeTo: .body) var cardHeight: CGFloat = 66
+  @ScaledMetric(relativeTo: .title3) var titleHeight: CGFloat = 24
+
+  var selectedPlace: PlacePresentation? {
     account.selectedMarker.map { store.presentation($0) } ?? store.selectedPlace
   }
-  private var placeFailure: PlaceFailure? {
-    for state in [account.detailState, store.detailState, store.resultsState, store.viewportState] {
-      if case .failed(let failure) = state { return failure }
-    }
-    return nil
+
+  var showingBookmarks: Bool {
+    sidebarDestination == .bookmarks
+      && (account.user != nil || !account.bookmarks.isEmpty || account.offlineCachedOwner != nil)
   }
+
+  private var rawPlaceFailure: PlaceFailure? {
+    MapErrorPresentation.rawFailure(
+      accountDetail: account.detailState,
+      storeDetail: store.detailState,
+      results: store.resultsState,
+      viewport: store.viewportState
+    )
+  }
+
   private var mapPlaces: [PlacePresentation] {
     let base = store.filteredMapPlaces(at: metadataNow, preserving: selectedPlace?.id)
     if account.detailState == .failed(.unavailable), let removed = account.selectedMarker {
@@ -66,19 +89,6 @@ struct MapScreen: View {
     }
     return base.filter { $0.id != selected.id } + [selected]
   }
-  @State private var showsUnavailableAction = false
-  private let bookmarks: [PlacePresentation]
-  @GestureState private var dragTranslation: CGFloat = 0
-  @State private var contentDragTop: CGFloat?
-  @State private var panelGestureGeneration = 0
-  @State private var query = ""
-  @State private var keyboardHeight: CGFloat = 0
-  @FocusState private var isSearchFocused: Bool
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
-  @ScaledMetric(relativeTo: .subheadline) private var searchHeight: CGFloat = 38
-  @ScaledMetric(relativeTo: .body) private var cardHeight: CGFloat = 66
-  @ScaledMetric(relativeTo: .title3) private var titleHeight: CGFloat = 24
 
   init(
     initialDetent: MapPanelDetent = .collapsed, bookmarks: [PlacePresentation] = [],
@@ -146,6 +156,30 @@ struct MapScreen: View {
       let showsUserLocation =
         !store.isPreview && location.hasRequestedLocation && location.isAuthorized
       let isActive = scenePhase == .active
+      let filtersVisible =
+        !selectingLocation
+        && (adaptive.usesSidebar
+          || (detent != .expanded && !isSearchFocused && panelTop > layout.topInset + 90))
+      let filterLeading =
+        adaptive.usesSidebar
+        ? adaptive.leadingOcclusion(contentVisible: sidebarContentVisible)
+        : 0
+      let toolsOverlapTop =
+        adaptive.usesSidebar
+        || (toolsVisible
+          && panelTop - (selectedPlace == nil ? 240 : 210) < layout.topInset + 64)
+      let bannerFailure = MapErrorPresentation.bannerFailure(
+        accountDetail: account.detailState,
+        storeDetail: store.detailState,
+        results: store.resultsState,
+        viewport: store.viewportState,
+        hasSelectedPlace: selectedPlace != nil,
+        hasBrowse: store.browse != nil || store.pendingNearby != nil,
+        showingBookmarks: showingBookmarks,
+        usesSidebar: adaptive.usesSidebar,
+        sidebarContentVisible: sidebarContentVisible,
+        detent: detent
+      )
 
       ZStack(alignment: .topLeading) {
         NativeMapView(
@@ -175,18 +209,6 @@ struct MapScreen: View {
         .accessibilityIdentifier("map.canvas")
         .accessibilityHidden(!adaptive.usesSidebar && detent == .expanded && !selectingLocation)
 
-        let filtersVisible =
-          !selectingLocation
-          && (adaptive.usesSidebar
-            || (detent != .expanded && !isSearchFocused && panelTop > layout.topInset + 90))
-        let filterLeading =
-          adaptive.usesSidebar
-          ? adaptive.leadingOcclusion(contentVisible: sidebarContentVisible)
-          : 0
-        let toolsOverlapTop =
-          adaptive.usesSidebar
-          || (toolsVisible
-            && panelTop - (selectedPlace == nil ? 240 : 210) < layout.topInset + 64)
         if filtersVisible {
           MapFilterBar(
             selectedCategories: store.selectedCategories,
@@ -295,57 +317,35 @@ struct MapScreen: View {
         }
 
         if selectingLocation {
-          VStack {
-            HStack {
-              Button("Cancel") {
-                selectingLocation = false
-                locationDraftID = nil
-                pickedLocation = nil
-                if contribution.draft?.editable == true { modal = .contribution() }
-              }
-              .lycorisGlassButtonStyle().controlSize(.large)
-              .accessibilityIdentifier("contribution.cancel-location")
-              Spacer()
-              Button("Current location", systemImage: "location", action: locate)
-                .lycorisGlassButtonStyle().controlSize(.large).labelStyle(.iconOnly)
-            }
-            Spacer()
-            VStack(spacing: 12) {
-              Text("Tap the map to choose a location.")
-                .multilineTextAlignment(.center)
-                .accessibilityIdentifier("contribution.pick-location")
-              if voiceOverEnabled {
-                Button("Select map center") {
-                  if let screenCenter { pickLocation(screenCenter) }
-                }
-                .disabled(screenCenter == nil)
-              }
-            }
-            .padding().frame(maxWidth: .infinity).background(
-              .regularMaterial, in: .rect(cornerRadius: 26))
-          }
-          .padding(.horizontal).padding(.top, layout.topInset + 8)
-          .padding(.bottom, max(layout.bottomInset, 16))
-          .frame(width: layout.viewport.width, height: layout.viewport.height)
+          MapLocationPickerOverlay(
+            layout: layout,
+            voiceOverEnabled: voiceOverEnabled,
+            screenCenter: screenCenter,
+            onCancel: {
+              selectingLocation = false
+              locationDraftID = nil
+              pickedLocation = nil
+              if contribution.draft?.editable == true { modal = .contribution() }
+            },
+            onLocate: locate,
+            onPickCenter: pickLocation
+          )
         }
 
-        if let failure = placeFailure, dismissedPlaceFailure != failure {
+        if let failure = bannerFailure, dismissedPlaceFailure != failure {
           let noticeLeading = adaptive.usesSidebar && !selectingLocation ? filterLeading : 0
           let noticeTrailing: CGFloat = adaptive.usesSidebar && !selectingLocation ? 72 : 0
           let noticeY =
             max(layout.topInset, 8) + 6
             + (filtersVisible ? max(filterBarHeight, 52) + 6 : 0)
-          HStack(alignment: .top, spacing: 11) {
-            Text(failure.message).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
-            Button("Close", systemImage: "xmark") { dismissedPlaceFailure = failure }.labelStyle(
-              .iconOnly)
-          }
-          .padding(16)
-          .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+          MapErrorNotice(
+            failure: failure,
+            onRetry: { store.retryFailedRequests() },
+            onDismiss: { dismissedPlaceFailure = failure }
+          )
           .padding(.horizontal, adaptive.usesSidebar ? 12 : 22)
           .frame(width: max(0, layout.viewport.width - noticeLeading - noticeTrailing))
           .offset(x: noticeLeading, y: noticeY)
-          .accessibilityIdentifier("places.error-notice")
         }
       }
       .frame(width: layout.viewport.width, height: layout.viewport.height)
@@ -492,7 +492,7 @@ struct MapScreen: View {
           }
         }
       }
-      .onChange(of: placeFailure) { _, _ in dismissedPlaceFailure = nil }
+      .onChange(of: rawPlaceFailure) { _, _ in dismissedPlaceFailure = nil }
       .alert("Account", isPresented: $showsAccountError) {
         Button("OK", role: .cancel) {}
       } message: {
@@ -507,14 +507,7 @@ struct MapScreen: View {
       } message: {
         Text(contributionError ?? "")
       }
-      .onOpenURL { url in
-        guard let link = PlaceLink(url: url), modal == nil, !selectingLocation else {
-          linkError = true
-          return
-        }
-        isSearchFocused = false
-        modal = .link(link)
-      }
+      .onOpenURL(perform: handleOpenURL)
       .alert("Could not open place link", isPresented: $linkError) {
         Button("OK", role: .cancel) {}
       } message: {
@@ -681,799 +674,5 @@ struct MapScreen: View {
       .environment(\.locale, preferences.language.locale)
       .environment(\.lycorisAppLanguage, preferences.language)
       .environment(\.lycorisMetadataNow, metadataNow)
-  }
-
-  /// Refreshes the shared opening-status clock on every minute boundary while
-  /// the scene is active, and immediately on foreground return. Cancellation
-  /// (scene change, view teardown) exits the loop without leaving a timer. It
-  /// performs no network work and does not touch the map.
-  private func runMetadataClock() async {
-    guard scenePhase == .active else { return }
-    let fixed = Self.fixedMetadataNow()
-    if let fixed {
-      metadataNow = fixed
-      return
-    }
-    while !Task.isCancelled {
-      let now = Date()
-      metadataNow = now
-      let interval = 60 - (now.timeIntervalSince1970.truncatingRemainder(dividingBy: 60))
-      do {
-        try await Task.sleep(for: .seconds(interval))
-      } catch {
-        return
-      }
-    }
-  }
-
-  /// A fixed test clock for reproducible closing-soon tests. Only a Debug build
-  /// with local test support honors the launch argument; Release always uses
-  /// the real current time.
-  private static func fixedMetadataNow() -> Date? {
-    #if DEBUG && LYCORIS_LOCAL_TESTS
-      let arguments = ProcessInfo.processInfo.arguments
-      guard let index = arguments.firstIndex(of: "-lycoris-test-metadata-now"),
-        arguments.indices.contains(index + 1),
-        let seconds = TimeInterval(arguments[index + 1]),
-        seconds.isFinite
-      else { return nil }
-      return Date(timeIntervalSince1970: seconds)
-    #else
-      return nil
-    #endif
-  }
-
-  /// Fit the actual wrapped text, 11pt gaps and bottom safe area. The estimate
-  /// is used only until the ScrollView has measured its content once.
-  private func detailHeight(geometry: GeometryProxy) -> CGFloat? {
-    guard let selectedPlace else { return nil }
-    if let measuredDetail, measuredDetail.id == selectedPlace.id {
-      return PanelLayout.grabberRealHeight + measuredDetail.height
-    }
-    var height: CGFloat = 208
-    if selectedPlace.hasPhoto {
-      height += (geometry.size.width - 22) * 198 / 353
-    }
-    if selectedPlace.distanceReference != nil { height += 30 }
-    if selectedPlace.venue != nil { height += 30 }
-    height += max(geometry.safeAreaInsets.bottom, 29)
-    return height
-  }
-
-  private func applyPreferences() {
-    store.updatePreferences(
-      language: preferences.language.rawValue, radius: preferences.radius,
-      searchType: preferences.searchType)
-    account.updateLanguage(preferences.language.rawValue)
-  }
-
-  private func openSidebar(_ destination: MapSidebarDestination) {
-    cancelVoiceSearch()
-    isSearchFocused = false
-    store.closeDetail()
-    account.closeDetail()
-    sidebarDestination = destination
-    sidebarContentVisible = true
-  }
-
-  private func closeSidebar() {
-    cancelVoiceSearch()
-    isSearchFocused = false
-    sidebarContentVisible = false
-    store.closeDetail()
-    account.closeDetail()
-  }
-
-  private var sidebarTitle: Text {
-    if selectedPlace != nil {
-      Text("Place details")
-    } else if sidebarDestination == .bookmarks {
-      Text("Bookmarks")
-    } else {
-      Text("Search", tableName: "AdaptiveMap")
-    }
-  }
-
-  private var sidebarContent: some View {
-    NavigationStack {
-      Group {
-        if selectedPlace != nil {
-          placeDetails(bottomInset: 12, reportsContentHeight: false)
-        } else if sidebarDestination == .bookmarks
-          && (account.user != nil || !account.bookmarks.isEmpty || account.offlineCachedOwner != nil)
-        {
-          AccountPlacesView(store: account, created: false, onSelect: selectAccountPlace)
-            .scrollContentBackground(.hidden)
-        } else {
-          sidebarSearch
-        }
-      }
-      .navigationTitle(sidebarTitle)
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .topBarTrailing) {
-          Button(action: closeSidebar) { Image(systemName: "xmark") }
-            .accessibilityLabel(Text("Close panel", tableName: "AdaptiveMap"))
-            .accessibilityIdentifier("map.sidebar.close")
-            .keyboardShortcut(.escape, modifiers: [])
-        }
-      }
-      .toolbarBackground(.hidden, for: .navigationBar)
-      .containerBackground(.clear, for: .navigation)
-    }
-    .accessibilityIdentifier("map.sidebar.content")
-  }
-
-  private var sidebarSearch: some View {
-    VStack(spacing: 11) {
-      MapSearchBar(
-        query: $query, focused: $isSearchFocused, height: max(44, searchHeight),
-        onSubmit: { store.search(query, debounce: false) },
-        user: account.user, avatar: account.avatar,
-        onAccount: {
-          isSearchFocused = false
-          modal = .account(.profile)
-        },
-        onVoiceSearch: {
-          switch VoiceSearchButtonState(isVoicePanelOpen: showsVoiceSearch, state: voice.state) {
-          case .start: startVoiceSearch()
-          case .stop: finishVoiceSearch()
-          case .recognizing: break
-          case .close: cancelVoiceSearch()
-          }
-        }, voiceActive: showsVoiceSearch, voiceState: voice.state, language: preferences.language,
-        showsAccount: false
-      ).padding(.horizontal, 11)
-      if showsVoiceSearch {
-        VoiceSearchControls(
-          voice: voice, onFinish: finishVoiceSearch, onRetry: startVoiceSearch,
-          onKeyboard: {
-            cancelVoiceSearch()
-            isSearchFocused = true
-          }, onCancel: cancelVoiceSearch
-        )
-        .padding(.horizontal, 11)
-      }
-      if store.browse != nil || store.pendingNearby != nil {
-        ScrollView {
-          PlaceResultsView(store: store, onSelect: selectPlace) {
-            cancelVoiceSearch()
-            query = ""
-            store.closeResults()
-          }.padding(.horizontal, 11).padding(.bottom, 12)
-        }
-      } else {
-        MapPanelContent(
-          preferences: preferences, onSettings: { modal = .settings($0) },
-          cardHeight: cardHeight, showsSettings: false, bottomInset: 12,
-          viewportState: store.viewportState, onRetry: store.retryResults,
-          bookmarks: [], onCategory: showNearby, onSelect: selectPlace,
-          onUnavailableAction: { showsUnavailableAction = true }, singleColumnCategories: true)
-      }
-    }
-    .scrollDismissesKeyboard(.interactively)
-  }
-
-  @ViewBuilder private func placeDetails(bottomInset: CGFloat, reportsContentHeight: Bool)
-    -> some View
-  {
-    if let selectedPlace {
-      let selectedID = Int64(selectedPlace.id)
-      let isOwner =
-        account.user != nil
-        && (selectedPlace.userPublicId == account.user?.publicId
-          || selectedID.map { id in account.created.contains { $0.id == id } } == true)
-      PlaceDetailView(
-        place: selectedPlace, bottomInset: bottomInset,
-        state: account.selectedMarker == nil ? store.detailState : account.detailState,
-        onRetry: {
-          if let marker = account.selectedMarker {
-            account.select(marker)
-          } else {
-            store.retryDetail()
-          }
-        },
-        onShare: {
-          if store.isPreview {
-            showsUnavailableAction = true
-          } else {
-            modal = .share(selectedPlace)
-          }
-        },
-        onNavigate: { navigate(selectedPlace) },
-        onEdit: { if let id = selectedID { beginContribution(.edit(id)) } },
-        canDelete: isOwner && !store.isPreview,
-        deleteBusy: account.isBusy,
-        onDelete: {
-          guard let id = selectedID else { return }
-          Task {
-            let deleted = await account.deleteMarker(id)
-            if deleted {
-              if self.selectedPlace?.id == String(id) || self.selectedPlace == nil {
-                store.closeDetail()
-                movePanel(to: .collapsed)
-              }
-            } else {
-              showsAccountError = account.message != nil
-            }
-          }
-        },
-        isBookmarked: selectedID.map(account.isBookmarked) ?? false,
-        bookmarkBusy: account.isBusy || account.bookmarkStatusLoading,
-        onBookmark: { bookmark(selectedPlace) },
-        authenticatedPhoto: account.selectedMarker != nil,
-        photo: account.selectedPhoto, photoFailed: account.photoFailed,
-        loadPrivatePhoto: account.placePhoto,
-        reportsContentHeight: reportsContentHeight,
-        onContentHeight: { height in
-          // The panel narrows during a drag. Measure its resting full width,
-          // without feeding transient wrapping back into the drag geometry.
-          guard height > 0 else { return }
-          measuredDetail = (selectedPlace.id, height)
-        },
-        onUnavailableAction: { showsUnavailableAction = true })
-    }
-  }
-
-  private func panel(layout: PanelLayout, height: CGFloat) -> some View {
-    VStack(spacing: 0) {
-      grabberPlaceholder(layout: layout)
-      if selectedPlace != nil {
-        placeDetails(
-          bottomInset: layout.bottomInset,
-          reportsContentHeight: dragTranslation == 0 && contentDragTop == nil
-            && detent != .collapsed)
-      } else if sidebarDestination == .bookmarks
-        && (account.user != nil || !account.bookmarks.isEmpty || account.offlineCachedOwner != nil)
-      {
-        NavigationStack {
-          AccountPlacesView(store: account, created: false, onSelect: selectAccountPlace)
-            .toolbar {
-              ToolbarItem(placement: .topBarTrailing) {
-                Button("Close") { sidebarDestination = .search }
-                  .accessibilityIdentifier("map.bookmarks.close")
-              }
-            }
-        }
-      } else {
-        MapSearchBar(
-          query: $query, focused: $isSearchFocused, height: max(44, searchHeight),
-          onSubmit: { store.search(query, debounce: false) },
-          user: account.user, avatar: account.avatar,
-          onAccount: {
-            isSearchFocused = false
-            if store.isPreview { showsUnavailableAction = true } else { modal = .account(.profile) }
-          },
-          onVoiceSearch: {
-            switch VoiceSearchButtonState(
-              isVoicePanelOpen: showsVoiceSearch, state: voice.state)
-            {
-            case .start:
-              startVoiceSearch()
-            case .stop:
-              finishVoiceSearch()
-            case .recognizing:
-              break
-            case .close:
-              cancelVoiceSearch()
-            }
-          }, voiceActive: showsVoiceSearch, voiceState: voice.state,
-          language: preferences.language
-        )
-        .padding(.horizontal, 14)
-        .padding(.bottom, detent == .collapsed ? 14 : detent == .nearby ? 7 : 11)
-        .contentShape(Rectangle())
-
-        if showsVoiceSearch {
-          VoiceSearchControls(
-            voice: voice, onFinish: finishVoiceSearch, onRetry: startVoiceSearch,
-            onKeyboard: {
-              cancelVoiceSearch()
-              isSearchFocused = true
-            }, onCancel: cancelVoiceSearch
-          )
-          .padding(.horizontal, 14).padding(.bottom, 11)
-        }
-
-        Group {
-          if store.browse != nil || store.pendingNearby != nil {
-            ScrollView {
-              PlaceResultsView(store: store, onSelect: selectPlace) {
-                cancelVoiceSearch()
-                query = ""
-                store.closeResults()
-              }
-              .padding(.horizontal, 14)
-              .padding(.bottom, keyboardHeight > 0 ? 12 : max(layout.bottomInset, 12))
-            }
-          } else {
-            MapPanelContent(
-              preferences: preferences,
-              onSettings: {
-                isSearchFocused = false
-                modal = .settings($0)
-              },
-              cardHeight: cardHeight, showsSettings: detent == .expanded || contentDragTop != nil,
-              bottomInset: keyboardHeight > 0 ? 12 : max(layout.bottomInset, 12),
-              viewportState: store.viewportState, onRetry: store.retryResults,
-              bookmarks: store.isPreview ? bookmarks : account.bookmarks.map(store.presentation),
-              showsBookmarks: account.user != nil || !account.bookmarks.isEmpty
-                || account.offlineCachedOwner != nil,
-              bookmarksLoading: account.libraryLoading, bookmarksMessage: account.libraryMessage,
-              onBookmarks: {
-                if store.isPreview {
-                  showsUnavailableAction = true
-                } else {
-                  modal = .account(.bookmarks)
-                }
-              },
-              onCategory: showNearby, onSelect: selectPlace,
-              onUnavailableAction: { showsUnavailableAction = true })
-          }
-        }
-        .scrollIndicators(.hidden)
-        .scrollDismissesKeyboard(.interactively)
-        .scrollDisabled(detent == .collapsed)
-        .accessibilityHidden(height <= layout.headerHeight + 1)
-        .allowsHitTesting(height > layout.headerHeight + 1)
-        .ignoresSafeArea(.container, edges: .bottom)
-        .padding(.bottom, keyboardHeight)
-      }
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    .contentShape(Rectangle())
-    .gesture(
-      PanelScrollGesture(
-        layout: layout, restingTop: layout.top(for: detent),
-        isExpanded: detent == .expanded,
-        generation: panelGestureGeneration,
-        onMove: { top in
-          isSearchFocused = false
-          contentDragTop = top
-        },
-        onEnd: { top, velocity in
-          let target = layout.nearest(to: top + velocity * 0.18)
-          withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86)) {
-            contentDragTop = nil
-            movePanel(to: target)
-          }
-        })
-    )
-    .onChange(of: detent) { _, _ in cancelPanelDrag() }
-    .onDisappear { cancelPanelDrag() }
-  }
-
-  /// In-panel transparent placeholder that reserves the original 44→14pt layout
-  /// space and draws nothing. It is not an accessibility element; the real handle
-  /// is a sibling and draws the visible capsule.
-  private func grabberPlaceholder(layout: PanelLayout) -> some View {
-    let progress = layout.collapsedProgress(
-      at: layout.clampedTop(contentDragTop ?? (layout.top(for: detent) + dragTranslation)))
-    return Color.clear
-      .frame(maxWidth: .infinity)
-      .frame(height: 44 - 30 * progress)
-      .accessibilityHidden(true)
-      .allowsHitTesting(false)
-  }
-
-  /// The real 44pt handle Button. It lives outside the panel's clipShape as a
-  /// root-ZStack sibling so it stays fully tappable while collapsed; its bottom
-  /// edge aligns with the in-panel placeholder and it overhangs 30pt upward.
-  private func grabberButton(layout: PanelLayout, panelTop: CGFloat) -> some View {
-    let progress = layout.collapsedProgress(at: panelTop)
-    return Button {
-      movePanel(to: detent == .collapsed ? .nearby : detent == .nearby ? .expanded : .collapsed)
-    } label: {
-      Capsule().fill(.secondary.opacity(0.4))
-        .frame(width: 48, height: 4)
-        // The visible capsule keeps its exact old position within the 44pt
-        // button: 15*progress below centre puts it at the placeholder midline.
-        .offset(y: 15 * progress)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .frame(width: layout.grabberWidth(at: panelTop), height: PanelLayout.grabberRealHeight)
-    // Make the whole 44pt frame tappable, not only the 4pt capsule glyph.
-    .contentShape(Rectangle())
-    .accessibilityLabel("Map panel")
-    .accessibilityValue(
-      selectedPlace != nil && detent == .nearby ? Text("Place details") : detent.accessibilityName
-    )
-    .accessibilityIdentifier("map.panel.handle")
-    .accessibilitySortPriority(2)
-    .accessibilityAdjustableAction { direction in
-      let states = MapPanelDetent.allCases
-      guard let index = states.firstIndex(of: detent) else { return }
-      switch direction {
-      case .increment: movePanel(to: states[min(index + 1, states.count - 1)])
-      case .decrement: movePanel(to: states[max(index - 1, 0)])
-      @unknown default: break
-      }
-    }
-    .highPriorityGesture(panelDrag(layout: layout))
-  }
-
-  private func panelDrag(layout: PanelLayout) -> some Gesture {
-    DragGesture(minimumDistance: 10, coordinateSpace: .global)
-      .updating($dragTranslation) { value, translation, _ in
-        if abs(value.translation.height) > abs(value.translation.width) {
-          translation = value.translation.height
-        }
-      }
-      .onChanged { value in
-        guard abs(value.translation.height) > abs(value.translation.width) else { return }
-        isSearchFocused = false
-      }
-      .onEnded { value in
-        guard abs(value.translation.height) > abs(value.translation.width) else { return }
-        let target = layout.nearest(
-          to: layout.top(for: detent) + value.predictedEndTranslation.height)
-        movePanel(to: target)
-      }
-  }
-
-  private func selectPlace(_ place: PlacePresentation) {
-    sidebarContentVisible = true
-    cancelVoiceSearch()
-    if account.user != nil,
-      let marker = (account.bookmarks + account.created).first(where: { String($0.id) == place.id }
-      )
-    {
-      selectAccountPlace(marker)
-      return
-    }
-    account.closeDetail()
-    isSearchFocused = false
-    withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86)) {
-      store.select(place)
-      detent = .nearby
-    }
-  }
-
-  private func showNearby(_ category: PlaceCategory) {
-    sidebarDestination = .search
-    sidebarContentVisible = true
-    guard store.isPreview || screenCenter != nil else {
-      coordinateUnavailable()
-      return
-    }
-    cancelVoiceSearch()
-    account.closeDetail()
-    query = ""
-    let token = store.nearby(category)
-    movePanel(to: .nearby)
-    guard !store.isPreview else { return }
-    location.request { result in
-      if case .success(let point) = result { store.resolveNearbyLocation(point, token: token) }
-    }
-  }
-
-  private func locate() {
-    mapCoordinates.resolveIfNeeded(retryPending: true)
-    requestLocation(showFailure: true)
-  }
-
-  private func requestStartupLocation() {
-    guard scenePhase == .active, !store.isPreview, !location.isRequesting else { return }
-    guard !location.hasRequestedLocation || (awaitsLocationAuthorization && location.isAuthorized)
-    else { return }
-    awaitsLocationAuthorization = false
-    requestLocation(showFailure: false)
-  }
-
-  private func requestLocation(showFailure: Bool) {
-    guard !store.isPreview else {
-      showsUnavailableAction = true
-      return
-    }
-    let token = store.beginLocationRequest()
-    location.refreshAuthorization()
-    let followsImmediately = showFailure && location.isAuthorized
-    if followsImmediately { store.followUserLocation(token: token) }
-    location.request { result in
-      if case .failure(.denied) = result { awaitsLocationAuthorization = true }
-      guard store.acceptsLocation(token) else { return }
-      if !showFailure && (modal != nil || selectingLocation || isSearchFocused) { return }
-      switch result {
-      case .success(let point):
-        // A manual tap has already started native following. A later Core Location
-        // fix updates canonical data without pulling back a map the user has panned.
-        store.locate(point, token: token, focusMap: !followsImmediately)
-      case .failure(let failure):
-        guard showFailure else { return }
-        locationDenied = failure == .denied
-        showsLocationError = true
-      }
-    }
-  }
-
-  private func navigate(_ place: PlacePresentation) {
-    guard !store.isPreview else {
-      showsUnavailableAction = true
-      return
-    }
-    guard let point = place.point else { return }
-    let apps = ExternalNavigation.installedApps(for: point, language: preferences.language)
-    if apps.count <= 1, let app = apps.first {
-      launchNavigation(app, place: place)
-    } else if !apps.isEmpty {
-      pendingNavigation = PendingNavigation(place: place, apps: apps)
-    }
-  }
-
-  private func launchNavigation(_ app: NavigationApp, place: PlacePresentation) {
-    guard let point = place.point else { return }
-    if app == .apple, mapCoordinates.space.coordinate(for: point) == nil {
-      coordinateUnavailable()
-      return
-    }
-    ExternalNavigation.open(
-      app, destination: point, title: place.title, coordinateSpace: mapCoordinates.space
-    ) { opened in
-      if !opened { showsNavigationError = true }
-    }
-  }
-
-  private func openSubmissionMarker(_ markerID: Int64) {
-    if let existing = (account.created + account.bookmarks).first(where: { $0.id == markerID }) {
-      selectAccountPlace(existing)
-      return
-    }
-    if let url = PlaceLink.url(id: markerID), let link = PlaceLink(url: url) {
-      if modal != nil {
-        queuedLink = link
-      } else {
-        modal = .link(link)
-      }
-    }
-  }
-
-  private func movePanel(to newDetent: MapPanelDetent) {
-    cancelPanelDrag()
-    if newDetent != .expanded {
-      cancelVoiceSearch()
-      isSearchFocused = false
-    }
-    withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86)) {
-      if newDetent == .collapsed {
-        sidebarDestination = .search
-        store.closeDetail()
-        account.closeDetail()
-      }
-      detent = newDetent
-    }
-  }
-
-  private func cancelPanelDrag() {
-    contentDragTop = nil
-    panelGestureGeneration &+= 1
-  }
-
-  private func selectAccountPlace(_ marker: Marker) {
-    guard account.user != nil else {
-      selectPlace(store.presentation(marker))
-      return
-    }
-    sidebarContentVisible = true
-    cancelVoiceSearch()
-    isSearchFocused = false
-    account.select(marker)
-    store.focusAccountPlace(store.presentation(marker))
-    movePanel(to: .nearby)
-  }
-
-  private func bookmark(_ place: PlacePresentation) {
-    guard !store.isPreview else {
-      showsUnavailableAction = true
-      return
-    }
-    guard let id = Int64(place.id) else { return }
-    guard account.user != nil else {
-      bookmarkIntent = UUID()
-      pendingBookmark = id
-      modal = .account(.profile)
-      return
-    }
-    Task {
-      await account.toggleBookmark(id, marker: account.selectedMarker ?? store.selectedMarker)
-      showsAccountError = account.message != nil
-    }
-  }
-
-  private func resumeBookmark() {
-    guard let id = pendingBookmark, let owner = account.user?.publicId else { return }
-    let token = account.epoch
-    let intent = bookmarkIntent
-    pendingBookmark = nil
-    Task {
-      await account.loadLibrary()
-      guard owner == account.user?.publicId, token == account.epoch, intent == bookmarkIntent else {
-        return
-      }
-      if !account.isBookmarked(id) { await account.toggleBookmark(id) }
-      guard owner == account.user?.publicId, token == account.epoch, intent == bookmarkIntent else {
-        return
-      }
-      modal = nil
-      showsAccountError = account.message != nil
-    }
-  }
-
-  private func resumeAuthenticatedAction() {
-    contribution.synchronize()
-    if let intent = contributionIntent {
-      queuedContribution = intent
-      modal = nil
-    } else {
-      resumeBookmark()
-    }
-  }
-
-  private func beginContribution(_ intent: ContributionIntent) {
-    cancelVoiceSearch()
-    guard !store.isPreview else {
-      showsUnavailableAction = true
-      return
-    }
-    guard account.user != nil else {
-      contributionIntent = intent
-      modal = .account(.profile)
-      return
-    }
-    contribution.synchronize()
-    isSearchFocused = false
-    switch intent {
-    case .create:
-      if let draft = contribution.draft, draft.phase != .complete {
-        modal = .contribution()
-      } else {
-        enterLocationSelection()
-      }
-    case .edit(let id):
-      modal = .contribution(editID: id)
-    }
-  }
-
-  private func enterLocationSelection(at point: GeoPoint? = nil, draftID: UUID? = nil) {
-    guard account.user != nil else { return }
-    movePanel(to: .collapsed)
-    pickedLocation = point
-    locationDraftID = draftID
-    if let point { store.focusMap(on: point) }
-    selectingLocation = true
-  }
-
-  private func pickLocation(_ point: GeoPoint) {
-    guard selectingLocation else { return }
-    do {
-      // A map tap is the selection; GPS only moves the camera.
-      try contribution.selectLocation(point, for: locationDraftID)
-      locationPickFeedback += 1
-      selectingLocation = false
-      locationDraftID = nil
-      pickedLocation = nil
-      modal = .contribution()
-    } catch {
-      contributionError = String(appLocalized: "Could not save the contribution on this device.")
-    }
-  }
-
-  private func coordinateUnavailable() {
-    mapCoordinates.resolveIfNeeded(retryPending: true)
-    showsCoordinateError = true
-  }
-
-  private func startVoiceSearch() {
-    sidebarDestination = .search
-    sidebarContentVisible = true
-    cancelVoiceSearch()
-    voice = VoiceSearchController()
-    account.closeDetail()
-    store.closeDetail()
-    isSearchFocused = false
-    query = ""
-    showsVoiceSearch = true
-    movePanel(to: .expanded)
-    let controller = voice
-    let language = preferences.language
-    voiceTask = Task {
-      guard !Task.isCancelled else { return }
-      await controller.start(language: language)
-    }
-  }
-
-  private func finishVoiceSearch() {
-    guard showsVoiceSearch else { return }
-    if voice.state == .recording {
-      voice.finish()
-      return
-    }
-    if voice.state == .finishing { return }
-    let text = voice.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-    cancelVoiceSearch()
-    query = text
-    if !text.isEmpty { store.search(text, debounce: false) }
-  }
-
-  private func cancelVoiceSearch() {
-    guard showsVoiceSearch || voiceTask != nil else { return }
-    showsVoiceSearch = false
-    voiceTask?.cancel()
-    voiceTask = nil
-    voice.stop()
-  }
-}
-
-private struct PendingNavigation {
-  let place: PlacePresentation
-  let apps: [NavigationApp]
-}
-
-private enum ContributionIntent {
-  case create
-  case edit(Int64)
-}
-
-private struct ClusterPlacesSheet: View {
-  let places: [PlacePresentation]
-  let language: AppLanguage
-  let onSelect: (PlacePresentation) -> Void
-  @Environment(\.dismiss) private var dismiss
-
-  var body: some View {
-    NavigationStack {
-      List(places) { place in
-        PlaceRow(place: place) {
-          onSelect(place)
-        }
-        .listRowInsets(EdgeInsets())
-      }
-      .listStyle(.plain)
-      .navigationTitle(
-        String(format: String(appLocalized: "%lld places", language: language), Int64(places.count))
-      )
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .topBarTrailing) {
-          Button("Close") { dismiss() }
-        }
-      }
-    }
-    .presentationDetents([.medium, .large])
-    .presentationDragIndicator(.visible)
-  }
-}
-
-private enum MapModal: Identifiable {
-  case account(AccountDestination)
-  case share(PlacePresentation)
-  case cluster([PlacePresentation])
-  case contribution(editID: Int64? = nil)
-  case settings(SettingsDestination)
-  case settingsHome
-  case mapAppearance(GeoPoint?)
-  case link(PlaceLink)
-  var id: String {
-    switch self {
-    case .account: "account"
-    case .share(let place): "share-\(place.id)"
-    case .cluster(let places): "cluster-\(places.map(\.id).joined(separator: "-"))"
-    case .contribution(let id): "contribution-\(id.map(String.init) ?? "new")"
-    case .settingsHome: "settings-home"
-    case .settings(let destination): "settings-\(destination.rawValue)"
-    case .mapAppearance: "map-appearance"
-    case .link(let link): "link-\(link.id)"
-    }
-  }
-}
-
-extension MapPanelDetent {
-  fileprivate var accessibilityName: Text {
-    switch self {
-    case .collapsed: Text("Collapsed")
-    case .nearby: Text("Nearby")
-    case .expanded: Text("Expanded")
-    }
   }
 }

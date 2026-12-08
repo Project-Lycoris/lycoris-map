@@ -1,0 +1,345 @@
+import SwiftUI
+
+extension MapScreen {
+  /// Refreshes the shared opening-status clock on every minute boundary while
+  /// the scene is active, and immediately on foreground return. Cancellation
+  /// (scene change, view teardown) exits the loop without leaving a timer. It
+  /// performs no network work and does not touch the map.
+  func runMetadataClock() async {
+    guard scenePhase == .active else { return }
+    let fixed = Self.fixedMetadataNow()
+    if let fixed {
+      metadataNow = fixed
+      return
+    }
+    while !Task.isCancelled {
+      let now = Date()
+      metadataNow = now
+      let interval = 60 - (now.timeIntervalSince1970.truncatingRemainder(dividingBy: 60))
+      do {
+        try await Task.sleep(for: .seconds(interval))
+      } catch {
+        return
+      }
+    }
+  }
+
+  /// A fixed test clock for reproducible closing-soon tests. Only a Debug build
+  /// with local test support honors the launch argument; Release always uses
+  /// the real current time.
+  static func fixedMetadataNow() -> Date? {
+    #if DEBUG && LYCORIS_LOCAL_TESTS
+      let arguments = ProcessInfo.processInfo.arguments
+      guard let index = arguments.firstIndex(of: "-lycoris-test-metadata-now"),
+        arguments.indices.contains(index + 1),
+        let seconds = TimeInterval(arguments[index + 1]),
+        seconds.isFinite
+      else { return nil }
+      return Date(timeIntervalSince1970: seconds)
+    #else
+      return nil
+    #endif
+  }
+
+  func applyPreferences() {
+    store.updatePreferences(
+      language: preferences.language.rawValue, radius: preferences.radius,
+      searchType: preferences.searchType)
+    account.updateLanguage(preferences.language.rawValue)
+  }
+
+  func handleOpenURL(_ url: URL) {
+    switch MapLinkDisposition.evaluate(
+      url: url, modal: modal, selectingLocation: selectingLocation)
+    {
+    case .openNow(let link):
+      isSearchFocused = false
+      modal = .link(link)
+    case .dismissAndQueue(let link):
+      isSearchFocused = false
+      queuedLink = link
+      modal = nil
+    case .error:
+      linkError = true
+    }
+  }
+
+  func selectPlace(_ place: PlacePresentation) {
+    sidebarContentVisible = true
+    cancelVoiceSearch()
+    if account.user != nil,
+      let marker = (account.bookmarks + account.created).first(where: { String($0.id) == place.id }
+      )
+    {
+      selectAccountPlace(marker)
+      return
+    }
+    account.closeDetail()
+    isSearchFocused = false
+    withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86)) {
+      store.select(place)
+      detent = .nearby
+    }
+  }
+
+  func showNearby(_ category: PlaceCategory) {
+    sidebarDestination = .search
+    sidebarContentVisible = true
+    guard store.isPreview || screenCenter != nil else {
+      coordinateUnavailable()
+      return
+    }
+    cancelVoiceSearch()
+    account.closeDetail()
+    query = ""
+    let token = store.nearby(category)
+    movePanel(to: .nearby)
+    guard !store.isPreview else { return }
+    location.request { result in
+      if case .success(let point) = result { store.resolveNearbyLocation(point, token: token) }
+    }
+  }
+
+  func locate() {
+    mapCoordinates.resolveIfNeeded(retryPending: true)
+    requestLocation(showFailure: true)
+  }
+
+  func requestStartupLocation() {
+    guard scenePhase == .active, !store.isPreview, !location.isRequesting else { return }
+    guard !location.hasRequestedLocation || (awaitsLocationAuthorization && location.isAuthorized)
+    else { return }
+    awaitsLocationAuthorization = false
+    requestLocation(showFailure: false)
+  }
+
+  func requestLocation(showFailure: Bool) {
+    guard !store.isPreview else {
+      showsUnavailableAction = true
+      return
+    }
+    let token = store.beginLocationRequest()
+    location.refreshAuthorization()
+    let followsImmediately = showFailure && location.isAuthorized
+    if followsImmediately { store.followUserLocation(token: token) }
+    location.request { result in
+      if case .failure(.denied) = result { awaitsLocationAuthorization = true }
+      guard store.acceptsLocation(token) else { return }
+      if !showFailure && (modal != nil || selectingLocation || isSearchFocused) { return }
+      switch result {
+      case .success(let point):
+        // A manual tap has already started native following. A later Core Location
+        // fix updates canonical data without pulling back a map the user has panned.
+        store.locate(point, token: token, focusMap: !followsImmediately)
+      case .failure(let failure):
+        guard showFailure else { return }
+        locationDenied = failure == .denied
+        showsLocationError = true
+      }
+    }
+  }
+
+  func navigate(_ place: PlacePresentation) {
+    guard !store.isPreview else {
+      showsUnavailableAction = true
+      return
+    }
+    guard let point = place.point else { return }
+    let apps = ExternalNavigation.installedApps(for: point, language: preferences.language)
+    if apps.count <= 1, let app = apps.first {
+      launchNavigation(app, place: place)
+    } else if !apps.isEmpty {
+      pendingNavigation = PendingNavigation(place: place, apps: apps)
+    }
+  }
+
+  func launchNavigation(_ app: NavigationApp, place: PlacePresentation) {
+    guard let point = place.point else { return }
+    if app == .apple, mapCoordinates.space.coordinate(for: point) == nil {
+      coordinateUnavailable()
+      return
+    }
+    ExternalNavigation.open(
+      app, destination: point, title: place.title, coordinateSpace: mapCoordinates.space
+    ) { opened in
+      if !opened { showsNavigationError = true }
+    }
+  }
+
+  func openSubmissionMarker(_ markerID: Int64) {
+    if let existing = (account.created + account.bookmarks).first(where: { $0.id == markerID }) {
+      selectAccountPlace(existing)
+      return
+    }
+    if let url = PlaceLink.url(id: markerID), let link = PlaceLink(url: url) {
+      if modal != nil {
+        queuedLink = link
+      } else {
+        modal = .link(link)
+      }
+    }
+  }
+
+  func selectAccountPlace(_ marker: Marker) {
+    guard account.user != nil else {
+      selectPlace(store.presentation(marker))
+      return
+    }
+    sidebarContentVisible = true
+    cancelVoiceSearch()
+    isSearchFocused = false
+    account.select(marker)
+    store.focusAccountPlace(store.presentation(marker))
+    movePanel(to: .nearby)
+  }
+
+  func bookmark(_ place: PlacePresentation) {
+    guard !store.isPreview else {
+      showsUnavailableAction = true
+      return
+    }
+    guard let id = Int64(place.id) else { return }
+    guard account.user != nil else {
+      bookmarkIntent = UUID()
+      pendingBookmark = id
+      modal = .account(.profile)
+      return
+    }
+    Task {
+      await account.toggleBookmark(id, marker: account.selectedMarker ?? store.selectedMarker)
+      showsAccountError = account.message != nil
+    }
+  }
+
+  func resumeBookmark() {
+    guard let id = pendingBookmark, let owner = account.user?.publicId else { return }
+    let token = account.epoch
+    let intent = bookmarkIntent
+    pendingBookmark = nil
+    Task {
+      await account.loadLibrary()
+      guard owner == account.user?.publicId, token == account.epoch, intent == bookmarkIntent else {
+        return
+      }
+      if !account.isBookmarked(id) { await account.toggleBookmark(id) }
+      guard owner == account.user?.publicId, token == account.epoch, intent == bookmarkIntent else {
+        return
+      }
+      modal = nil
+      showsAccountError = account.message != nil
+    }
+  }
+
+  func resumeAuthenticatedAction() {
+    contribution.synchronize()
+    if let intent = contributionIntent {
+      queuedContribution = intent
+      modal = nil
+    } else {
+      resumeBookmark()
+    }
+  }
+
+  func beginContribution(_ intent: ContributionIntent) {
+    cancelVoiceSearch()
+    guard !store.isPreview else {
+      showsUnavailableAction = true
+      return
+    }
+    guard account.user != nil else {
+      contributionIntent = intent
+      modal = .account(.profile)
+      return
+    }
+    contribution.synchronize()
+    isSearchFocused = false
+    switch intent {
+    case .create:
+      if let draft = contribution.draft, draft.phase != .complete {
+        modal = .contribution()
+      } else {
+        enterLocationSelection()
+      }
+    case .edit(let id):
+      modal = .contribution(editID: id)
+    }
+  }
+
+  func enterLocationSelection(at point: GeoPoint? = nil, draftID: UUID? = nil) {
+    guard account.user != nil else { return }
+    movePanel(to: .collapsed)
+    pickedLocation = point
+    locationDraftID = draftID
+    if let point { store.focusMap(on: point) }
+    selectingLocation = true
+  }
+
+  func pickLocation(_ point: GeoPoint) {
+    guard selectingLocation else { return }
+    do {
+      // A map tap is the selection; GPS only moves the camera.
+      try contribution.selectLocation(point, for: locationDraftID)
+      locationPickFeedback += 1
+      selectingLocation = false
+      locationDraftID = nil
+      pickedLocation = nil
+      modal = .contribution()
+    } catch {
+      contributionError = String(appLocalized: "Could not save the contribution on this device.")
+    }
+  }
+
+  func coordinateUnavailable() {
+    mapCoordinates.resolveIfNeeded(retryPending: true)
+    showsCoordinateError = true
+  }
+
+  func handleVoiceSearchTap() {
+    switch VoiceSearchButtonState(isVoicePanelOpen: showsVoiceSearch, state: voice.state) {
+    case .start: startVoiceSearch()
+    case .stop: finishVoiceSearch()
+    case .recognizing: break
+    case .close: cancelVoiceSearch()
+    }
+  }
+
+  func startVoiceSearch() {
+    sidebarDestination = .search
+    sidebarContentVisible = true
+    cancelVoiceSearch()
+    voice = VoiceSearchController()
+    account.closeDetail()
+    store.closeDetail()
+    isSearchFocused = false
+    query = ""
+    showsVoiceSearch = true
+    movePanel(to: .expanded)
+    let controller = voice
+    let language = preferences.language
+    voiceTask = Task {
+      guard !Task.isCancelled else { return }
+      await controller.start(language: language)
+    }
+  }
+
+  func finishVoiceSearch() {
+    guard showsVoiceSearch else { return }
+    if voice.state == .recording {
+      voice.finish()
+      return
+    }
+    if voice.state == .finishing { return }
+    let text = voice.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+    cancelVoiceSearch()
+    query = text
+    if !text.isEmpty { store.search(text, debounce: false) }
+  }
+
+  func cancelVoiceSearch() {
+    guard showsVoiceSearch || voiceTask != nil else { return }
+    showsVoiceSearch = false
+    voiceTask?.cancel()
+    voiceTask = nil
+    voice.stop()
+  }
+}

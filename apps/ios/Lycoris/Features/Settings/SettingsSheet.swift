@@ -55,7 +55,9 @@ struct SettingsSheet: View {
           Section {
             Label("Apple Maps", systemImage: "map")
           } footer: {
-            Text("The map and walking directions use Apple Maps. Attribution appears on the map.")
+            Text(
+              "The map uses Apple Maps, with attribution shown on the map. Walking directions can open Apple Maps or other installed map apps."
+            )
           }
         case .about:
           Section {

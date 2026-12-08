@@ -2414,13 +2414,13 @@
         }
       }
     },
-    "The map and walking directions use Apple Maps. Attribution appears on the map.": {
+    "The map uses Apple Maps, with attribution shown on the map. Walking directions can open Apple Maps or other installed map apps.": {
       "extractionState": "manual",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "地图与步行导航使用 Apple 地图，来源署名显示在地图上。"
+            "value": "地图使用 Apple 地图，来源署名显示在地图上。步行导航可打开 Apple 地图或其他已安装的地图应用。"
           }
         }
       }

@@ -12,7 +12,10 @@ struct MapTools: View {
     VStack(spacing: spacing) {
       VStack(spacing: 0) {
         Button(action: showMapAppearance) {
-          Image("Map").resizable().frame(width: 20, height: 20).frame(width: 48, height: 48)
+          // Template rendering keeps the map style glyph legible on dark Liquid Glass.
+          Image("Map").renderingMode(.template).resizable().frame(width: 20, height: 20)
+            .foregroundStyle(.primary)
+            .frame(width: 48, height: 48)
             .contentShape(Rectangle())
         }
         .accessibilityLabel("Map Style").accessibilityIdentifier("map.appearance")

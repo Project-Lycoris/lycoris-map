@@ -56,10 +56,14 @@ struct MapPanelContent: View {
           settingsRow(
             "Searching Range", value: AppPreferences.radiusLabel(preferences.radius),
             destination: .range)
-          settingsRow("Map Source", value: String(appLocalized: "Apple Maps"), destination: .source)
+          settingsRow(
+            "Map Source",
+            value: String(appLocalized: "Apple Maps", language: preferences.language),
+            destination: .source)
           settingsRow("About Lycoris Maps", value: "", destination: .about)
         } header: {
           Text("Settings").font(.title3.weight(.semibold)).textCase(nil)
+            .foregroundStyle(.primary)
             .accessibilityAddTraits(.isHeader)
             .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
         }
@@ -107,7 +111,7 @@ struct MapPanelContent: View {
           PlaceRow(place: place) { onSelect(place) }
         }
       }
-      .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 24))
+      .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24))
       .padding(.horizontal, 3)
       if bookmarks.isEmpty {
         if bookmarksLoading {
@@ -149,7 +153,7 @@ struct MapPanelContent: View {
       }
       .padding(.horizontal, 16).padding(.vertical, 10)
       .frame(maxWidth: .infinity, minHeight: cardHeight)
-      .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 24))
+      .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24))
       .contentShape(RoundedRectangle(cornerRadius: 24))
     }
     .buttonStyle(.plain)

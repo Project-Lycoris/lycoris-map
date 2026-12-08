@@ -224,6 +224,13 @@ enum PlaceFailure: Error, Equatable {
     }
   }
 
+  var isRetryable: Bool {
+    switch self {
+    case .unavailable, .unconfigured: false
+    default: true
+    }
+  }
+
   var message: String {
     switch self {
     case .unconfigured: String(appLocalized: "The map service is not configured yet.")

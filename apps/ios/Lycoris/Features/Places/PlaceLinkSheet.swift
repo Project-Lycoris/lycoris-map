@@ -1,11 +1,150 @@
 import SwiftUI
 
+enum PlaceLinkResolution: Equatable, Sendable {
+  case opened(Marker, authenticated: Bool)
+  case failed(PlaceFailure)
+  case cancelled
+}
+
+@MainActor
+enum PlaceLinkResolver {
+  static func resolve(
+    link: PlaceLink,
+    account: AccountStore,
+    markerAPI: any MarkerServing = MarkerAPI(),
+    offlineCache: OfflinePlaceCache? = .shared
+  ) async -> PlaceLinkResolution {
+    let language = account.language
+    do {
+      // Public links do not require login and never send session cookies.
+      let marker = try await markerAPI.detail(id: link.id, language: language)
+      try Task.checkCancellation()
+      if let offlineCache, let origin = markerAPI.baseURL {
+        await offlineCache.savePublicMarkers([marker], origin: origin, language: language)
+      }
+      return .opened(marker, authenticated: false)
+    } catch {
+      if Task.isCancelled || error is CancellationError { return .cancelled }
+      let initialFailure = mapFailure(error)
+
+      if initialFailure == .network || initialFailure == .timeout {
+        if let cached = await resolveOffline(
+          link: link, account: account, markerOrigin: markerAPI.baseURL,
+          offlineCache: offlineCache)
+        {
+          return cached
+        }
+        return Task.isCancelled ? .cancelled : .failed(initialFailure)
+      }
+
+      guard initialFailure == .unavailable else {
+        return .failed(initialFailure)
+      }
+
+      // A cold launch can already be restoring the session; wait before deciding whether to restore.
+      await account.waitForIdle()
+      if Task.isCancelled { return .cancelled }
+      if !account.hasVerifiedIdentity {
+        await account.restore()
+        await account.waitForIdle()
+      }
+      if Task.isCancelled { return .cancelled }
+      guard let owner = account.user?.publicId else {
+        return .failed(.unavailable)
+      }
+      let token = account.epoch
+      let requestLanguage = account.language
+      do {
+        let data = try await account.contributionRequest(
+          AccountRequest(path: "api/markers/\(link.id)", query: ["lang": requestLanguage]),
+          owner: owner, token: token, waitForAccount: true)
+        let marker = try JSONDecoder().decode(Marker.self, from: data)
+        try Task.checkCancellation()
+        guard marker.id == link.id, marker.point != nil else {
+          return .failed(.invalidResponse)
+        }
+        guard account.epoch == token, account.user?.publicId == owner else {
+          return .cancelled
+        }
+        return .opened(marker, authenticated: true)
+      } catch {
+        if Task.isCancelled || error is CancellationError { return .cancelled }
+        guard account.epoch == token, account.user?.publicId == owner else {
+          return .cancelled
+        }
+        return .failed(mapFailure(error))
+      }
+    }
+  }
+
+  private static func resolveOffline(
+    link: PlaceLink,
+    account: AccountStore,
+    markerOrigin: URL?,
+    offlineCache: OfflinePlaceCache?
+  ) async -> PlaceLinkResolution? {
+    let language = account.language
+    if let offlineCache, let origin = markerOrigin,
+      let cachedPublic = await offlineCache.loadPublicMarker(
+        id: link.id, origin: origin, language: language)
+    {
+      return Task.isCancelled ? .cancelled : .opened(cachedPublic, authenticated: false)
+    }
+    if Task.isCancelled { return .cancelled }
+
+    // Wait for any in-flight cold-start restore (or run one once) so offline favorites are available.
+    await account.waitForIdle()
+    if Task.isCancelled { return .cancelled }
+    if account.user == nil && account.offlineCachedOwner == nil && !account.hasChecked {
+      await account.restore()
+      await account.waitForIdle()
+    }
+    if Task.isCancelled { return .cancelled }
+
+    let token = account.epoch
+    let authenticated = account.user != nil
+    guard let owner = account.user?.publicId ?? account.offlineCachedOwner, !owner.isEmpty else {
+      return nil
+    }
+    if let inMemory = (account.bookmarks + account.created).first(where: { $0.id == link.id }) {
+      guard account.epoch == token,
+        (account.user?.publicId ?? account.offlineCachedOwner) == owner
+      else { return .cancelled }
+      return .opened(inMemory, authenticated: authenticated)
+    }
+    if let offlineCache, let origin = account.baseURL,
+      let favorites = await offlineCache.loadFavorites(
+        origin: origin, owner: owner, language: account.language),
+      let cachedFavorite = favorites.first(where: { $0.id == link.id })
+    {
+      guard !Task.isCancelled, account.epoch == token,
+        (account.user?.publicId ?? account.offlineCachedOwner) == owner
+      else { return .cancelled }
+      return .opened(cachedFavorite, authenticated: authenticated)
+    }
+    return nil
+  }
+
+  static func mapFailure(_ error: any Error) -> PlaceFailure {
+    if let failure = error as? PlaceFailure { return failure }
+    if let response = error as? MarkerRequestFailure { return response.failure }
+    if let accountFailure = error as? AccountFailure { return .http(accountFailure.status) }
+    if error is DecodingError { return .invalidResponse }
+    if let urlError = error as? URLError {
+      return urlError.code == .timedOut ? .timeout : .network
+    }
+    return .requestFailed
+  }
+}
+
 struct PlaceLinkSheet: View {
   let link: PlaceLink
   let account: AccountStore
+  var markerAPI: any MarkerServing = MarkerAPI()
+  var offlineCache: OfflinePlaceCache? = .shared
   let onOpen: (Marker, Bool) -> Void
   @Environment(\.dismiss) private var dismiss
-  @State private var failure: String?
+  @State private var failure: PlaceFailure?
   @State private var attempt = 0
 
   var body: some View {
@@ -15,9 +154,11 @@ struct PlaceLinkSheet: View {
           ContentUnavailableView {
             Label("Place unavailable", systemImage: "mappin.slash")
           } description: {
-            Text(failure)
+            Text(failure.message)
           } actions: {
-            Button("Try again") { attempt += 1 }
+            if failure.isRetryable {
+              Button("Try again") { attempt += 1 }
+            }
           }
         } else {
           ProgressView("Loading places…")
@@ -31,46 +172,16 @@ struct PlaceLinkSheet: View {
 
   private func load() async {
     failure = nil
-    do {
-      // Public links do not require login and never send session cookies.
-      let marker = try await MarkerAPI().detail(id: link.id, language: account.language)
-      try Task.checkCancellation()
-      onOpen(marker, false)
-    } catch {
-      guard !Task.isCancelled else { return }
-      let unavailable = (error as? MarkerRequestFailure)?.failure == .unavailable
-      guard unavailable else {
-        failure = PlaceFailure.requestFailed.message
-        return
-      }
-      // A cold launch can already be restoring the session; wait before deciding whether to restore.
-      await account.waitForIdle()
-      guard !Task.isCancelled else { return }
-      if !account.hasVerifiedIdentity {
-        await account.restore()
-        await account.waitForIdle()
-      }
-      guard !Task.isCancelled else { return }
-      guard let owner = account.user?.publicId else {
-        failure = PlaceFailure.unavailable.message
-        return
-      }
-      let token = account.epoch
-      do {
-        let data = try await account.contributionRequest(
-          AccountRequest(path: "api/markers/\(link.id)", query: ["lang": account.language]),
-          owner: owner, token: token, waitForAccount: true)
-        let marker = try JSONDecoder().decode(Marker.self, from: data)
-        try Task.checkCancellation()
-        guard marker.id == link.id, marker.point != nil else { throw PlaceFailure.invalidResponse }
-        guard account.epoch == token, account.user?.publicId == owner else { return }
-        onOpen(marker, true)
-      } catch {
-        guard !Task.isCancelled else { return }
-        failure =
-          (error as? AccountFailure)?.status == 404
-          ? PlaceFailure.unavailable.message : PlaceFailure.requestFailed.message
-      }
+    let result = await PlaceLinkResolver.resolve(
+      link: link, account: account, markerAPI: markerAPI, offlineCache: offlineCache)
+    guard !Task.isCancelled else { return }
+    switch result {
+    case .opened(let marker, let authenticated):
+      onOpen(marker, authenticated)
+    case .failed(let placeFailure):
+      failure = placeFailure
+    case .cancelled:
+      dismiss()
     }
   }
 }
