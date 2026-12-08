@@ -51,11 +51,12 @@ import com.lycoris.maps.R
 import com.lycoris.maps.core.designsystem.localizedFor
 import com.lycoris.maps.core.designsystem.lycorisString
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 
 data class DeviceActions(
     val location: LocationState,
-    val heading: HeadingState,
+    val headingState: StateFlow<HeadingState>,
     val voice: VoiceState,
     val onLocate: () -> Unit,
     val onVoice: () -> Unit,
@@ -84,7 +85,6 @@ fun rememberDeviceActions(
     val headingController = remember(context) { HeadingController(context.applicationContext) }
     val voiceController = remember(context) { VoiceController(context.applicationContext) }
     val location by locationController.state.collectAsStateWithLifecycle()
-    val heading by headingController.state.collectAsStateWithLifecycle()
     val voice by voiceController.state.collectAsStateWithLifecycle()
     val currentLanguage by rememberUpdatedState(language)
     val message by rememberUpdatedState(onMessage)
@@ -227,6 +227,7 @@ fun rememberDeviceActions(
                     updateLocation = headingController::updateLocation,
                     startHeading = headingController::start,
                     stopHeading = headingController::stop,
+                    retryHeadingIfInactive = headingController::retryIfInactive,
                 )
             }
         }
@@ -304,7 +305,7 @@ fun rememberDeviceActions(
         )
     }
 
-    return DeviceActions(location, heading, voice,
+    return DeviceActions(location, headingController.state, voice,
         onLocate = locate@{
             if (locationRequestInFlight || microphoneRequestInFlight || localNetworkRequestInFlight || settings != null) return@locate
             locateRequested = true

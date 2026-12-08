@@ -51,3 +51,36 @@ internal fun reliableHeadingDegrees(heading: HeadingState?, nowNanos: Long): Dou
         nowNanos - timestamp > HeadingSamplePolicy.STALE_NANOS) return null
     return heading.degrees?.takeIf { it.isFinite() }?.let { ((it % 360.0) + 360.0) % 360.0 }
 }
+
+/** Live display bearing from a HeadingController stream whose expiry is managed privately inside the controller. */
+internal fun displayHeadingDegrees(heading: HeadingState?): Double? {
+    if (heading == null || heading.status != HeadingStatus.READY || heading.accuracy < HeadingAccuracy.LOW) return null
+    return heading.degrees?.takeIf { it.isFinite() }?.let { ((it % 360.0) + 360.0) % 360.0 }
+}
+
+internal data class PlaceHit(val id: Long, val distanceSquaredPx: Float)
+
+internal data class PlaceHitSelection(val id: Long, val tiedIds: List<Long>, val tiedIndex: Int)
+
+/**
+ * Picks the nearest hit pin; when multiple pins share effectively the same screen position
+ * (within [tieTolerancePx]), repeated taps cycle through all tied IDs instead of locking to one.
+ */
+internal fun selectPlaceHit(
+    candidates: List<PlaceHit>,
+    lastTiedIds: List<Long>,
+    lastTiedIndex: Int,
+    tieTolerancePx: Float = 2f,
+): PlaceHitSelection? {
+    if (candidates.isEmpty()) return null
+    val minDistanceSq = candidates.minOf { it.distanceSquaredPx }
+    val toleranceSq = tieTolerancePx * tieTolerancePx
+    val tied = candidates
+        .filter { it.distanceSquaredPx <= minDistanceSq + toleranceSq }
+        .map { it.id }
+        .distinct()
+        .sorted()
+    if (tied.size == 1) return PlaceHitSelection(tied[0], emptyList(), -1)
+    val nextIndex = if (tied == lastTiedIds) (lastTiedIndex + 1) % tied.size else 0
+    return PlaceHitSelection(tied[nextIndex], tied, nextIndex)
+}

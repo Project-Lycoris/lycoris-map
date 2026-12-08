@@ -105,6 +105,7 @@ fun FigmaIcon(
     modifier: Modifier = Modifier,
     description: String? = null,
     tint: Color? = null,
+    onDecodedSize: ((Int, Int) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val request = remember(context, name) {
@@ -121,5 +122,8 @@ fun FigmaIcon(
         contentScale = ContentScale.Fit,
         colorFilter = tint?.let { ColorFilter.tint(it) },
         filterQuality = FilterQuality.High,
+        onSuccess = onDecodedSize?.let { callback ->
+            { state -> callback(state.result.image.width, state.result.image.height) }
+        },
     )
 }

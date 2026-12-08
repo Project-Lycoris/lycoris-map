@@ -15,8 +15,10 @@ internal suspend fun collectLocatedHeading(
     updateLocation: (DeviceLocation?) -> Unit,
     startHeading: () -> Unit,
     stopHeading: () -> Unit,
+    retryHeadingIfInactive: () -> Unit = {},
 ) {
     startHeading()
+    var hadFix = false
     try {
         locations.collect { location ->
             val fix = location.fix?.takeIf {
@@ -25,6 +27,14 @@ internal suspend fun collectLocatedHeading(
                     LocationFixPolicy.isValid(it, nowNanos())
             }
             updateLocation(fix)
+            if (fix != null && !hadFix) {
+                hadFix = true
+                // Bounded retry once the first valid fix arrives in case an OEM sensor grant
+                // took effect without pausing/resuming the Activity.
+                retryHeadingIfInactive()
+            } else if (fix == null) {
+                hadFix = false
+            }
         }
     } finally {
         stopHeading()

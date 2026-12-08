@@ -17,7 +17,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import com.lycoris.maps.core.device.DeviceLocation
-import com.lycoris.maps.core.device.HeadingSamplePolicy
 import com.lycoris.maps.core.device.HeadingState
 import com.lycoris.maps.core.model.Marker
 import com.lycoris.maps.core.model.PlaceCategory
@@ -32,6 +31,7 @@ import coil3.toBitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
@@ -62,7 +62,7 @@ fun PlaceLayers(
     places: List<Marker>,
     onSelect: (Long) -> Unit,
     location: DeviceLocation? = null,
-    heading: HeadingState? = null,
+    headingState: StateFlow<HeadingState>? = null,
     pickingLocation: Boolean = false,
 ) {
     val context = LocalContext.current
@@ -118,14 +118,14 @@ fun PlaceLayers(
             withContext(Dispatchers.Main.immediate) { renderer?.updateLocation(null) }
         }
     }
-    LaunchedEffect(renderer, ready, heading) {
-        val now = SystemClock.elapsedRealtimeNanos()
-        val degrees = reliableHeadingDegrees(heading, now)
-        withContext(Dispatchers.Main.immediate) { renderer?.updateHeading(degrees) }
-        if (degrees != null) {
-            val remaining = ((heading!!.elapsedRealtimeNanos!! + HeadingSamplePolicy.STALE_NANOS - now) / 1_000_000L + 1).coerceAtLeast(1)
-            delay(remaining)
+    LaunchedEffect(renderer, ready, headingState) {
+        if (renderer == null || !ready || headingState == null) {
             withContext(Dispatchers.Main.immediate) { renderer?.updateHeading(null) }
+            return@LaunchedEffect
+        }
+        headingState.collect { sample ->
+            val degrees = displayHeadingDegrees(sample)
+            withContext(Dispatchers.Main.immediate) { renderer.updateHeading(degrees) }
         }
     }
 }
@@ -158,6 +158,10 @@ private class PlaceRenderer(
     private var features = EMPTY_FEATURES
     private var location: DeviceLocation? = null
     private var heading: Double? = null
+    private var lastRenderedHeadingVisible: Boolean? = null
+    private var lastRenderedHeadingRotate: Float? = null
+    private var lastTiedHitIds: List<Long> = emptyList()
+    private var lastTiedHitIndex: Int = -1
     private val imageNames = LinkedHashSet<String>()
 
     private val click = MapLibreMap.OnMapClickListener { point ->
@@ -170,17 +174,22 @@ private class PlaceRenderer(
         } catch (_: IllegalStateException) {
             return@OnMapClickListener false
         }
-        val selected = found.asSequence()
+        val hits = found.asSequence()
             .filter { it.hasProperty("symbolKey") }
             .mapNotNull { symbolsByKey[it.getStringProperty("symbolKey")] }
             .distinctBy { it.key }
-            .minWithOrNull(compareBy<PlaceSymbol> {
-                val center = map.projection.toScreenLocation(LatLng(it.latitude, it.longitude))
+            .map { symbol ->
+                val center = map.projection.toScreenLocation(LatLng(symbol.latitude, symbol.longitude))
                 val dy = center.y - pixel.y - 25.5f * density
                 val dx = center.x - pixel.x
-                dx * dx + dy * dy
-            }.thenBy { it.id }) ?: return@OnMapClickListener false
-        onSelect(selected.id)
+                PlaceHit(symbol.id, dx * dx + dy * dy)
+            }
+            .toList()
+        val selection = selectPlaceHit(hits, lastTiedHitIds, lastTiedHitIndex, tieTolerancePx = 2f * density)
+            ?: return@OnMapClickListener false
+        lastTiedHitIds = selection.tiedIds
+        lastTiedHitIndex = selection.tiedIndex
+        onSelect(selection.id)
         true
     }
 
@@ -193,6 +202,8 @@ private class PlaceRenderer(
         if (style !== next) {
             style = next
             imageNames.clear()
+            lastRenderedHeadingVisible = null
+            lastRenderedHeadingRotate = null
             // A temporarily suspended composition can return to the same style. Remove only our
             // reserved resources before reattaching, rather than adding duplicate native sources.
             OWN_LAYERS.forEach { if (next.getLayer(it) != null) next.removeLayer(it) }
@@ -235,6 +246,8 @@ private class PlaceRenderer(
         // The old style is already being destroyed by MapLibre; never call its detached native sources.
         style = null
         imageNames.clear()
+        lastRenderedHeadingVisible = null
+        lastRenderedHeadingRotate = null
     }
 
     fun updatePlaces(value: List<PlaceSymbol>, renderedFeatures: FeatureCollection) {
@@ -278,10 +291,18 @@ private class PlaceRenderer(
     private fun drawHeading() = withStyle { active ->
         val degrees = heading
         val visible = location != null && degrees != null && artwork?.heading != null
-        active.getLayer(HEADING_LAYER)?.setProperties(
-            visibility(if (visible) Property.VISIBLE else Property.NONE),
-            iconRotate(((degrees ?: 0.0) - HEADING_ARTWORK_BEARING).toFloat()),
-        )
+        val rotate = if (visible) ((degrees ?: 0.0) - HEADING_ARTWORK_BEARING).toFloat() else null
+        if (lastRenderedHeadingVisible == visible && lastRenderedHeadingRotate == rotate) return@withStyle
+        lastRenderedHeadingVisible = visible
+        lastRenderedHeadingRotate = rotate
+        if (visible) {
+            active.getLayer(HEADING_LAYER)?.setProperties(
+                visibility(Property.VISIBLE),
+                iconRotate(rotate!!),
+            )
+        } else {
+            active.getLayer(HEADING_LAYER)?.setProperties(visibility(Property.NONE))
+        }
     }
 
     private inline fun withStyle(action: (Style) -> Unit) {

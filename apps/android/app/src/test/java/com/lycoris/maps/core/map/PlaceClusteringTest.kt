@@ -61,5 +61,25 @@ class PlaceClusteringTest {
         assertNull(reliableHeadingDegrees(valid.copy(elapsedRealtimeNanos = now - 3_000_000_000L), now))
         assertNull(reliableHeadingDegrees(valid.copy(elapsedRealtimeNanos = now + 1_000_000_000L), now))
         assertNull(reliableHeadingDegrees(valid.copy(trueDegrees = Double.NaN), now))
+        assertEquals(1.0, displayHeadingDegrees(valid.copy(accuracy = HeadingAccuracy.LOW))!!, 0.0)
+        assertNull(displayHeadingDegrees(valid.copy(accuracy = HeadingAccuracy.UNRELIABLE)))
+        assertNull(displayHeadingDegrees(valid.copy(status = HeadingStatus.CALIBRATING)))
+    }
+
+    @Test fun colocatedHitsCycleThroughAllTiedIdsOnRepeatedTaps() {
+        val tied = listOf(PlaceHit(10L, 4f), PlaceHit(20L, 4f), PlaceHit(30L, 4.5f), PlaceHit(40L, 400f))
+        val first = selectPlaceHit(tied, emptyList(), -1)!!
+        assertEquals(10L, first.id)
+        val second = selectPlaceHit(tied, first.tiedIds, first.tiedIndex)!!
+        assertEquals(20L, second.id)
+        val third = selectPlaceHit(tied, second.tiedIds, second.tiedIndex)!!
+        assertEquals(30L, third.id)
+        val wrapped = selectPlaceHit(tied, third.tiedIds, third.tiedIndex)!!
+        assertEquals(10L, wrapped.id)
+
+        // Single closest pin does not include distant candidates and resets tie tracking.
+        val distinct = selectPlaceHit(listOf(PlaceHit(7L, 1f), PlaceHit(8L, 100f)), first.tiedIds, first.tiedIndex)!!
+        assertEquals(7L, distinct.id)
+        assertTrue(distinct.tiedIds.isEmpty())
     }
 }

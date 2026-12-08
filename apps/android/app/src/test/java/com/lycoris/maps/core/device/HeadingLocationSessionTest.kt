@@ -24,13 +24,17 @@ class HeadingLocationSessionTest {
         var running = false
         val events = mutableListOf<String>()
         var location: DeviceLocation? = null
+        var retries = 0
         fun update(fix: DeviceLocation?) { location = fix; events += "location:${fix?.elapsedRealtimeNanos}" }
         fun start() { running = true; events += "start" }
         fun stop() { running = false; events += "stop" }
+        fun retryIfInactive() { retries += 1; events += "retry" }
     }
 
     private fun TestScope.observe(locations: MutableStateFlow<LocationState>, sensor: Sensor, now: () -> Long = { firstTime }) =
-        backgroundScope.launch { collectLocatedHeading(locations, now, sensor::update, sensor::start, sensor::stop) }
+        backgroundScope.launch {
+            collectLocatedHeading(locations, now, sensor::update, sensor::start, sensor::stop, sensor::retryIfInactive)
+        }
 
     @Test fun `heading starts immediately on session entry before location permission or fix`() = runTest {
         val locations = MutableStateFlow(LocationState(LocationStatus.PERMISSION_REQUIRED))
@@ -49,6 +53,7 @@ class HeadingLocationSessionTest {
         assertTrue(sensor.running)
         assertEquals(coarse, sensor.location)
         assertEquals(1, sensor.events.count { it == "start" })
+        assertEquals(1, sensor.retries)
         session.cancelAndJoin()
         assertFalse(sensor.running)
     }
@@ -68,6 +73,7 @@ class HeadingLocationSessionTest {
         assertEquals(now, sensor.location?.elapsedRealtimeNanos)
         assertEquals(1, sensor.events.count { it == "start" })
         assertEquals(0, sensor.events.count { it == "stop" })
+        assertEquals(1, sensor.retries)
         session.cancelAndJoin()
         assertFalse(sensor.running)
     }
@@ -93,6 +99,7 @@ class HeadingLocationSessionTest {
         assertTrue(sensor.running)
         assertNull(sensor.location)
         assertEquals(1, sensor.events.count { it == "start" })
+        assertEquals(2, sensor.retries)
         session.cancelAndJoin()
         assertFalse(sensor.running)
     }

@@ -1,5 +1,6 @@
 package com.lycoris.maps.core.device
 
+import kotlin.math.abs
 import kotlin.math.exp
 
 enum class LocationPermission { NONE, APPROXIMATE, PRECISE }
@@ -120,6 +121,58 @@ internal object HeadingSamplePolicy {
     fun projectedBearing(east: Float, north: Float): Double? {
         if (!east.isFinite() || !north.isFinite() || east * east + north * north < 0.01f) return null
         return HeadingMath.normalize(Math.toDegrees(kotlin.math.atan2(east.toDouble(), north.toDouble())))
+    }
+}
+
+/**
+ * Selects between the flat screen-top (+Y) axis and upright rear-camera (-Z) axis with
+ * hysteresis so tilting an upright phone past 90° vertical never flips the heading cone 180°.
+ */
+internal class HeadingAxisSelector {
+    private var usingRearAxis = false
+
+    fun reset() {
+        usingRearAxis = false
+    }
+
+    fun selectBearing(screenMatrix: FloatArray): Double? {
+        if (screenMatrix.size < 9) return null
+        val topUp = screenMatrix[7]
+        if (!topUp.isFinite()) return null
+        if (!usingRearAxis && topUp >= ENTER_UPRIGHT_UP) {
+            usingRearAxis = true
+        } else if (usingRearAxis && topUp <= EXIT_UPRIGHT_UP) {
+            usingRearAxis = false
+        }
+        return if (usingRearAxis) {
+            HeadingSamplePolicy.projectedBearing(-screenMatrix[2], -screenMatrix[5])
+                ?: HeadingSamplePolicy.projectedBearing(screenMatrix[1], screenMatrix[4])
+        } else {
+            HeadingSamplePolicy.projectedBearing(screenMatrix[1], screenMatrix[4])
+                ?: HeadingSamplePolicy.projectedBearing(-screenMatrix[2], -screenMatrix[5])
+        }
+    }
+
+    companion object {
+        private const val ENTER_UPRIGHT_UP = 0.70f // ~45° upright (both +Y and -Z point forward)
+        private const val EXIT_UPRIGHT_UP = 0.50f  // ~30° flat (hysteresis prevents chattering)
+    }
+}
+
+/** Suppresses redundant UI publications when the phone is stationary while expiry stays private. */
+internal object HeadingPublishPolicy {
+    const val MIN_BEARING_DELTA_DEGREES = 1.0
+
+    fun shouldPublish(previous: HeadingState, next: HeadingState): Boolean {
+        if (previous.status != next.status ||
+            previous.accuracy != next.accuracy ||
+            previous.source != next.source ||
+            (previous.trueDegrees == null) != (next.trueDegrees == null)
+        ) return true
+        val prevDegrees = previous.degrees
+        val nextDegrees = next.degrees
+        if (prevDegrees == null || nextDegrees == null) return prevDegrees != nextDegrees
+        return abs(HeadingMath.shortestDelta(prevDegrees, nextDegrees)) >= MIN_BEARING_DELTA_DEGREES
     }
 }
 
