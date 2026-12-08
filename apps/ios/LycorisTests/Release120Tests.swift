@@ -1021,6 +1021,147 @@ struct Release120Tests {
     #expect(account.bookmarks.isEmpty)
   }
 
+  // MARK: - R8 #1 & #2: Atomic Keychain Commit Rollback & Path-Scoped Cookie Clearing
+
+  @Test func failedKeychainWriteRollsBackLiveStorageAndClearWipesSubpathCookies() throws {
+    let host = "atomic-clear-\(UUID().uuidString).example.invalid"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let shouldFailWrite = Mutex<Bool>(false)
+
+    let vault = SessionCookieVault(
+      origin: origin, service: service, installSentinelKey: sentinel,
+      writeKeychain: { query, attributes in
+        if shouldFailWrite.withLock({ $0 }) { return errSecIO }
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+          var item = query
+          item.merge(attributes) { _, new in new }
+          return SecItemAdd(item as CFDictionary, nil)
+        }
+        return status
+      })
+    defer {
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+    }
+
+    let storage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    let cookieA = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "token-A", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    let cookieB = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "token-B", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    let apiSubpathCookie = try #require(
+      HTTPCookie(properties: [
+        .name: "api_scoped", .value: "secret-api", .domain: host,
+        .path: "/api", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+
+    try vault.applyAcceptedCookies(
+      [cookieA, apiSubpathCookie], into: storage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-A")
+
+    // R8 #1: Simulate Keychain write failure while switching from A to B -> live storage rolls back to A.
+    shouldFailWrite.withLock { $0 = true }
+    #expect(throws: SessionStorageFailure(status: errSecIO)) {
+      try vault.applyAcceptedCookies(
+        [cookieB], into: storage,
+        sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    }
+    let liveAfterFail = (storage.cookies(for: origin) ?? []).first {
+      $0.name == SessionCookieVault.defaultSessionCookieName
+    }
+    #expect(liveAfterFail?.value == "token-A")
+    #expect(vault.loadOwner(matching: storage, now: now) == "owner-A")
+
+    // R8 #2: clear(from:) must remove BOTH root "/" and subpath "/api" cookies!
+    let apiMeURL = origin.appendingPathComponent("api/me")
+    #expect((storage.cookies(for: apiMeURL) ?? []).contains(where: { $0.name == "api_scoped" }))
+    vault.clear(from: storage)
+    #expect((storage.cookies(for: origin) ?? []).isEmpty)
+    #expect((storage.cookies(for: apiMeURL) ?? []).isEmpty)
+  }
+
+  // MARK: - R8 #3 & #4: Authenticated Link Eviction Race & Post-404 Visibility Restoration
+
+  @Test func delayedAuthenticatedLinkCannotReopenEvictedMarkerAndFreshLibraryRestoresVisibility()
+    async throws
+  {
+    let dir = tempDir("r8-auth-eviction-restore")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = OfflinePlaceCache(directory: dir)
+    let origin = URL(string: "https://auth-evict-restore.example.test")!
+    let marker = makeMarker(
+      id: 981, title: "Private Restorable", isPublic: false, reviewStatus: "PENDING")
+
+    let linkGate = DeferredFetchGate()
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "owner-1", privateMarkers: [981: marker],
+      favoriteList: [marker], markerGate: linkGate, tracksPersistentSession: true)
+    accountAPI.recordSessionOwner("owner-1")
+    let account = AccountStore(api: accountAPI, offlineCache: cache, initialLanguage: "en")
+    await account.restore()
+    await account.loadLibrary()
+    #expect(account.bookmarks.map(\.id) == [981])
+
+    // R8 #3: Start authenticated deep-link lookup (public 404 -> authenticated detail held on linkGate).
+    let public404 = StubMarkerService(
+      baseURL: origin,
+      outcome: .failure(MarkerRequestFailure(failure: .unavailable, status: 404, requestID: nil)))
+    let link = try #require(PlaceLink(url: URL(string: "lycoris://maps?markerId=981")!))
+    let startVersion = account.markerEvictionVersion(for: 981)
+    let linkTask = Task {
+      await PlaceLinkResolver.resolve(
+        link: link, account: account, markerAPI: public404, offlineCache: cache)
+    }
+    await linkGate.waitUntilEntered()
+
+    // Concurrent authenticated 404 evicts marker 981 while the deep-link fetch is still in flight.
+    await accountAPI.setFavoriteList([])
+    await account.removeUnavailableMarker(981, owner: "owner-1", token: account.epoch)
+    #expect(account.bookmarks.isEmpty)
+
+    // Delayed 200 arrives for the earlier deep-link lookup -> MUST be rejected as unavailable!
+    let stalePayload = try JSONEncoder().encode(marker)
+    await linkGate.resume(with: .success(stalePayload))
+    let resolved = await linkTask.value
+    #expect(resolved == .failed(.unavailable))
+    #expect(
+      !account.selectResolvedAuthenticated(
+        marker, owner: "owner-1", token: account.epoch, expectedEvictionVersion: startVersion))
+    #expect(account.selectedMarker == nil)
+
+    // R8 #4: Access to marker 981 is later restored -> a fresh authoritative loadLibrary() MUST
+    // restore marker 981 to both UI bookmarks and the offline cache snapshot.
+    await accountAPI.setFavoriteList([marker])
+    await account.loadLibrary()
+    #expect(account.bookmarks.map(\.id) == [981])
+    for _ in 0..<200 {
+      if let disk = await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en"),
+        disk.map(\.id) == [981]
+      {
+        break
+      }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let persisted = await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en")
+    #expect(persisted?.map(\.id) == [981])
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()

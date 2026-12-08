@@ -17,9 +17,12 @@ enum SessionCookieIdentification: Equatable, Sendable {
 /// URLSession's cookie disk writes may lag an immediate process termination.
 /// Snapshot only this service's persistent cookies synchronously in the device-only Keychain.
 struct SessionCookieVault: Sendable {
+  typealias KeychainWriter = @Sendable ([String: Any], [String: Any]) -> OSStatus
+
   let origin: URL
   let service: String
   let installSentinelKey: String
+  private let writeKeychain: KeychainWriter
   static let defaultSessionCookieName = "LYCORIS_SESSION"
   private static let liveOnlyPrefix = "__LYCORIS_LIVE_ONLY__:"
   static let defaultService = "com.lycoris.maps.session-cookies"
@@ -29,11 +32,25 @@ struct SessionCookieVault: Sendable {
   init(
     origin: URL,
     service: String = SessionCookieVault.defaultService,
-    installSentinelKey: String = SessionCookieVault.defaultInstallSentinelKey
+    installSentinelKey: String = SessionCookieVault.defaultInstallSentinelKey,
+    writeKeychain: KeychainWriter? = nil
   ) {
     self.origin = origin
     self.service = service
     self.installSentinelKey = installSentinelKey
+    self.writeKeychain = writeKeychain ?? Self.defaultKeychainWrite
+  }
+
+  private static func defaultKeychainWrite(
+    _ query: [String: Any], _ attributes: [String: Any]
+  ) -> OSStatus {
+    let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+    if status == errSecItemNotFound {
+      var item = query
+      item.merge(attributes) { _, new in new }
+      return SecItemAdd(item as CFDictionary, nil)
+    }
+    return status
   }
 
   // Use a canonical root path when asking Foundation for origin cookies.
@@ -69,7 +86,7 @@ struct SessionCookieVault: Sendable {
       // Legacy shared cookies live inside the app container and vanish on uninstall, so
       // their presence when the sentinel is absent proves an in-place upgrade rather than
       // a fresh reinstall.
-      let hadLegacyCookies = !(HTTPCookieStorage.shared.cookies(for: cookieURL) ?? []).isEmpty
+      let hadLegacyCookies = !matchingCookies(in: HTTPCookieStorage.shared).isEmpty
       purgeLegacySharedCookies()
       if !UserDefaults.standard.bool(forKey: installSentinelKey) {
         UserDefaults.standard.set(true, forKey: installSentinelKey)
@@ -80,7 +97,7 @@ struct SessionCookieVault: Sendable {
             kSecAttrService as String: service,
           ]
           SecItemDelete(serviceQuery as CFDictionary)
-          for cookie in storage.cookies(for: cookieURL) ?? [] { storage.deleteCookie(cookie) }
+          for cookie in matchingCookies(in: storage) { storage.deleteCookie(cookie) }
           return
         }
       }
@@ -107,7 +124,7 @@ struct SessionCookieVault: Sendable {
 
   private func purgeLegacySharedCookies() {
     let shared = HTTPCookieStorage.shared
-    for cookie in shared.cookies(for: cookieURL) ?? [] {
+    for cookie in matchingCookies(in: shared) {
       shared.deleteCookie(cookie)
     }
   }
@@ -124,7 +141,7 @@ struct SessionCookieVault: Sendable {
       let cookies = try? Self.decode(data, now: now)
     else { return }
     // The snapshot also records an empty jar after logout, overriding any stale cookies.
-    for cookie in storage.cookies(for: cookieURL) ?? [] { storage.deleteCookie(cookie) }
+    for cookie in matchingCookies(in: storage) { storage.deleteCookie(cookie) }
     for cookie in cookies {
       storage.setCookie(cookie)
     }
@@ -169,7 +186,9 @@ struct SessionCookieVault: Sendable {
   }
 
   /// Atomically installs cookies from a validated accepted response into `storage`
-  /// and persists the updated jar to Keychain under `vaultLock`.
+  /// and persists the updated jar to Keychain under `vaultLock`. If the Keychain write
+  /// fails, restores `storage` to its exact pre-call cookies so live storage and Keychain
+  /// never diverge across accounts.
   func applyAcceptedCookies(
     _ incoming: [HTTPCookie],
     into storage: HTTPCookieStorage,
@@ -177,10 +196,21 @@ struct SessionCookieVault: Sendable {
     now: Date = Date()
   ) throws {
     try Self.vaultLock.withLock { _ in
+      let priorCookies = matchingCookies(in: storage)
       for cookie in incoming {
         storage.setCookie(cookie)
       }
-      try saveUnlocked(from: storage, sessionCookie: sessionCookie, now: now)
+      do {
+        try saveUnlocked(from: storage, sessionCookie: sessionCookie, now: now)
+      } catch {
+        for cookie in matchingCookies(in: storage) {
+          storage.deleteCookie(cookie)
+        }
+        for cookie in priorCookies {
+          storage.setCookie(cookie)
+        }
+        throw error
+      }
     }
   }
 
@@ -238,16 +268,11 @@ struct SessionCookieVault: Sendable {
       kSecValueData as String: data,
       kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
     ]
-    let status = SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
-    if status == errSecItemNotFound {
-      var item = key
-      item.merge(attributes) { _, new in new }
-      let added = SecItemAdd(item as CFDictionary, nil)
-      guard added == errSecSuccess else { throw SessionStorageFailure(status: added) }
-    } else if status != errSecSuccess {
-      throw SessionStorageFailure(status: status)
-    }
+    let status = writeKeychain(key, attributes)
+    guard status == errSecSuccess else { throw SessionStorageFailure(status: status) }
     if let sessionCookie {
+      // A fresh login/register replacing the session cookie must never inherit a prior owner binding.
+      SecItemDelete(ownerKey as CFDictionary)
       persistIdentification(sessionCookie)
     }
     switch activeIdentification() {
@@ -366,7 +391,7 @@ struct SessionCookieVault: Sendable {
     Self.vaultLock.withLock { _ in
       purgeLegacySharedCookies()
       if let storage {
-        for cookie in storage.cookies(for: cookieURL) ?? [] {
+        for cookie in matchingCookies(in: storage) {
           storage.deleteCookie(cookie)
         }
       }

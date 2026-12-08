@@ -40,7 +40,17 @@ final class AccountStore {
   private var identityGeneration = UUID()
   private var networkGeneration = 0
   private var bookmarkOverrides: [Int64: Bool] = [:]
-  private var unavailableMarkerIDs: Set<Int64> = []
+  private var evictionClock: UInt64 = 0
+  private var evictedMarkers: [Int64: UInt64] = [:]
+
+  func markerEvictionVersion(for id: Int64) -> UInt64 {
+    evictedMarkers[id] ?? 0
+  }
+
+  private func recordMarkerEviction(_ id: Int64) {
+    evictionClock += 1
+    evictedMarkers[id] = evictionClock
+  }
   private var bookmarkRevision = UUID()
   private var bookmarkWritePending = false
   private var hasLoadedBookmarks = false
@@ -508,6 +518,7 @@ final class AccountStore {
   func toggleBookmark(_ id: Int64, marker: Marker? = nil) async {
     guard id > 0, !isBusy, let owner = user?.publicId else { return }
     let token = epoch
+    let startEvictionVersion = markerEvictionVersion(for: id)
     let saved = isBookmarked(id)
     let previousOverride = bookmarkOverrides[id]
     let removedMarker = saved ? bookmarks.first(where: { $0.id == id }) : nil
@@ -533,7 +544,6 @@ final class AccountStore {
       _ = try await api.send(
         AccountRequest(path: "api/markers/\(id)/favorite", method: saved ? "DELETE" : "POST"))
       guard owner == user?.publicId, token == epoch else { return }
-      if !saved { unavailableMarkerIDs.remove(id) }
       // Keep the acknowledged state while refreshing only favorites. Unrelated
       // created-place and avatar requests must not hold the bookmark button busy.
       let revision = UUID()
@@ -546,7 +556,8 @@ final class AccountStore {
     } catch {
       guard matches(owner, token) else { return }
       let revisionChanged = bookmarkRevision != writeRevision
-      if unavailableMarkerIDs.contains(id) {
+      let wasEvicted = markerEvictionVersion(for: id) != startEvictionVersion
+      if wasEvicted {
         bookmarkOverrides.removeValue(forKey: id)
         bookmarks.removeAll { $0.id == id }
       } else {
@@ -559,7 +570,7 @@ final class AccountStore {
       }
       bookmarkRevision = UUID()
       handle(error, owner: owner)
-      if revisionChanged && !unavailableMarkerIDs.contains(id) && user?.publicId == owner {
+      if revisionChanged && !wasEvicted && user?.publicId == owner {
         reloadLibrary()
       }
     }
@@ -568,13 +579,14 @@ final class AccountStore {
   private func refreshBookmarks(
     owner: String, token: UUID, revision: UUID, requestLanguage: String
   ) async {
+    let startClock = evictionClock
     do {
       let values = try await api.places(
         "api/markers/me/favorites/details", language: requestLanguage)
       guard matches(owner, token), revision == bookmarkRevision, language == requestLanguage,
         !Task.isCancelled
       else { return }
-      let filtered = values.filter { !unavailableMarkerIDs.contains($0.id) }
+      let filtered = values.filter { (evictedMarkers[$0.id] ?? 0) <= startClock }
       if acceptBookmarks(filtered, revision: revision) {
         persistFavorites(filtered, owner: owner, token: token, language: requestLanguage)
       }
@@ -628,19 +640,21 @@ final class AccountStore {
       }
     }
     do {
+      let favoritesStartClock = evictionClock
       let values = try await api.places(
         "api/markers/me/favorites/details", language: requestLanguage)
       guard matches(owner, token), generation == libraryGeneration, language == requestLanguage
       else { return }
-      let filtered = values.filter { !unavailableMarkerIDs.contains($0.id) }
+      let filtered = values.filter { (evictedMarkers[$0.id] ?? 0) <= favoritesStartClock }
       if acceptBookmarks(filtered, revision: revision) {
         persistFavorites(filtered, owner: owner, token: token, language: requestLanguage)
       }
       bookmarkStatusLoading = false
+      let createdStartClock = evictionClock
       let own = try await api.places("api/markers/me/created", language: requestLanguage)
       guard matches(owner, token), generation == libraryGeneration, language == requestLanguage
       else { return }
-      created = own.filter { !unavailableMarkerIDs.contains($0.id) }
+      created = own.filter { (evictedMarkers[$0.id] ?? 0) <= createdStartClock }
       do {
         let fetched = try await api.submissions(language: requestLanguage)
         guard matches(owner, token), generation == libraryGeneration, language == requestLanguage
@@ -717,6 +731,21 @@ final class AccountStore {
     }
   }
 
+  @discardableResult
+  func selectResolvedAuthenticated(
+    _ marker: Marker,
+    owner: String,
+    token: UUID,
+    expectedEvictionVersion: UInt64
+  ) -> Bool {
+    guard matches(owner, token),
+      markerEvictionVersion(for: marker.id) == expectedEvictionVersion,
+      revalidateActiveSession()
+    else { return false }
+    select(marker)
+    return true
+  }
+
   func select(_ marker: Marker) {
     closeDetail()
     guard let owner = user?.publicId else { return }
@@ -733,7 +762,6 @@ final class AccountStore {
           throw PlaceFailure.invalidResponse
         }
         guard matches(owner, token), generation == detailGeneration else { return }
-        unavailableMarkerIDs.remove(current.id)
         selectedMarker = current
         detailState = .loaded
         if let url = PlacePresentation.imageURL(current.markImage, baseURL: api.baseURL) {
@@ -751,7 +779,7 @@ final class AccountStore {
         guard matches(owner, token), generation == detailGeneration else { return }
         handle(error, owner: owner)
         if (error as? AccountFailure)?.status == 404 {
-          unavailableMarkerIDs.insert(marker.id)
+          recordMarkerEviction(marker.id)
           libraryTask?.cancel()
           libraryGeneration = UUID()
           bookmarkTask?.cancel()
@@ -790,7 +818,7 @@ final class AccountStore {
   /// and all-language offline favorite snapshots so it cannot be reopened offline later.
   func removeUnavailableMarker(_ id: Int64, owner: String, token: UUID) async {
     guard matches(owner, token) else { return }
-    unavailableMarkerIDs.insert(id)
+    recordMarkerEviction(id)
     libraryTask?.cancel()
     libraryGeneration = UUID()
     bookmarkTask?.cancel()
@@ -822,7 +850,7 @@ final class AccountStore {
       try await verifyOwner(owner, token: token)
       _ = try await api.send(AccountRequest(path: "api/markers/\(id)", method: "DELETE"))
       guard matches(owner, token) else { return false }
-      unavailableMarkerIDs.insert(id)
+      recordMarkerEviction(id)
       bookmarkTask?.cancel()
       bookmarkRevision = UUID()
       bookmarks.removeAll { $0.id == id }
@@ -1055,7 +1083,7 @@ final class AccountStore {
     bookmarkTask?.cancel()
     bookmarkRevision = UUID()
     bookmarkOverrides.removeAll()
-    unavailableMarkerIDs.removeAll()
+    evictedMarkers.removeAll()
     hasLoadedBookmarks = false
     bookmarkStatusLoading = false
     libraryGeneration = UUID()

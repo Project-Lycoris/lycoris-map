@@ -121,8 +121,9 @@ extension MapScreen {
           detent = .nearby
         }
       }
-    case .authenticated(let owner, let token):
+    case .authenticated(let owner, let token, let evictionVersion):
       guard account.user?.publicId == owner, account.epoch == token,
+        account.markerEvictionVersion(for: marker.id) == evictionVersion,
         account.revalidateActiveSession()
       else { return }
       selectAccountPlace(marker)

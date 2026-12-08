@@ -2,7 +2,7 @@ import SwiftUI
 
 enum PlaceLinkAccess: Equatable, Sendable {
   case publicPlace(cachedFailure: PlaceFailure?, evictionVersion: UInt64 = 0)
-  case authenticated(owner: String, epoch: UUID)
+  case authenticated(owner: String, epoch: UUID, evictionVersion: UInt64 = 0)
   case offlineFavorite(owner: String, epoch: UUID)
 }
 
@@ -100,6 +100,7 @@ enum PlaceLinkResolver {
       }
       let token = account.epoch
       let requestLanguage = account.language
+      let startAccountEviction = account.markerEvictionVersion(for: link.id)
       do {
         let data = try await account.contributionRequest(
           AccountRequest(path: "api/markers/\(link.id)", query: ["lang": requestLanguage]),
@@ -112,7 +113,13 @@ enum PlaceLinkResolver {
         guard account.epoch == token, account.user?.publicId == owner else {
           return .cancelled
         }
-        return .opened(marker, access: .authenticated(owner: owner, epoch: token))
+        guard account.markerEvictionVersion(for: link.id) == startAccountEviction else {
+          return .failed(.unavailable)
+        }
+        return .opened(
+          marker,
+          access: .authenticated(
+            owner: owner, epoch: token, evictionVersion: startAccountEviction))
       } catch {
         if Task.isCancelled || error is CancellationError { return .cancelled }
         guard account.epoch == token, account.user?.publicId == owner else {
@@ -191,11 +198,18 @@ enum PlaceLinkResolver {
 
     let token = account.epoch
     if let owner = account.user?.publicId {
+      let startAccountEviction = account.markerEvictionVersion(for: link.id)
       if let inMemory = (account.bookmarks + account.created).first(where: { $0.id == link.id }) {
         guard account.epoch == token, account.user?.publicId == owner,
           account.canServeOfflinePrivateSession()
         else { return .cancelled }
-        return .opened(inMemory, access: .authenticated(owner: owner, epoch: token))
+        guard account.markerEvictionVersion(for: link.id) == startAccountEviction else {
+          return .failed(.unavailable)
+        }
+        return .opened(
+          inMemory,
+          access: .authenticated(
+            owner: owner, epoch: token, evictionVersion: startAccountEviction))
       }
       if let offlineCache, let origin = account.baseURL,
         let favorites = await offlineCache.loadFavorites(
@@ -206,7 +220,13 @@ enum PlaceLinkResolver {
         guard !Task.isCancelled, account.epoch == token, account.user?.publicId == owner,
           account.canServeOfflinePrivateSession()
         else { return .cancelled }
-        return .opened(cachedFavorite, access: .authenticated(owner: owner, epoch: token))
+        guard account.markerEvictionVersion(for: link.id) == startAccountEviction else {
+          return .failed(.unavailable)
+        }
+        return .opened(
+          cachedFavorite,
+          access: .authenticated(
+            owner: owner, epoch: token, evictionVersion: startAccountEviction))
       }
       return nil
     }
