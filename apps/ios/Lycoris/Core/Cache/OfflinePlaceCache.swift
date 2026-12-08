@@ -22,12 +22,14 @@ actor OfflinePlaceCache {
   private var privateGeneration = UUID()
   private var beforePublicReadHook: (@Sendable () async -> Void)?
   private var beforeFavoritesReadHook: (@Sendable () async -> Void)?
+  private var beforeRemoveFavoriteHook: (@Sendable () async -> Void)?
 
   init(
     directory: URL? = nil,
     maxPublicMarkers: Int = 500,
     beforePublicReadHook: (@Sendable () async -> Void)? = nil,
-    beforeFavoritesReadHook: (@Sendable () async -> Void)? = nil
+    beforeFavoritesReadHook: (@Sendable () async -> Void)? = nil,
+    beforeRemoveFavoriteHook: (@Sendable () async -> Void)? = nil
   ) {
     self.directory =
       directory
@@ -36,6 +38,7 @@ actor OfflinePlaceCache {
     self.maxPublicMarkers = max(1, maxPublicMarkers)
     self.beforePublicReadHook = beforePublicReadHook
     self.beforeFavoritesReadHook = beforeFavoritesReadHook
+    self.beforeRemoveFavoriteHook = beforeRemoveFavoriteHook
   }
 
   // MARK: - Public Viewport Cache
@@ -146,7 +149,8 @@ actor OfflinePlaceCache {
   func removeFavorite(
     id: Int64, origin: URL, owner: String,
     isAuthorized: (@Sendable () -> Bool)? = nil
-  ) {
+  ) async {
+    if let hook = beforeRemoveFavoriteHook { await hook() }
     guard !owner.isEmpty else { return }
     privateGeneration = UUID()
     let prefix =

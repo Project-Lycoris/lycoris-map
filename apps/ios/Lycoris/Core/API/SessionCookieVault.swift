@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 import Synchronization
@@ -291,12 +292,25 @@ struct SessionCookieVault: Sendable {
       && lhs.path == rhs.path
   }
 
-  func saveOwner(_ publicId: String) {
+  func saveOwner(
+    _ publicId: String,
+    matching storage: HTTPCookieStorage?,
+    now: Date = Date()
+  ) {
     let trimmed = publicId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
+    guard !trimmed.isEmpty else { return }
     Self.vaultLock.withLock { _ in
-      // Never record an offline owner when the session cookie could not be unambiguously identified.
-      guard case .known = activeIdentification() else {
+      // Cryptographically bind the offline owner to the exact live session cookie value so
+      // even a mid-switch crash or failed Keychain delete can never pair cookie B with owner A.
+      guard case .known(let expectedName) = activeIdentification(),
+        let storage,
+        let cookie = Self.validSessionCookie(
+          in: storage.cookies(for: cookieURL) ?? [],
+          sessionCookieName: expectedName,
+          now: now),
+        let data = try? JSONEncoder().encode(
+          BoundOwnerRecord(publicId: trimmed, sessionCookieDigest: Self.cookieDigest(cookie)))
+      else {
         SecItemDelete(ownerKey as CFDictionary)
         return
       }
@@ -304,31 +318,30 @@ struct SessionCookieVault: Sendable {
         kSecValueData as String: data,
         kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
       ]
-      let status = SecItemUpdate(ownerKey as CFDictionary, attributes as CFDictionary)
-      if status == errSecItemNotFound {
-        var item = ownerKey
-        item.merge(attributes) { _, new in new }
-        SecItemAdd(item as CFDictionary, nil)
-      }
+      _ = writeKeychain(ownerKey, attributes)
     }
   }
 
   /// Returns the last verified owner publicId ONLY when a known, unambiguous, unexpired
-  /// session cookie exists right now.
+  /// session cookie exists right now AND its exact value matches the bound owner digest.
   func loadOwner(matching storage: HTTPCookieStorage?, now: Date = Date()) -> String? {
     Self.vaultLock.withLock { _ in
       guard let storage else { return nil }
       let cookies = storage.cookies(for: cookieURL) ?? []
       guard case .known(let expectedName) = activeIdentification(),
-        Self.hasValidSessionCookie(in: cookies, sessionCookieName: expectedName, now: now)
+        let cookie = Self.validSessionCookie(
+          in: cookies, sessionCookieName: expectedName, now: now),
+        let bound = loadBoundOwner(),
+        !bound.publicId.isEmpty,
+        bound.sessionCookieDigest == Self.cookieDigest(cookie)
       else { return nil }
-      guard let owner = loadKeychainString(for: ownerKey), !owner.isEmpty else { return nil }
-      return owner
+      return bound.publicId
     }
   }
 
   /// Validates a live warm session against the live cookie jar right now:
-  /// - `.known(name)`: requires that exact persistent HttpOnly cookie to be unexpired.
+  /// - `.known(name)`: requires that exact persistent HttpOnly cookie to be unexpired, and if
+  ///   a bound owner record exists, requires both `publicId` and exact cookie digest to match.
   /// - `.liveOnly(names)`: requires EVERY listed cookie name to remain present and unexpired
   ///   in live storage right now, so shortening any cookie's expiry takes effect immediately.
   func hasValidWarmSession(
@@ -339,12 +352,14 @@ struct SessionCookieVault: Sendable {
       let cookies = storage.cookies(for: cookieURL) ?? []
       switch activeIdentification() {
       case .known(let expectedName):
-        guard Self.hasValidSessionCookie(in: cookies, sessionCookieName: expectedName, now: now)
+        guard
+          let cookie = Self.validSessionCookie(
+            in: cookies, sessionCookieName: expectedName, now: now)
         else { return false }
-        guard let storedOwner = loadKeychainString(for: ownerKey), !storedOwner.isEmpty else {
+        guard let bound = loadBoundOwner(), !bound.publicId.isEmpty else {
           return true
         }
-        return storedOwner == owner
+        return bound.publicId == owner && bound.sessionCookieDigest == Self.cookieDigest(cookie)
       case .liveOnly(let names):
         guard !names.isEmpty else { return false }
         return names.allSatisfy { name in
@@ -426,12 +441,28 @@ struct SessionCookieVault: Sendable {
     return String(data: data, encoding: .utf8)
   }
 
-  static func hasValidSessionCookie(
+  private func loadBoundOwner() -> BoundOwnerRecord? {
+    var query = ownerKey
+    query[kSecReturnData as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    var value: CFTypeRef?
+    guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
+      let data = value as? Data
+    else { return nil }
+    return try? JSONDecoder().decode(BoundOwnerRecord.self, from: data)
+  }
+
+  private static func cookieDigest(_ cookie: HTTPCookie) -> String {
+    let material = Data("\(cookie.name)\0\(cookie.value)".utf8)
+    return SHA256.hash(data: material).map { String(format: "%02x", $0) }.joined()
+  }
+
+  static func validSessionCookie(
     in cookies: [HTTPCookie],
     sessionCookieName: String = defaultSessionCookieName,
     now: Date = Date()
-  ) -> Bool {
-    cookies.contains { cookie in
+  ) -> HTTPCookie? {
+    cookies.first { cookie in
       guard cookie.name == sessionCookieName,
         cookie.isHTTPOnly,
         !cookie.isSessionOnly,
@@ -439,6 +470,14 @@ struct SessionCookieVault: Sendable {
       else { return false }
       return expires > now
     }
+  }
+
+  static func hasValidSessionCookie(
+    in cookies: [HTTPCookie],
+    sessionCookieName: String = defaultSessionCookieName,
+    now: Date = Date()
+  ) -> Bool {
+    validSessionCookie(in: cookies, sessionCookieName: sessionCookieName, now: now) != nil
   }
 
   static func encode(_ cookies: [HTTPCookie], now: Date = Date()) throws -> Data {
@@ -477,6 +516,11 @@ struct SessionCookieVault: Sendable {
 }
 
 struct SessionStorageFailure: Error, Equatable { let status: OSStatus }
+
+private struct BoundOwnerRecord: Codable {
+  let publicId: String
+  let sessionCookieDigest: String
+}
 
 private struct StoredCookie: Codable {
   let name: String

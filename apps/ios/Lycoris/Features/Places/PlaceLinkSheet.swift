@@ -199,13 +199,16 @@ enum PlaceLinkResolver {
     let token = account.epoch
     if let owner = account.user?.publicId {
       let startAccountEviction = account.markerEvictionVersion(for: link.id)
+      // Drain any queued private-cache eviction/write before reading disk so an authenticated 404
+      // whose disk removal is still queued can never be reopened from the stale disk snapshot.
+      await account.flushPendingCacheOperations()
+      guard !Task.isCancelled, account.epoch == token, account.user?.publicId == owner,
+        account.canServeOfflinePrivateSession()
+      else { return .cancelled }
+      guard account.markerEvictionVersion(for: link.id) == startAccountEviction else {
+        return .failed(.unavailable)
+      }
       if let inMemory = (account.bookmarks + account.created).first(where: { $0.id == link.id }) {
-        guard account.epoch == token, account.user?.publicId == owner,
-          account.canServeOfflinePrivateSession()
-        else { return .cancelled }
-        guard account.markerEvictionVersion(for: link.id) == startAccountEviction else {
-          return .failed(.unavailable)
-        }
         return .opened(
           inMemory,
           access: .authenticated(
@@ -234,10 +237,11 @@ enum PlaceLinkResolver {
     // Read-only offline favorites require a locally unexpired session cookie right now.
     guard let owner = account.revalidateOfflineOwner() else { return nil }
     let offlineToken = account.epoch
+    await account.flushPendingCacheOperations()
+    guard !Task.isCancelled, account.epoch == offlineToken,
+      account.revalidateOfflineOwner() == owner
+    else { return .cancelled }
     if let inMemory = account.bookmarks.first(where: { $0.id == link.id }) {
-      guard account.epoch == offlineToken, account.revalidateOfflineOwner() == owner else {
-        return .cancelled
-      }
       return .opened(inMemory, access: .offlineFavorite(owner: owner, epoch: offlineToken))
     }
     if let offlineCache, let origin = account.baseURL,

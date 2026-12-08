@@ -126,7 +126,7 @@ struct AccountAPI: AccountServing {
   }
 
   func recordSessionOwner(_ publicId: String) {
-    cookieVault?.saveOwner(publicId)
+    cookieVault?.saveOwner(publicId, matching: cookieStorage)
   }
 
   func persistedSessionOwner() -> String? {

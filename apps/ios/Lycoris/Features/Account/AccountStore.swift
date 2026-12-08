@@ -57,6 +57,16 @@ final class AccountStore {
   private var bookmarkTask: Task<Void, Never>?
   @ObservationIgnored private var accountWaiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
   @ObservationIgnored private var cacheOpsTask: Task<Void, Never>?
+  @ObservationIgnored private var cacheOpsVersion: UInt64 = 0
+
+  /// Waits for all pending private-cache writes and evictions enqueued before this call to finish.
+  func flushPendingCacheOperations() async {
+    while let task = cacheOpsTask {
+      let version = cacheOpsVersion
+      await task.value
+      if cacheOpsVersion == version { break }
+    }
+  }
   private var libraryTask: Task<Void, Never>?
   private var detailTask: Task<Void, Never>?
   @ObservationIgnored var onPrivateDataInvalidated: (() -> Void)?
@@ -260,7 +270,7 @@ final class AccountStore {
     errorMessage: String? = nil
   ) async {
     guard let cache = offlineCache, let origin = api.baseURL else { return }
-    await cacheOpsTask?.value
+    await flushPendingCacheOperations()
     let ownerCheck = persistedOwnerAuthorizer(for: owner)
     var target = targetLanguage
     while true {
@@ -700,7 +710,7 @@ final class AccountStore {
         let cache = offlineCache, let origin = api.baseURL
       {
         let targetLanguage = language
-        await cacheOpsTask?.value
+        await flushPendingCacheOperations()
         guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
           return
         }
@@ -833,7 +843,7 @@ final class AccountStore {
         await cache.removeFavorite(
           id: id, origin: origin, owner: owner, isAuthorized: authorizer)
       }
-      await cacheOpsTask?.value
+      await flushPendingCacheOperations()
     }
     guard matches(owner, token) else { return }
     reloadLibrary()
@@ -1130,6 +1140,7 @@ final class AccountStore {
 
   private func enqueueCacheOp(_ operation: @escaping @Sendable () async -> Void) {
     let previous = cacheOpsTask
+    cacheOpsVersion += 1
     cacheOpsTask = Task {
       await previous?.value
       await operation()

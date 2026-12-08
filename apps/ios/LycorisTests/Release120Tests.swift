@@ -488,7 +488,7 @@ struct Release120Tests {
     // Custom single cookie: valid while unexpired (no destructive logout), revoked once expired.
     storage.setCookie(authToken)
     try vault.save(from: storage, sessionCookie: .known("auth_token"))
-    vault.saveOwner("owner-custom")
+    vault.saveOwner("owner-custom", matching: storage, now: now)
     #expect(vault.loadOwner(matching: storage, now: now) == "owner-custom")
     #expect(vault.hasValidWarmSession(matching: storage, owner: "owner-custom", now: now))
     #expect(vault.loadOwner(matching: storage, now: now.addingTimeInterval(4000)) == nil)
@@ -501,7 +501,7 @@ struct Release120Tests {
     // analytics_session still has hours left!
     storage.setCookie(analyticsSession)
     try vault.save(from: storage, sessionCookie: liveOnlyID)
-    vault.saveOwner("owner-ambiguous")
+    vault.saveOwner("owner-ambiguous", matching: storage, now: now)
     #expect(vault.loadOwner(matching: storage, now: now) == nil)
     #expect(vault.hasValidWarmSession(matching: storage, owner: "owner-ambiguous", now: now))
     let shortenedAuth = try makeCookie(name: "auth_token", expiresIn: 60)
@@ -557,7 +557,7 @@ struct Release120Tests {
     expSeedStorage.setCookie(oldRealSession)
     expSeedStorage.setCookie(oldAnalytics)
     try expVault.save(from: expSeedStorage, sessionCookie: nil)
-    expVault.saveOwner("owner-expired")
+    expVault.saveOwner("owner-expired", matching: expSeedStorage, now: now)
     let expRestoredStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
     // Upgrade occurs at +600s (oldRealSession expired, oldAnalytics still alive).
     expVault.restore(into: expRestoredStorage, now: now.addingTimeInterval(600))
@@ -738,7 +738,7 @@ struct Release120Tests {
       ]))
     storage.setCookie(realSession)
     try vault.save(from: storage, sessionCookie: .known(SessionCookieVault.defaultSessionCookieName))
-    vault.saveOwner("owner-1")
+    vault.saveOwner("owner-1", matching: storage, now: now)
 
     let api = AccountAPI(baseURL: origin, session: URLSession(configuration: config), cookieVault: vault)
     // End-to-end call through AccountAPI.user(.json("api/login", ...)):
@@ -775,7 +775,7 @@ struct Release120Tests {
       ]))
     storage.setCookie(shortSession)
     try vault.save(from: storage, sessionCookie: .known(SessionCookieVault.defaultSessionCookieName))
-    vault.saveOwner("owner-A")
+    vault.saveOwner("owner-A", matching: storage, now: now)
 
     let api = AccountAPI(baseURL: origin, session: URLSession(configuration: config), cookieVault: vault)
     let sessionStorage = try #require(api.session.configuration.httpCookieStorage)
@@ -888,7 +888,7 @@ struct Release120Tests {
       ]))
     storage.setCookie(shortSession)
     try vault.save(from: storage, sessionCookie: .known(SessionCookieVault.defaultSessionCookieName))
-    vault.saveOwner("owner-A")
+    vault.saveOwner("owner-A", matching: storage, now: now)
 
     let stalledBodyGate = SignalGate()
     let observedMeCookieHeader = Mutex<String?>(nil)
@@ -1073,7 +1073,7 @@ struct Release120Tests {
     try vault.applyAcceptedCookies(
       [cookieA, apiSubpathCookie], into: storage,
       sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
-    vault.saveOwner("owner-A")
+    vault.saveOwner("owner-A", matching: storage, now: now)
 
     // R8 #1: Simulate Keychain write failure while switching from A to B -> live storage rolls back to A.
     shouldFailWrite.withLock { $0 = true }
@@ -1160,6 +1160,103 @@ struct Release120Tests {
     }
     let persisted = await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en")
     #expect(persisted?.map(\.id) == [981])
+  }
+
+  // MARK: - R9 #1 & #2: Cryptographic Owner-Cookie Binding & Queued Eviction Flush Before Offline Lookup
+
+  @Test func ownerRecordIsBoundToExactSessionCookieDigestAcrossCrashOrDeleteFailure() throws {
+    let host = "bound-digest-\(UUID().uuidString).example.invalid"
+    let origin = URL(string: "https://\(host)")!
+    let (vault, cleanup) = isolatedVault(origin: origin)
+    defer { cleanup() }
+    let now = Date()
+
+    let storage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    let cookieA = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "token-A", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    let cookieB = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "token-B", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+
+    try vault.applyAcceptedCookies(
+      [cookieA], into: storage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-A", matching: storage, now: now)
+    #expect(vault.loadOwner(matching: storage, now: now) == "owner-A")
+
+    // Simulate process crash or SecItemDelete failure leaving owner-A's Keychain record intact
+    // after cookie B's snapshot has already committed (save with sessionCookie: nil does not delete ownerKey).
+    storage.setCookie(cookieB)
+    try vault.save(from: storage, sessionCookie: nil)
+
+    // On next launch, cookie B restores alongside stale owner-A record -> digest mismatch MUST reject!
+    let relaunchedStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: relaunchedStorage, now: now)
+    #expect(vault.loadOwner(matching: relaunchedStorage, now: now) == nil)
+    #expect(!vault.hasValidWarmSession(matching: relaunchedStorage, owner: "owner-A", now: now))
+
+    // Once owner-B is recorded for cookie B, digest matches owner-B.
+    vault.saveOwner("owner-B", matching: relaunchedStorage, now: now)
+    #expect(vault.loadOwner(matching: relaunchedStorage, now: now) == "owner-B")
+    #expect(vault.hasValidWarmSession(matching: relaunchedStorage, owner: "owner-B", now: now))
+  }
+
+  @Test func offlineLinkWaitsForQueuedAuthenticated404EvictionBeforeReadingDisk() async throws {
+    let dir = tempDir("r9-queued-evict-offline")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let removeGate = SignalGate()
+    let origin = URL(string: "https://queued-evict-offline.example.test")!
+    let marker = makeMarker(
+      id: 985, title: "Evicting Private", isPublic: false, reviewStatus: "PENDING")
+
+    // Seed disk snapshot first, then attach the hook-gated cache.
+    let seedCache = OfflinePlaceCache(directory: dir)
+    let gen = await seedCache.currentPrivateGeneration()
+    await seedCache.saveFavorites(
+      [marker], origin: origin, owner: "owner-1", language: "en", generation: gen)
+
+    let cache = OfflinePlaceCache(
+      directory: dir,
+      beforeRemoveFavoriteHook: { await removeGate.enterAndWait() })
+    let detailGate = DeferredFetchGate()
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "owner-1", privateMarkers: [:],
+      favoriteList: [marker], markerGate: detailGate, tracksPersistentSession: true)
+    accountAPI.recordSessionOwner("owner-1")
+    let account = AccountStore(api: accountAPI, offlineCache: cache, initialLanguage: "en")
+    await account.restore()
+    await account.loadLibrary()
+
+    // 1. Trigger authenticated 404 via select() -> increments eviction version and queues removeFavorite,
+    //    which pauses BEFORE removing marker 985 from disk.
+    account.select(marker)
+    await detailGate.waitUntilEntered()
+    await accountAPI.setFavoriteList([])
+    await detailGate.resume(with: .failure(AccountFailure(status: 404)))
+    await removeGate.waitUntilEntered()
+    #expect(account.bookmarks.isEmpty)
+
+    // 2. While disk removal is STILL pending (old disk file still has marker 985!),
+    //    an offline deep link for 985 starts resolving.
+    let offlineAPI = StubMarkerService(baseURL: origin, outcome: .failure(PlaceFailure.network))
+    let link = try #require(PlaceLink(url: URL(string: "lycoris://maps?markerId=985")!))
+    let resolveTask = Task {
+      await PlaceLinkResolver.resolve(
+        link: link, account: account, markerAPI: offlineAPI, offlineCache: cache)
+    }
+    try await Task.sleep(for: .milliseconds(25))
+
+    // 3. Release queued disk eviction -> resolver MUST wait for it and NEVER reopen 985 from disk!
+    await removeGate.release()
+    let resolved = await resolveTask.value
+    #expect(resolved == .failed(.network))
   }
 
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
