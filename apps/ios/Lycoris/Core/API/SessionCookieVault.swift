@@ -340,8 +340,9 @@ struct SessionCookieVault: Sendable {
   }
 
   /// Validates a live warm session against the live cookie jar right now:
-  /// - `.known(name)`: requires that exact persistent HttpOnly cookie to be unexpired, and if
-  ///   a bound owner record exists, requires both `publicId` and exact cookie digest to match.
+  /// - `.known(name)`: requires that exact persistent HttpOnly cookie to be unexpired AND
+  ///   a valid bound owner record whose `publicId` and SHA-256 cookie digest match (fails closed
+  ///   if the owner record is missing, unreadable, or malformed).
   /// - `.liveOnly(names)`: requires EVERY listed cookie name to remain present and unexpired
   ///   in live storage right now, so shortening any cookie's expiry takes effect immediately.
   func hasValidWarmSession(
@@ -354,11 +355,10 @@ struct SessionCookieVault: Sendable {
       case .known(let expectedName):
         guard
           let cookie = Self.validSessionCookie(
-            in: cookies, sessionCookieName: expectedName, now: now)
+            in: cookies, sessionCookieName: expectedName, now: now),
+          let bound = loadBoundOwner(),
+          !bound.publicId.isEmpty
         else { return false }
-        guard let bound = loadBoundOwner(), !bound.publicId.isEmpty else {
-          return true
-        }
         return bound.publicId == owner && bound.sessionCookieDigest == Self.cookieDigest(cookie)
       case .liveOnly(let names):
         guard !names.isEmpty else { return false }

@@ -1259,6 +1259,71 @@ struct Release120Tests {
     #expect(resolved == .failed(.network))
   }
 
+  // MARK: - R10 #1 & #2: Fail-Closed Warm Session Without Owner Record & Disk-Full Eviction Resilience
+
+  @Test func warmSessionFailsClosedWhenOwnerRecordIsMissingAndDiskFullEvictionStillSuppressesMarker()
+    async throws
+  {
+    // R10 #1: Missing ownerKey for .known cookie MUST fail closed in hasValidWarmSession.
+    let host = "missing-owner-\(UUID().uuidString).example.invalid"
+    let origin = URL(string: "https://\(host)")!
+    let (vault, cleanup) = isolatedVault(origin: origin)
+    defer { cleanup() }
+    let now = Date()
+
+    let storage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    let cookie = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "token-B", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    try vault.applyAcceptedCookies(
+      [cookie], into: storage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    // No saveOwner call (simulates failed saveOwner or missing/malformed owner record).
+    #expect(vault.loadOwner(matching: storage, now: now) == nil)
+    #expect(!vault.hasValidWarmSession(matching: storage, owner: "owner-A", now: now))
+
+    // R10 #2: Disk-full atomic rewrite failure during removeFavorite deletes snapshot and
+    // suppresses the revoked marker from offline link lookup until an authoritative restore.
+    let dir = tempDir("r10-disk-full-evict")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let failWrites = Mutex<Bool>(false)
+    let cache = OfflinePlaceCache(
+      directory: dir,
+      writeData: { data, url, options in
+        if failWrites.withLock({ $0 }) {
+          throw CocoaError(.fileWriteOutOfSpace)
+        }
+        try data.write(to: url, options: options)
+      })
+    let favA = makeMarker(id: 991, title: "Revoked Private", isPublic: false, reviewStatus: "PENDING")
+    let favB = makeMarker(id: 992, title: "Kept Private", isPublic: false, reviewStatus: "PENDING")
+    let gen = await cache.currentPrivateGeneration()
+    await cache.saveFavorites(
+      [favA, favB], origin: origin, owner: "owner-1", language: "en", generation: gen)
+
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "owner-1", privateMarkers: [:],
+      favoriteList: [favB], tracksPersistentSession: true)
+    accountAPI.recordSessionOwner("owner-1")
+    let account = AccountStore(api: accountAPI, offlineCache: cache, initialLanguage: "en")
+    await account.restore()
+
+    // Simulate disk full during authenticated 404 eviction of favA.
+    failWrites.withLock { $0 = true }
+    await account.removeUnavailableMarker(991, owner: "owner-1", token: account.epoch)
+
+    // Offline link lookup for favA MUST NOT reopen it even though atomic rewrite threw out-of-space!
+    let offlineAPI = StubMarkerService(baseURL: origin, outcome: .failure(PlaceFailure.network))
+    let link = try #require(PlaceLink(url: URL(string: "lycoris://maps?markerId=991")!))
+    let resolved = await PlaceLinkResolver.resolve(
+      link: link, account: account, markerAPI: offlineAPI, offlineCache: cache)
+    #expect(resolved == .failed(.network))
+    #expect(await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en") == nil)
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()

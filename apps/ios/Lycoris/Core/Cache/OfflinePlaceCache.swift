@@ -19,17 +19,21 @@ actor OfflinePlaceCache {
   private var publicGeneration = UUID()
   private var publicEvictionClock: UInt64 = 0
   private var publicEvictions: [String: UInt64] = [:]
+  private var publicEvictedIDs: [String: Set<Int64>] = [:]
   private var privateGeneration = UUID()
+  private var privateEvictedIDs: [String: Set<Int64>] = [:]
   private var beforePublicReadHook: (@Sendable () async -> Void)?
   private var beforeFavoritesReadHook: (@Sendable () async -> Void)?
   private var beforeRemoveFavoriteHook: (@Sendable () async -> Void)?
+  private let writeData: (@Sendable (Data, URL, Data.WritingOptions) throws -> Void)?
 
   init(
     directory: URL? = nil,
     maxPublicMarkers: Int = 500,
     beforePublicReadHook: (@Sendable () async -> Void)? = nil,
     beforeFavoritesReadHook: (@Sendable () async -> Void)? = nil,
-    beforeRemoveFavoriteHook: (@Sendable () async -> Void)? = nil
+    beforeRemoveFavoriteHook: (@Sendable () async -> Void)? = nil,
+    writeData: (@Sendable (Data, URL, Data.WritingOptions) throws -> Void)? = nil
   ) {
     self.directory =
       directory
@@ -39,6 +43,7 @@ actor OfflinePlaceCache {
     self.beforePublicReadHook = beforePublicReadHook
     self.beforeFavoritesReadHook = beforeFavoritesReadHook
     self.beforeRemoveFavoriteHook = beforeRemoveFavoriteHook
+    self.writeData = writeData
   }
 
   // MARK: - Public Viewport Cache
@@ -66,24 +71,32 @@ actor OfflinePlaceCache {
     }
     guard !publicOnly.isEmpty else { return }
     let file = publicFileURL(origin: origin, language: language)
+    let originKey = Self.hashKey(origin.absoluteString)
+    let evicted = publicEvictedIDs[originKey] ?? []
     var merged: [Marker] = publicOnly
     var seen = Set(publicOnly.map(\.id))
     if let existing = decodeSnapshot(at: file)?.markers {
-      for marker in existing where seen.insert(marker.id).inserted {
+      for marker in existing where !evicted.contains(marker.id) && seen.insert(marker.id).inserted {
         merged.append(marker)
       }
     }
     if merged.count > maxPublicMarkers {
       merged = Array(merged.prefix(maxPublicMarkers))
     }
-    writeSnapshot(CachedSnapshot(savedAt: Date(), markers: merged), to: file, isPrivate: false)
+    if writeSnapshot(CachedSnapshot(savedAt: Date(), markers: merged), to: file, isPrivate: false) {
+      for marker in publicOnly {
+        publicEvictedIDs[originKey]?.remove(marker.id)
+      }
+    }
   }
 
   func loadPublicMarkers(in bounds: [MarkerBounds], origin: URL, language: String) -> [Marker] {
     let file = publicFileURL(origin: origin, language: language)
     guard let snapshot = decodeSnapshot(at: file) else { return [] }
-    guard !bounds.isEmpty else { return snapshot.markers }
-    return snapshot.markers.filter { marker in
+    let evicted = publicEvictedIDs[Self.hashKey(origin.absoluteString)] ?? []
+    let visible = evicted.isEmpty ? snapshot.markers : snapshot.markers.filter { !evicted.contains($0.id) }
+    guard !bounds.isEmpty else { return visible }
+    return visible.filter { marker in
       bounds.contains { b in
         marker.lat >= b.south && marker.lat <= b.north
           && marker.lng >= b.west && marker.lng <= b.east
@@ -95,6 +108,8 @@ actor OfflinePlaceCache {
     if let beforePublicReadHook {
       await beforePublicReadHook()
     }
+    let evicted = publicEvictedIDs[Self.hashKey(origin.absoluteString)] ?? []
+    guard !evicted.contains(id) else { return nil }
     let file = publicFileURL(origin: origin, language: language)
     return decodeSnapshot(at: file)?.markers.first { $0.id == id }
   }
@@ -103,11 +118,13 @@ actor OfflinePlaceCache {
     publicGeneration = UUID()
     publicEvictionClock &+= 1
     publicEvictions[evictionKey(id: id, origin: origin)] = publicEvictionClock
+    let originKey = Self.hashKey(origin.absoluteString)
+    publicEvictedIDs[originKey, default: []].insert(id)
     if publicEvictions.count > 1024 {
       let cutoff = publicEvictionClock > 512 ? publicEvictionClock - 512 : 0
       publicEvictions = publicEvictions.filter { $0.value > cutoff }
     }
-    let prefix = "public_viewport_\(Self.hashKey(origin.absoluteString))_"
+    let prefix = "public_viewport_\(originKey)_"
     guard let files = try? FileManager.default.contentsOfDirectory(
       at: directory, includingPropertiesForKeys: nil)
     else { return }
@@ -115,8 +132,12 @@ actor OfflinePlaceCache {
       guard let snapshot = decodeSnapshot(at: file) else { continue }
       let filtered = snapshot.markers.filter { $0.id != id }
       if filtered.count != snapshot.markers.count {
-        writeSnapshot(
-          CachedSnapshot(savedAt: snapshot.savedAt, markers: filtered), to: file, isPrivate: false)
+        if filtered.isEmpty
+          || !writeSnapshot(
+            CachedSnapshot(savedAt: snapshot.savedAt, markers: filtered), to: file, isPrivate: false)
+        {
+          try? FileManager.default.removeItem(at: file)
+        }
       }
     }
   }
@@ -132,7 +153,12 @@ actor OfflinePlaceCache {
     guard generation == privateGeneration, !owner.isEmpty else { return }
     if let isAuthorized, !isAuthorized() { return }
     let file = favoritesFileURL(origin: origin, owner: owner, language: language)
-    writeSnapshot(CachedSnapshot(savedAt: Date(), markers: markers), to: file, isPrivate: true)
+    if writeSnapshot(CachedSnapshot(savedAt: Date(), markers: markers), to: file, isPrivate: true) {
+      let ownerKey = privateOwnerKey(origin: origin, owner: owner)
+      for marker in markers {
+        privateEvictedIDs[ownerKey]?.remove(marker.id)
+      }
+    }
   }
 
   func loadFavorites(
@@ -143,7 +169,10 @@ actor OfflinePlaceCache {
     guard !owner.isEmpty else { return nil }
     if let isAuthorized, !isAuthorized() { return nil }
     let file = favoritesFileURL(origin: origin, owner: owner, language: language)
-    return decodeSnapshot(at: file)?.markers
+    guard let markers = decodeSnapshot(at: file)?.markers else { return nil }
+    let evicted = privateEvictedIDs[privateOwnerKey(origin: origin, owner: owner)] ?? []
+    guard !evicted.isEmpty else { return markers }
+    return markers.filter { !evicted.contains($0.id) }
   }
 
   func removeFavorite(
@@ -153,6 +182,7 @@ actor OfflinePlaceCache {
     if let hook = beforeRemoveFavoriteHook { await hook() }
     guard !owner.isEmpty else { return }
     privateGeneration = UUID()
+    privateEvictedIDs[privateOwnerKey(origin: origin, owner: owner), default: []].insert(id)
     let prefix =
       "favorites_\(Self.hashKey(origin.absoluteString))_\(Self.hashKey(owner))_"
     guard let files = try? FileManager.default.contentsOfDirectory(
@@ -172,8 +202,14 @@ actor OfflinePlaceCache {
           try? FileManager.default.removeItem(at: file)
           continue
         }
-        writeSnapshot(
-          CachedSnapshot(savedAt: snapshot.savedAt, markers: filtered), to: file, isPrivate: true)
+        if filtered.isEmpty
+          || !writeSnapshot(
+            CachedSnapshot(savedAt: snapshot.savedAt, markers: filtered), to: file, isPrivate: true)
+        {
+          // If atomic rewrite fails (e.g. disk full) or becomes empty, remove the snapshot file
+          // rather than leaving the revoked private marker readable on disk.
+          try? FileManager.default.removeItem(at: file)
+        }
       }
     }
   }
@@ -181,6 +217,7 @@ actor OfflinePlaceCache {
   /// Immediately invalidates any in-flight private writes and removes every private cache file.
   func clearPrivateData() {
     privateGeneration = UUID()
+    privateEvictedIDs.removeAll()
     guard let files = try? FileManager.default.contentsOfDirectory(
       at: directory, includingPropertiesForKeys: nil)
     else { return }
@@ -193,6 +230,15 @@ actor OfflinePlaceCache {
   /// `owner`'s cached favorites on cold-start session restoration.
   func clearPrivateData(exceptOwner owner: String, origin: URL?) {
     privateGeneration = UUID()
+    let keepOwnerKey: String? = origin.flatMap {
+      guard !owner.isEmpty else { return nil }
+      return privateOwnerKey(origin: $0, owner: owner)
+    }
+    if let keepOwnerKey {
+      privateEvictedIDs = privateEvictedIDs.filter { $0.key == keepOwnerKey }
+    } else {
+      privateEvictedIDs.removeAll()
+    }
     guard let files = try? FileManager.default.contentsOfDirectory(
       at: directory, includingPropertiesForKeys: nil)
     else { return }
@@ -212,6 +258,10 @@ actor OfflinePlaceCache {
     "\(Self.hashKey(origin.absoluteString)):\(id)"
   }
 
+  private func privateOwnerKey(origin: URL, owner: String) -> String {
+    "\(Self.hashKey(origin.absoluteString)):\(Self.hashKey(owner))"
+  }
+
   private func publicFileURL(origin: URL, language: String) -> URL {
     let lang = Self.safeToken(language)
     return directory.appendingPathComponent(
@@ -229,7 +279,8 @@ actor OfflinePlaceCache {
     return try? JSONDecoder().decode(CachedSnapshot.self, from: data)
   }
 
-  private func writeSnapshot(_ snapshot: CachedSnapshot, to url: URL, isPrivate: Bool) {
+  @discardableResult
+  private func writeSnapshot(_ snapshot: CachedSnapshot, to url: URL, isPrivate: Bool) -> Bool {
     do {
       try prepareDirectory()
       let data = try JSONEncoder().encode(snapshot)
@@ -237,9 +288,15 @@ actor OfflinePlaceCache {
         isPrivate
         ? [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         : [.atomic]
-      try data.write(to: url, options: options)
+      if let writeData {
+        try writeData(data, url, options)
+      } else {
+        try data.write(to: url, options: options)
+      }
+      return true
     } catch {
       // Cache persistence is best-effort and must never fail user actions.
+      return false
     }
   }
 
