@@ -31,7 +31,8 @@ struct MapScreen: View {
   @State var screenCenter: GeoPoint?
   @State var contributionIntent: ContributionIntent?
   @State var queuedContribution: ContributionIntent?
-  @State var queuedLink: PlaceLink?
+  @State var queuedLink: QueuedPlaceLink?
+  @State var dismissingModalForLink = false
   @State var chooseLocationAfterDismiss = false
   @State var contributionError: String?
   @State var modal: MapModal?
@@ -39,7 +40,7 @@ struct MapScreen: View {
   @State var pendingBookmark: Int64?
   @State var bookmarkIntent = UUID()
   @State var showsAccountError = false
-  @State var dismissedPlaceFailure: PlaceFailure?
+  @State var dismissedBannerFailure: MapBannerFailure?
   @Environment(\.scenePhase) var scenePhase
   /// One shared clock for every place's real-time opening status. All rows,
   /// details and sheets read this instead of each starting their own timer.
@@ -70,13 +71,8 @@ struct MapScreen: View {
       && (account.user != nil || !account.bookmarks.isEmpty || account.offlineCachedOwner != nil)
   }
 
-  private var rawPlaceFailure: PlaceFailure? {
-    MapErrorPresentation.rawFailure(
-      accountDetail: account.detailState,
-      storeDetail: store.detailState,
-      results: store.resultsState,
-      viewport: store.viewportState
-    )
+  private var loadStateSnapshot: [PlaceStore.LoadState] {
+    [account.detailState, store.detailState, store.resultsState, store.viewportState]
   }
 
   private var mapPlaces: [PlacePresentation] {
@@ -174,8 +170,10 @@ struct MapScreen: View {
         results: store.resultsState,
         viewport: store.viewportState,
         hasSelectedPlace: selectedPlace != nil,
+        usingAccountDetail: account.selectedMarker != nil,
         hasBrowse: store.browse != nil || store.pendingNearby != nil,
         showingBookmarks: showingBookmarks,
+        selectingLocation: selectingLocation,
         usesSidebar: adaptive.usesSidebar,
         sidebarContentVisible: sidebarContentVisible,
         detent: detent
@@ -332,16 +330,16 @@ struct MapScreen: View {
           )
         }
 
-        if let failure = bannerFailure, dismissedPlaceFailure != failure {
+        if let banner = bannerFailure, dismissedBannerFailure != banner {
           let noticeLeading = adaptive.usesSidebar && !selectingLocation ? filterLeading : 0
           let noticeTrailing: CGFloat = adaptive.usesSidebar && !selectingLocation ? 72 : 0
-          let noticeY =
-            max(layout.topInset, 8) + 6
-            + (filtersVisible ? max(filterBarHeight, 52) + 6 : 0)
+          let topClearance: CGFloat =
+            filtersVisible ? max(filterBarHeight, 52) + 6 : selectingLocation ? 60 : 0
+          let noticeY = max(layout.topInset, 8) + 6 + topClearance
           MapErrorNotice(
-            failure: failure,
-            onRetry: { store.retryFailedRequests() },
-            onDismiss: { dismissedPlaceFailure = failure }
+            failure: banner.failure,
+            onRetry: { retryBannerFailure(banner.source) },
+            onDismiss: { dismissedBannerFailure = banner }
           )
           .padding(.horizontal, adaptive.usesSidebar ? 12 : 22)
           .frame(width: max(0, layout.viewport.width - noticeLeading - noticeTrailing))
@@ -431,15 +429,16 @@ struct MapScreen: View {
       .sheet(
         item: $modal,
         onDismiss: {
+          dismissingModalForLink = false
           pendingBookmark = nil
           bookmarkIntent = UUID()
           contributionIntent = nil
           if let intent = queuedContribution {
             queuedContribution = nil
             beginContribution(intent)
-          } else if let link = queuedLink {
+          } else if let pending = queuedLink {
             queuedLink = nil
-            modal = .link(link)
+            modal = .link(pending.link)
           } else if chooseLocationAfterDismiss {
             chooseLocationAfterDismiss = false
             enterLocationSelection(
@@ -451,6 +450,7 @@ struct MapScreen: View {
         case .share(let place): PlaceShareSheet(place: place)
         case .cluster(let places):
           ClusterPlacesSheet(places: places, language: preferences.language) { chosen in
+            dismissingModalForLink = true
             modal = nil
             selectPlace(chosen)
           }
@@ -463,14 +463,11 @@ struct MapScreen: View {
           )
           .navigationTransition(.zoom(sourceID: "map-appearance", in: appearanceTransition))
         case .link(let link):
-          PlaceLinkSheet(link: link, account: account) { marker, authenticated in
+          PlaceLinkSheet(link: link, account: account) { marker, access in
             guard case .link(let current) = modal, current == link else { return }
+            dismissingModalForLink = true
             modal = nil
-            if authenticated {
-              selectAccountPlace(marker)
-            } else {
-              selectPlace(store.presentation(marker))
-            }
+            openResolvedLink(marker, access: access)
           }
         case .account(let destination):
           AccountSheet(
@@ -492,7 +489,7 @@ struct MapScreen: View {
           }
         }
       }
-      .onChange(of: rawPlaceFailure) { _, _ in dismissedPlaceFailure = nil }
+      .onChange(of: loadStateSnapshot) { _, _ in dismissedBannerFailure = nil }
       .alert("Account", isPresented: $showsAccountError) {
         Button("OK", role: .cancel) {}
       } message: {
@@ -572,6 +569,7 @@ struct MapScreen: View {
           if !location.isAuthorized { store.revokeLocation() }
           requestStartupLocation()
           store.retryFailedRequests()
+          account.revalidateOfflineOwner()
           Task {
             await account.restore()
             contribution.synchronize()
@@ -589,24 +587,28 @@ struct MapScreen: View {
       }
       .onChange(of: account.epoch) { _, _ in
         contribution.synchronize()
+        if let pending = queuedLink, !pending.survivesIdentityChange(currentOwner: account.user?.publicId) {
+          queuedLink = nil
+        }
         if account.user == nil {
           if sidebarDestination == .bookmarks { sidebarDestination = .search }
           selectingLocation = false
           locationDraftID = nil
           pickedLocation = nil
           chooseLocationAfterDismiss = false
-          queuedLink = nil
           if case .contribution = modal { modal = nil }
         }
       }
       .onChange(of: account.user?.publicId) { old, new in
+        if let pending = queuedLink, !pending.survivesIdentityChange(currentOwner: new) {
+          queuedLink = nil
+        }
         if old != nil, old != new {
           selectingLocation = false
           locationDraftID = nil
           pickedLocation = nil
           chooseLocationAfterDismiss = false
           queuedContribution = nil
-          queuedLink = nil
           if case .contribution = modal { modal = nil }
           if case .link = modal { modal = nil }
         }

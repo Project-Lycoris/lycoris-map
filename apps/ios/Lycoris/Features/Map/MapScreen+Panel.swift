@@ -128,8 +128,8 @@ extension MapScreen {
         place: selectedPlace, bottomInset: bottomInset,
         state: account.selectedMarker == nil ? store.detailState : account.detailState,
         onRetry: {
-          if let marker = account.selectedMarker {
-            account.select(marker)
+          if account.selectedMarker != nil {
+            retryAccountDetail()
           } else {
             store.retryDetail()
           }

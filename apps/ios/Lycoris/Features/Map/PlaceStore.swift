@@ -391,6 +391,10 @@ final class PlaceStore {
     if let id = selectedPlace.flatMap({ Int64($0.id) }) { loadDetail(id) }
   }
 
+  func retryViewport() {
+    if let viewport { viewportChanged(viewport, debounce: false) }
+  }
+
   /// Retry safe reads after a network grant/reconnection without moving the camera.
   func networkDidRecover() {
     networkGeneration += 1

@@ -24,6 +24,18 @@ enum MapModal: Identifiable {
   }
 }
 
+struct QueuedPlaceLink: Equatable, Sendable {
+  let link: PlaceLink
+  /// `nil` for external Universal Links / custom URLs (public-first, survives guest 401);
+  /// set for account-scoped navigation (e.g. My Submissions) so logout/switch discards it.
+  let ownerPublicId: String?
+
+  func survivesIdentityChange(currentOwner: String?) -> Bool {
+    guard let ownerPublicId else { return true }
+    return ownerPublicId == currentOwner
+  }
+}
+
 struct PendingNavigation {
   let place: PlacePresentation
   let apps: [NavigationApp]
@@ -34,53 +46,64 @@ enum ContributionIntent {
   case edit(Int64)
 }
 
-/// Decides which failure (if any) should be surfaced in the floating top error notice,
-/// avoiding duplicate banners when an inline `PlaceLoadStatus` is already visible.
-enum MapErrorPresentation {
-  static func rawFailure(
-    accountDetail: PlaceStore.LoadState,
-    storeDetail: PlaceStore.LoadState,
-    results: PlaceStore.LoadState,
-    viewport: PlaceStore.LoadState
-  ) -> PlaceFailure? {
-    for state in [accountDetail, storeDetail, results, viewport] {
-      if case .failed(let failure) = state { return failure }
-    }
-    return nil
+struct MapBannerFailure: Equatable, Sendable {
+  enum Source: Equatable, Sendable {
+    case accountDetail
+    case storeDetail
+    case results
+    case viewport
   }
 
+  let source: Source
+  let failure: PlaceFailure
+}
+
+/// Decides which failure (if any) should be surfaced in the floating top error notice,
+/// suppressing ONLY the specific failure source already rendered inline by the visible UI.
+enum MapErrorPresentation {
   static func bannerFailure(
     accountDetail: PlaceStore.LoadState,
     storeDetail: PlaceStore.LoadState,
     results: PlaceStore.LoadState,
     viewport: PlaceStore.LoadState,
     hasSelectedPlace: Bool,
+    usingAccountDetail: Bool,
     hasBrowse: Bool,
     showingBookmarks: Bool,
+    selectingLocation: Bool,
     usesSidebar: Bool,
     sidebarContentVisible: Bool,
     detent: MapPanelDetent
-  ) -> PlaceFailure? {
-    let panelVisible = usesSidebar ? sidebarContentVisible : detent != .collapsed
-    guard panelVisible else {
-      return rawFailure(
-        accountDetail: accountDetail, storeDetail: storeDetail, results: results,
-        viewport: viewport)
+  ) -> MapBannerFailure? {
+    let inlinePanelVisible =
+      !selectingLocation && (usesSidebar ? sidebarContentVisible : detent != .collapsed)
+    let inlineSource: MapBannerFailure.Source?
+    if inlinePanelVisible {
+      if hasSelectedPlace {
+        inlineSource = usingAccountDetail ? .accountDetail : .storeDetail
+      } else if showingBookmarks {
+        // Bookmarks renders `AccountPlacesView`, not viewport/results/detail load status.
+        inlineSource = nil
+      } else if hasBrowse {
+        inlineSource = .results
+      } else {
+        inlineSource = .viewport
+      }
+    } else {
+      inlineSource = nil
     }
-    if hasSelectedPlace {
-      // `PlaceDetailView` renders detail load status inline.
-      return nil
+
+    let candidates: [(MapBannerFailure.Source, PlaceStore.LoadState)] = [
+      (.accountDetail, accountDetail),
+      (.storeDetail, storeDetail),
+      (.results, results),
+      (.viewport, viewport),
+    ]
+    for (source, state) in candidates where source != inlineSource {
+      if case .failed(let failure) = state {
+        return MapBannerFailure(source: source, failure: failure)
+      }
     }
-    if showingBookmarks {
-      // Bookmarks list does not show map viewport failures inline.
-      if case .failed(let failure) = viewport { return failure }
-      return nil
-    }
-    if hasBrowse {
-      // `PlaceResultsView` renders search/nearby load status inline.
-      return nil
-    }
-    // `MapPanelContent` renders viewport failures inline.
     return nil
   }
 }
@@ -88,23 +111,29 @@ enum MapErrorPresentation {
 enum MapLinkDisposition: Equatable {
   case openNow(PlaceLink)
   case dismissAndQueue(PlaceLink)
+  case queueWhileDismissing(PlaceLink)
   case error
 
   static func evaluate(
     url: URL,
     modal: MapModal?,
-    selectingLocation: Bool
+    selectingLocation: Bool,
+    isDismissingModal: Bool = false
   ) -> MapLinkDisposition {
     guard let link = PlaceLink(url: url), !selectingLocation else {
       return .error
+    }
+    if isDismissingModal {
+      return .queueWhileDismissing(link)
     }
     guard let modal else {
       return .openNow(link)
     }
     switch modal {
-    case .link, .share, .cluster, .settings, .settingsHome, .mapAppearance:
+    case .link, .share, .cluster, .mapAppearance,
+      .settings(.language), .settings(.searchType), .settings(.source), .settings(.about):
       return .dismissAndQueue(link)
-    case .account, .contribution:
+    case .settings(.range), .settingsHome, .account, .contribution:
       return .error
     }
   }
@@ -155,22 +184,36 @@ struct MapErrorNotice: View {
   let onDismiss: () -> Void
 
   var body: some View {
-    HStack(alignment: .top, spacing: 11) {
-      VStack(alignment: .leading, spacing: 6) {
-        Text(failure.message).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+    HStack(alignment: .top, spacing: 8) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(failure.message)
+          .font(.subheadline)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.top, 10)
         if failure.isRetryable {
-          Button("Try again", action: onRetry)
-            .font(.subheadline.weight(.medium))
-            .buttonStyle(.borderless)
+          Button(action: onRetry) {
+            Text("Try again")
+              .font(.subheadline.weight(.medium))
+              .foregroundStyle(Color.accentColor)
+              .frame(minHeight: 44, alignment: .leading)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
         }
       }
-      Button("Close", systemImage: "xmark", action: onDismiss)
-        .labelStyle(.iconOnly)
-        .buttonStyle(.plain)
-        .frame(minWidth: 32, minHeight: 32, alignment: .topTrailing)
-        .contentShape(Rectangle())
+      Button(action: onDismiss) {
+        Image(systemName: "xmark")
+          .font(.body.weight(.medium))
+          .frame(width: 44, height: 44)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Close")
     }
-    .padding(16)
+    .padding(.leading, 16)
+    .padding(.trailing, 4)
+    .padding(.top, 6)
+    .padding(.bottom, failure.isRetryable ? 6 : 16)
     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
     .accessibilityIdentifier("places.error-notice")
   }

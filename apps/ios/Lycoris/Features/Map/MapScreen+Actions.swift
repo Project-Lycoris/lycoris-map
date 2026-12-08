@@ -50,17 +50,63 @@ extension MapScreen {
 
   func handleOpenURL(_ url: URL) {
     switch MapLinkDisposition.evaluate(
-      url: url, modal: modal, selectingLocation: selectingLocation)
+      url: url, modal: modal, selectingLocation: selectingLocation,
+      isDismissingModal: dismissingModalForLink)
     {
     case .openNow(let link):
       isSearchFocused = false
       modal = .link(link)
     case .dismissAndQueue(let link):
       isSearchFocused = false
-      queuedLink = link
+      queuedLink = QueuedPlaceLink(link: link, ownerPublicId: nil)
+      dismissingModalForLink = true
       modal = nil
+    case .queueWhileDismissing(let link):
+      isSearchFocused = false
+      queuedLink = QueuedPlaceLink(link: link, ownerPublicId: nil)
     case .error:
       linkError = true
+    }
+  }
+
+  func openResolvedLink(_ marker: Marker, access: PlaceLinkAccess) {
+    switch access {
+    case .publicPlace:
+      selectPlace(store.presentation(marker))
+    case .authenticated(let owner, let token):
+      guard account.user?.publicId == owner, account.epoch == token else { return }
+      selectAccountPlace(marker)
+    case .offlineFavorite(let owner, let token):
+      guard account.selectOfflineFavorite(marker, owner: owner, token: token) else { return }
+      sidebarContentVisible = true
+      cancelVoiceSearch()
+      isSearchFocused = false
+      store.focusAccountPlace(store.presentation(marker))
+      movePanel(to: .nearby)
+    }
+  }
+
+  func retryBannerFailure(_ source: MapBannerFailure.Source) {
+    switch source {
+    case .accountDetail: retryAccountDetail()
+    case .storeDetail: store.retryDetail()
+    case .results: store.retryResults()
+    case .viewport: store.retryViewport()
+    }
+  }
+
+  func retryAccountDetail() {
+    if account.user != nil, let marker = account.selectedMarker {
+      account.select(marker)
+    } else {
+      Task {
+        await account.restore()
+        if account.user != nil, let marker = account.selectedMarker,
+          account.detailState != .loading && account.detailState != .loaded
+        {
+          account.select(marker)
+        }
+      }
     }
   }
 
@@ -172,8 +218,9 @@ extension MapScreen {
       return
     }
     if let url = PlaceLink.url(id: markerID), let link = PlaceLink(url: url) {
-      if modal != nil {
-        queuedLink = link
+      let pending = QueuedPlaceLink(link: link, ownerPublicId: account.user?.publicId)
+      if modal != nil || dismissingModalForLink {
+        queuedLink = pending
       } else {
         modal = .link(link)
       }
@@ -181,14 +228,21 @@ extension MapScreen {
   }
 
   func selectAccountPlace(_ marker: Marker) {
-    guard account.user != nil else {
-      selectPlace(store.presentation(marker))
+    if account.user != nil {
+      sidebarContentVisible = true
+      cancelVoiceSearch()
+      isSearchFocused = false
+      account.select(marker)
+      store.focusAccountPlace(store.presentation(marker))
+      movePanel(to: .nearby)
       return
     }
+    guard let owner = account.revalidateOfflineOwner(),
+      account.selectOfflineFavorite(marker, owner: owner, token: account.epoch)
+    else { return }
     sidebarContentVisible = true
     cancelVoiceSearch()
     isSearchFocused = false
-    account.select(marker)
     store.focusAccountPlace(store.presentation(marker))
     movePanel(to: .nearby)
   }

@@ -25,6 +25,11 @@ final class AccountStore {
   /// Non-nil when `bookmarks` currently displays read-only offline cache for a persisted
   /// session cookie whose live `/api/me` verification failed due to a network outage.
   private(set) var offlineCachedOwner: String?
+  /// Non-nil when `selectedMarker` was opened from read-only offline favorites before `/api/me` succeeded.
+  private(set) var selectedOfflineOwner: String?
+  /// Preserves the last non-401 identity-check failure so callers (e.g. private deep links)
+  /// can distinguish transient network/server outages from confirmed unauthenticated guests.
+  private(set) var lastRestoreFailure: PlaceFailure?
   private(set) var avatar: Data?
   private(set) var selectedMarker: Marker?
   private(set) var selectedPhoto: Data?
@@ -57,7 +62,7 @@ final class AccountStore {
       message = nil
       reloadLibrary()
       if let selectedMarker { select(selectedMarker) }
-    } else if let owner = offlineCachedOwner {
+    } else if offlineCachedOwner != nil, let owner = revalidateOfflineOwner() {
       // Keep current bookmarks displayed until the async cache read finishes to avoid an empty-state flash,
       // and cancel/version the task so rapid language switches never publish out of order.
       libraryTask?.cancel()
@@ -104,6 +109,7 @@ final class AccountStore {
   func restore() async {
     guard !isBusy, !isChecking else { return }
     isChecking = true
+    lastRestoreFailure = nil
     let token = epoch
     let generation = identityGeneration
     let network = networkGeneration
@@ -114,6 +120,7 @@ final class AccountStore {
     do {
       let value = try await api.user()
       guard token == epoch, generation == identityGeneration else { return }
+      lastRestoreFailure = nil
       accept(value)
       message = nil
       reloadLibrary()
@@ -126,21 +133,73 @@ final class AccountStore {
         return
       }
       if (error as? AccountFailure)?.status == 401 {
+        lastRestoreFailure = nil
         expire()
       } else {
         let failureText = failureMessage(error)
         message = failureText
-        if user == nil, let owner = api.persistedSessionOwner(), !owner.isEmpty {
-          libraryTask?.cancel()
-          let libGen = UUID()
-          libraryGeneration = libGen
-          await loadOfflineFavorites(
-            owner: owner, token: token, generation: generation,
-            targetLanguage: language, expectedLibraryGeneration: libGen,
-            errorMessage: failureText)
+        lastRestoreFailure = Self.mapRestoreFailure(error)
+        if user == nil {
+          if let owner = api.persistedSessionOwner(), !owner.isEmpty {
+            if let existingOwner = offlineCachedOwner, existingOwner != owner {
+              expire()
+              hasVerifiedIdentity = false
+            }
+            libraryTask?.cancel()
+            let libGen = UUID()
+            libraryGeneration = libGen
+            await loadOfflineFavorites(
+              owner: owner, token: epoch, generation: identityGeneration,
+              targetLanguage: language, expectedLibraryGeneration: libGen,
+              errorMessage: failureText)
+          } else if offlineCachedOwner != nil {
+            // The persisted cookie expired locally while offline; immediately revoke read-only cache.
+            expire()
+            hasVerifiedIdentity = false
+          }
         }
       }
     }
+  }
+
+  /// Revalidates that an unexpired persisted session cookie still backs the offline cache.
+  /// If the local cookie has expired or belongs to another owner, immediately wipes read-only
+  /// favorites, offline selections, and private disk snapshots.
+  @discardableResult
+  func revalidateOfflineOwner() -> String? {
+    guard user == nil else { return nil }
+    guard let persisted = api.persistedSessionOwner(), !persisted.isEmpty else {
+      if offlineCachedOwner != nil || selectedOfflineOwner != nil {
+        let verifiedBefore = hasVerifiedIdentity
+        expire()
+        hasVerifiedIdentity = verifiedBefore
+      }
+      return nil
+    }
+    if let current = offlineCachedOwner, current != persisted {
+      let verifiedBefore = hasVerifiedIdentity
+      expire()
+      hasVerifiedIdentity = verifiedBefore
+      return nil
+    }
+    return persisted
+  }
+
+  /// Selects a read-only offline favorite inside `AccountStore` (never the public `PlaceStore`)
+  /// so logout, 401 expiry, local cookie expiration, or account switch always closes it.
+  @discardableResult
+  func selectOfflineFavorite(_ marker: Marker, owner: String, token: UUID) -> Bool {
+    guard user == nil,
+      epoch == token,
+      let validOwner = revalidateOfflineOwner(),
+      validOwner == owner
+    else { return false }
+    closeDetail()
+    offlineCachedOwner = validOwner
+    selectedMarker = marker
+    selectedOfflineOwner = validOwner
+    detailState = .failed(.network)
+    return true
   }
 
   private func loadOfflineFavorites(
@@ -663,6 +722,7 @@ final class AccountStore {
     detailTask?.cancel()
     detailGeneration = UUID()
     selectedMarker = nil
+    selectedOfflineOwner = nil
     selectedPhoto = nil
     photoFailed = false
     detailState = .idle
@@ -785,6 +845,8 @@ final class AccountStore {
 
   private func accept(_ value: AccountUser) {
     let previousOwner = user?.publicId ?? offlineCachedOwner
+    let offlineSelectionToUpgrade =
+      selectedOfflineOwner == value.publicId ? selectedMarker : nil
     if let previousOwner, previousOwner != value.publicId {
       // Switching between two accounts (or recovering online under a different owner than
       // the offline cache) wipes all private disk caches immediately.
@@ -796,8 +858,12 @@ final class AccountStore {
     }
     user = value
     offlineCachedOwner = nil
+    lastRestoreFailure = nil
     hasVerifiedIdentity = true
     api.recordSessionOwner(value.publicId)
+    if let offlineSelectionToUpgrade {
+      select(offlineSelectionToUpgrade)
+    }
   }
 
   private func matches(_ owner: String, _ token: UUID) -> Bool {
@@ -811,7 +877,7 @@ final class AccountStore {
   }
 
   private func invalidatePrivateData(preservingOwnerOnDisk ownerToPreserve: String? = nil) {
-    if ownerToPreserve == nil && offlineCachedOwner != nil {
+    if ownerToPreserve == nil && (offlineCachedOwner != nil || selectedOfflineOwner != nil) {
       onOfflineFavoritesInvalidated?()
     }
     onPrivateDataInvalidated?()
@@ -828,6 +894,7 @@ final class AccountStore {
     libraryMessage = nil
     submissionsMessage = nil
     offlineCachedOwner = nil
+    selectedOfflineOwner = nil
     bookmarks = []
     created = []
     submissions = []
@@ -869,6 +936,16 @@ final class AccountStore {
     guard user?.publicId == owner else { return }
     if (error as? AccountFailure)?.status == 401 { expire() }
     message = failureMessage(error)
+  }
+
+  private static func mapRestoreFailure(_ error: Error) -> PlaceFailure {
+    if let urlError = error as? URLError {
+      return urlError.code == .timedOut ? .timeout : .network
+    }
+    if let accountFailure = error as? AccountFailure {
+      return .http(accountFailure.status)
+    }
+    return .requestFailed
   }
 
   private func failureMessage(_ error: Error) -> String {
