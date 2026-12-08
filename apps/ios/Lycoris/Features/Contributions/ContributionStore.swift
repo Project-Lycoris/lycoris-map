@@ -240,11 +240,12 @@ final class ContributionStore {
       journal.removePhoto(id)
       throw error
     }
+    journal.removePhoto(old)
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     draft = value
     photoPreview = encoded
     message = nil
     paused = false
-    journal.removePhoto(old)
     if value.phase == .uploading { resume() }
   }
 
@@ -278,9 +279,16 @@ final class ContributionStore {
         value.photoHash = next.hash
         value.photoSize = next.size
         value.upload = nil
-        try checkpoint(value)
-        journal.removePhoto(id)
-        photoPreview = try? journal.photo(value)
+        do {
+          try checkpoint(value)
+          journal.removePhoto(id)
+          if ensureAuthorizedDraftAccess(), draft?.id == value.id {
+            photoPreview = try? journal.photo(value)
+          }
+        } catch is CancellationError {
+          journal.removePhoto(id)
+          throw CancellationError()
+        }
       } else {
         try removePhoto()
       }
@@ -294,10 +302,21 @@ final class ContributionStore {
   func refreshDrafts() {
     guard let account,
       let owner = account.user?.publicId,
-      let origin = account.baseURL?.absoluteString,
-      boundEpoch == account.epoch,
-      account.revalidateActiveSession(),
-      owner == account.user?.publicId
+      let origin = account.baseURL?.absoluteString
+    else {
+      drafts = []
+      hasUnreadableDrafts = false
+      return
+    }
+    if boundEpoch != account.epoch {
+      // Re-synchronize from the preserved disk journal after a transient suspension clears
+      // `boundEpoch`, so reopening or refreshing My Places recovers drafts cleanly.
+      synchronize()
+      return
+    }
+    guard account.revalidateActiveSession(),
+      owner == account.user?.publicId,
+      boundEpoch == account.epoch
     else {
       drafts = []
       hasUnreadableDrafts = false
@@ -388,9 +407,10 @@ final class ContributionStore {
     value.upload = nil
     value.photoRejected = false
     try journal.save(value)
+    journal.removePhoto(old)
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     draft = value
     photoPreview = nil
-    journal.removePhoto(old)
   }
 
   func submit() {
@@ -542,8 +562,14 @@ final class ContributionStore {
 
   private func checkpoint(_ value: ContributionDraft) throws {
     try journal.save(value)
+    guard ensureAuthorizedDraftAccess() else {
+      throw CancellationError()
+    }
     draft = value
     refreshDrafts()
+    guard boundEpoch == account?.epoch, draft?.id == value.id else {
+      throw CancellationError()
+    }
   }
 
   private func run(_ token: UUID) async throws {
@@ -659,13 +685,13 @@ final class ContributionStore {
       value.phase =
         status.map { (400..<500).contains($0) && $0 != 408 } == true ? .draft : .uncertainEdit
       if value.phase == .draft { value.requestBody = nil }
-      draft = value
-      try? checkpoint(value)
-      message =
-        value.phase == .draft
-        ? (error as? AccountFailure)?.message
-        : String(
-          appLocalized: "The edit could not be confirmed. It may already be awaiting review.")
+      if (try? checkpoint(value)) != nil {
+        message =
+          value.phase == .draft
+          ? (error as? AccountFailure)?.message
+          : String(
+            appLocalized: "The edit could not be confirmed. It may already be awaiting review.")
+      }
       return false
     }
     if value.phase == .creating, createAttemptWasInitial,
@@ -675,9 +701,8 @@ final class ContributionStore {
       value.phase = .draft
       value.requestBody = nil
       if (try? checkpoint(value)) != nil {
-        draft = value
+        message = (error as? AccountFailure)?.message
       }
-      message = (error as? AccountFailure)?.message
       return false
     }
     if error as? ContributionFailure == .accountBusy {
@@ -691,9 +716,10 @@ final class ContributionStore {
       || (value.phase == .uploading && [400, 413, 415].contains(status ?? 0))
     {
       value.photoRejected = true
-      try? checkpoint(value)
-      message = String(
-        appLocalized: "Please choose the photo again. Your place submission is saved.")
+      if (try? checkpoint(value)) != nil {
+        message = String(
+          appLocalized: "Please choose the photo again. Your place submission is saved.")
+      }
       return false
     }
     let transient = (error is URLError) || status == 0 || status == 408 || (status ?? 0) >= 500

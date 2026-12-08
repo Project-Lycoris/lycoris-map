@@ -2952,15 +2952,25 @@ struct Release120Tests {
     let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
     UserDefaults.standard.set(true, forKey: sentinel)
     let failReads = Mutex<Bool>(false)
+    let failAfterReads = Mutex<Int?>(nil)
     let vault = SessionCookieVault(
       origin: origin, service: service, installSentinelKey: sentinel,
       readKeychain: { query in
-        if failReads.withLock({ $0 }) { return (errSecInteractionNotAllowed, nil) }
+        let shouldFail = failAfterReads.withLock { remaining -> Bool in
+          if let count = remaining {
+            if count <= 0 { return true }
+            remaining = count - 1
+            return false
+          }
+          return false
+        }
+        if shouldFail || failReads.withLock({ $0 }) { return (errSecInteractionNotAllowed, nil) }
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         return (status, item as? Data)
       })
     defer {
+      failAfterReads.withLock { $0 = nil }
       failReads.withLock { $0 = false }
       vault.clear()
       UserDefaults.standard.removeObject(forKey: sentinel)
@@ -2993,8 +3003,9 @@ struct Release120Tests {
     let liveStorage = try #require(api.session.configuration.httpCookieStorage)
     let store = AccountStore(api: api, initialLanguage: "en")
 
-    // 1. R25 P2 #2: Saved private edit draft MUST be withheld on Keychain suspension,
-    // blocked in openDraft() / synchronize() / update() during outage, and recover cleanly afterward.
+    // 1. R25 P2 #2 & R26 P2 #1–#2: Saved private edit draft MUST be withheld on Keychain suspension,
+    // blocked in openDraft()/refreshDrafts()/removeQueuedPhoto() during outage, and recover via
+    // refreshDrafts() (My Places .onAppear / .refreshable) without requiring a separate synchronize().
     R17SwitchAndTransientProtocol.configure(
       host: host, mode: .validMeA, favoritesData: favPayload, detailData: markerData)
     await store.restore()
@@ -3005,11 +3016,24 @@ struct Release120Tests {
     let savedDraftID = try #require(contribution.draft?.id)
     #expect(contribution.drafts.map(\.id) == [savedDraftID])
 
-    // Transient Keychain outage suspends private view AND hides drafts without deleting disk journal.
-    failReads.withLock { $0 = true }
-    #expect(!store.revalidateActiveSession())
-    #expect(contribution.drafts.isEmpty)
+    // R26 P2 #1: Mid-operation Keychain outage inside removeQueuedPhoto's checkpoint() MUST throw
+    // CancellationError and NEVER republish the replacement photo into photoPreview or draft!
+    try contribution.choosePhoto(Data([0xFF, 0xD8, 0x01, 0xFF, 0xD9]))
+    try contribution.addPhoto(Data([0xFF, 0xD8, 0x02, 0xFF, 0xD9]))
+    let primaryPhotoID = try #require(contribution.draft?.photoID)
+    failAfterReads.withLock { $0 = 1 }  // Entry check passes; checkpoint()'s check fails!
+    #expect(throws: CancellationError.self) {
+      try contribution.removeQueuedPhoto(primaryPhotoID)
+    }
+    #expect(contribution.photoPreview == nil)
     #expect(contribution.draft == nil)
+    #expect(contribution.drafts.isEmpty)
+    failAfterReads.withLock { $0 = nil }
+
+    // While Keychain remains unreadable, refreshDrafts() / openDraft() / synchronize() stay withheld.
+    failReads.withLock { $0 = true }
+    contribution.refreshDrafts()
+    #expect(contribution.drafts.isEmpty)
     #expect(throws: CancellationError.self) {
       try contribution.openDraft(savedDraftID)
     }
@@ -3017,9 +3041,10 @@ struct Release120Tests {
     contribution.synchronize()
     #expect(contribution.drafts.isEmpty)
 
-    // Keychain recovers -> synchronize() reloads preserved journal and openDraft() works again.
+    // R26 P2 #2: Keychain recovers while app stays active -> My Places refreshDrafts() alone
+    // re-synchronizes from the preserved disk journal and makes drafts & openDraft() work again!
     failReads.withLock { $0 = false }
-    contribution.synchronize()
+    contribution.refreshDrafts()
     #expect(contribution.drafts.map(\.id) == [savedDraftID])
     try contribution.openDraft(savedDraftID)
     #expect(contribution.draft?.id == savedDraftID)
