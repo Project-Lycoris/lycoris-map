@@ -2662,6 +2662,123 @@ struct Release120Tests {
     #expect(activeStore.bookmarks.map(\.id) == [1037])
   }
 
+  // MARK: - R23 P2 #1–#3: Post-Await Revalidation on Bookmark Rollback, Detail/Photo Timeout, & Gallery Photo
+
+  @Test func postAwaitRevalidationBlocksUnobservedRollbackClosesFailedDetailAndRejectsGalleryPhoto()
+    async throws
+  {
+    let host = "r23-p2-\(UUID().uuidString.lowercased()).example.test"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let failReads = Mutex<Bool>(false)
+    let vault = SessionCookieVault(
+      origin: origin, service: service, installSentinelKey: sentinel,
+      readKeychain: { query in
+        if failReads.withLock({ $0 }) { return (errSecInteractionNotAllowed, nil) }
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item as? Data)
+      })
+    defer {
+      failReads.withLock { $0 = false }
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+      R17SwitchAndTransientProtocol.clear(host: host)
+    }
+
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [R17SwitchAndTransientProtocol.self]
+    let storage = try #require(config.httpCookieStorage)
+    let cookieA = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "tok-A", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    try vault.applyAcceptedCookies(
+      [cookieA], into: storage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-A", matching: storage, now: now)
+
+    var markerWithGallery = makeMarker(
+      id: 1038, title: "Private Gallery Marker", isPublic: false, reviewStatus: "PENDING")
+    markerWithGallery.photos = [
+      MarkerPhoto(id: 1, url: "/uploads/markers/p1.jpg", sortOrder: 0),
+      MarkerPhoto(id: 2, url: "/uploads/markers/p2.jpg", sortOrder: 1),
+    ]
+    let markerData = try JSONEncoder().encode(markerWithGallery)
+    let favPayload = try JSONEncoder().encode([markerWithGallery])
+    let api = AccountAPI(baseURL: origin, session: URLSession(configuration: config), cookieVault: vault)
+    let store = AccountStore(api: api, initialLanguage: "en")
+
+    // 1. R23 P2 #1: Unfavorite times out AFTER Keychain goes unreadable with NO intervening revalidation.
+    // Rollback MUST revalidate, suspend the view, and NEVER put removedMarker back into store.bookmarks!
+    let favGate = DeferredFetchGate()
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload, favoriteGate: favGate)
+    await store.restore()
+    await store.loadLibrary()
+    #expect(store.bookmarks.map(\.id) == [1038])
+
+    let toggleTask = Task { await store.toggleBookmark(1038) }
+    await favGate.waitUntilEntered()
+    // Flip Keychain unreadable directly — do NOT call revalidateActiveSession() first!
+    failReads.withLock { $0 = true }
+    await favGate.resume(with: .failure(URLError(.timedOut)))
+    await toggleTask.value
+    #expect(store.bookmarks.isEmpty)
+    #expect(!store.isBookmarked(1038))
+    #expect(store.user?.publicId == "owner-A")
+
+    // 2. R23 P2 #2: Detail fetch times out AFTER Keychain goes unreadable mid-flight ->
+    // catch path MUST revalidate, suspend, and close selectedMarker (NOT leave it open with .failed).
+    failReads.withLock { $0 = false }
+    let detailGate = DeferredFetchGate()
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload, detailGate: detailGate)
+    store.select(markerWithGallery)
+    #expect(store.selectedMarker?.id == 1038)
+    await detailGate.waitUntilEntered()
+    failReads.withLock { $0 = true }
+    await detailGate.resume(with: .failure(URLError(.timedOut)))
+    try await Task.sleep(for: .milliseconds(40))
+    #expect(store.selectedMarker == nil)
+    #expect(store.detailState == .idle)
+    #expect(store.user?.publicId == "owner-A")
+
+    // 3. R23 P2 #3: Secondary gallery photo request completes AFTER Keychain goes unreadable mid-flight ->
+    // placePhoto() MUST revalidate, close detail, and throw CancellationError instead of returning bytes!
+    failReads.withLock { $0 = false }
+    let detailGate2 = DeferredFetchGate()
+    let photoGate = DeferredFetchGate()
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload,
+      detailGate: detailGate2, photoGate: photoGate)
+    store.select(markerWithGallery)
+    await detailGate2.waitUntilEntered()
+    await detailGate2.resume(with: .success(markerData))
+    for _ in 0..<50 where store.detailState != .loaded {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(store.detailState == .loaded)
+    #expect(store.selectedMarker?.id == 1038)
+
+    let secondaryURL = origin.appendingPathComponent("uploads/markers/p2.jpg")
+    let photoTask = Task { try await store.placePhoto(secondaryURL) }
+    await photoGate.waitUntilEntered()
+    failReads.withLock { $0 = true }
+    await photoGate.resume(with: .success(Data([0xFF, 0xD8, 0xFF, 0xD9])))
+    await #expect(throws: CancellationError.self) {
+      _ = try await photoTask.value
+    }
+    #expect(store.selectedMarker == nil)
+    #expect(store.user?.publicId == "owner-A")
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()
@@ -2946,6 +3063,8 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     let favoritesData: Data?
     let favoriteGate: DeferredFetchGate?
     let marker404Gate: DeferredFetchGate?
+    let detailGate: DeferredFetchGate?
+    let photoGate: DeferredFetchGate?
   }
   private static let configs = Mutex<[String: Config]>([:])
 
@@ -2954,12 +3073,14 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     mode: Mode,
     favoritesData: Data? = nil,
     favoriteGate: DeferredFetchGate? = nil,
-    marker404Gate: DeferredFetchGate? = nil
+    marker404Gate: DeferredFetchGate? = nil,
+    detailGate: DeferredFetchGate? = nil,
+    photoGate: DeferredFetchGate? = nil
   ) {
     configs.withLock {
       $0[host] = Config(
         mode: mode, favoritesData: favoritesData, favoriteGate: favoriteGate,
-        marker404Gate: marker404Gate)
+        marker404Gate: marker404Gate, detailGate: detailGate, photoGate: photoGate)
     }
   }
 
@@ -3009,6 +3130,42 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
         proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
         proto.client?.urlProtocol(proto, didLoad: Data(#"{"code":404}"#.utf8))
         proto.client?.urlProtocolDidFinishLoading(proto)
+      }
+      return
+    }
+
+    if url.path.contains("api/markers/1038"), let gate = config?.detailGate {
+      nonisolated(unsafe) let proto = self
+      Task {
+        do {
+          let data = try await gate.enter()
+          let response = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"])!
+          proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+          proto.client?.urlProtocol(proto, didLoad: data)
+          proto.client?.urlProtocolDidFinishLoading(proto)
+        } catch {
+          proto.client?.urlProtocol(proto, didFailWithError: error)
+        }
+      }
+      return
+    }
+
+    if url.path.contains("uploads/"), let gate = config?.photoGate {
+      nonisolated(unsafe) let proto = self
+      Task {
+        do {
+          let data = try await gate.enter()
+          let response = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "image/jpeg"])!
+          proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+          proto.client?.urlProtocol(proto, didLoad: data)
+          proto.client?.urlProtocolDidFinishLoading(proto)
+        } catch {
+          proto.client?.urlProtocol(proto, didFailWithError: error)
+        }
       }
       return
     }

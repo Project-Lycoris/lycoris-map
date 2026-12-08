@@ -687,8 +687,8 @@ final class AccountStore {
       _ = try await api.send(
         AccountRequest(path: "api/markers/\(id)/favorite", method: saved ? "DELETE" : "POST"))
       guard owner == user?.publicId, token == epoch else { return }
-      if privateViewGeneration != startSuspension {
-        // Private view was suspended while this mutation was in flight; keep rows withheld.
+      if privateViewGeneration != startSuspension || !revalidateActiveSession() {
+        // Private view was suspended or expired while this mutation was in flight; keep rows withheld.
         bookmarkOverrides.removeValue(forKey: id)
         bookmarks.removeAll { $0.id == id }
         return
@@ -704,7 +704,10 @@ final class AccountStore {
       }
     } catch {
       guard matches(owner, token) else { return }
-      let suspended = privateViewGeneration != startSuspension
+      handle(error, owner: owner)
+      guard matches(owner, token) else { return }
+      let sessionStillValid = revalidateActiveSession()
+      let suspended = privateViewGeneration != startSuspension || !sessionStillValid
       let revisionChanged = bookmarkRevision != writeRevision
       let wasEvicted = markerEvictionVersion(for: id) != startEvictionVersion
       if suspended || wasEvicted {
@@ -719,7 +722,6 @@ final class AccountStore {
         }
       }
       bookmarkRevision = UUID()
-      handle(error, owner: owner)
       if !suspended && revisionChanged && !wasEvicted && user?.publicId == owner {
         reloadLibrary()
       }
@@ -745,8 +747,14 @@ final class AccountStore {
         !Task.isCancelled
       else { return }
       // A failed refresh does not undo a successful write.
-      if (error as? AccountFailure)?.status == 401 { handle(error, owner: owner) }
-      libraryMessage = failureMessage(error)
+      if (error as? AccountFailure)?.status == 401 {
+        handle(error, owner: owner)
+      } else {
+        guard revalidateActiveSession(), matches(owner, token), revision == bookmarkRevision else {
+          return
+        }
+        libraryMessage = failureMessage(error)
+      }
     }
   }
 
@@ -829,6 +837,8 @@ final class AccountStore {
         if (error as? AccountFailure)?.status == 401 {
           handle(error, owner: owner)
         } else {
+          guard revalidateActiveSession(), matches(owner, token), generation == libraryGeneration
+          else { return }
           submissionsMessage = failureMessage(error)
         }
       }
@@ -840,7 +850,12 @@ final class AccountStore {
           avatar = bytes
         } catch {
           guard matches(owner, token), generation == libraryGeneration else { return }
-          if (error as? AccountFailure)?.status == 401 { handle(error, owner: owner) }
+          if (error as? AccountFailure)?.status == 401 {
+            handle(error, owner: owner)
+          } else {
+            guard revalidateActiveSession(), matches(owner, token), generation == libraryGeneration
+            else { return }
+          }
           // An unavailable avatar falls back to initials without hiding the library.
           avatar = nil
         }
@@ -939,12 +954,16 @@ final class AccountStore {
           } catch {
             guard matches(owner, token), generation == detailGeneration else { return }
             handle(error, owner: owner)
+            guard matches(owner, token), generation == detailGeneration, revalidateActiveSession()
+            else { return }
             photoFailed = true
           }
         }
       } catch {
         guard matches(owner, token), generation == detailGeneration else { return }
         handle(error, owner: owner)
+        guard matches(owner, token), generation == detailGeneration else { return }
+        let stillAuthorized = revalidateActiveSession()
         if (error as? AccountFailure)?.status == 404 {
           recordMarkerEviction(marker.id)
           libraryTask?.cancel()
@@ -961,8 +980,11 @@ final class AccountStore {
                 id: marker.id, origin: origin, owner: owner, isAuthorized: authorizer)
             }
           }
-          reloadLibrary()
+          if stillAuthorized {
+            reloadLibrary()
+          }
         }
+        guard stillAuthorized, matches(owner, token), generation == detailGeneration else { return }
         if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
         let failure: PlaceFailure
         if let known = error as? PlaceFailure {
@@ -1010,7 +1032,9 @@ final class AccountStore {
       }
       await flushPendingCacheOperations()
     }
-    guard matches(owner, token), privateViewGeneration == startSuspension else { return }
+    guard matches(owner, token), privateViewGeneration == startSuspension,
+      revalidateActiveSession()
+    else { return }
     reloadLibrary()
   }
 
@@ -1043,14 +1067,18 @@ final class AccountStore {
         }
       }
       onMarkerDeleted?(id)
-      if privateViewGeneration == startSuspension {
+      if privateViewGeneration == startSuspension && revalidateActiveSession() {
         reloadLibrary()
       }
       return true
     } catch {
       guard matches(owner, token) else { return false }
       handle(error, owner: owner)
-      if (error as? AccountFailure)?.status == 409 { await reconcile() }
+      if (error as? AccountFailure)?.status == 409 {
+        await reconcile()
+      } else if matches(owner, token) {
+        _ = revalidateActiveSession()
+      }
       return false
     }
   }
@@ -1059,6 +1087,9 @@ final class AccountStore {
     guard let owner = user?.publicId, let marker = selectedMarker,
       let allowedPath = allowedPhotoPath(for: url, marker: marker)
     else { throw AccountFailure(status: 404) }
+    guard revalidateActiveSession(), matches(owner, epoch), selectedMarker?.id == marker.id else {
+      throw CancellationError()
+    }
     if let cached = selectedPhoto,
       let primary = PlacePresentation.imageURL(marker.markImage, baseURL: baseURL),
       primary.path == allowedPath
@@ -1069,11 +1100,16 @@ final class AccountStore {
     let generation = detailGeneration
     do {
       let bytes = try await api.send(AccountRequest(path: String(allowedPath.dropFirst())))
-      guard matches(owner, token), generation == detailGeneration else { throw CancellationError() }
+      guard matches(owner, token), generation == detailGeneration, revalidateActiveSession()
+      else { throw CancellationError() }
       return bytes
     } catch {
-      if matches(owner, token), (error as? AccountFailure)?.status == 401 {
-        handle(error, owner: owner)
+      if matches(owner, token) {
+        if (error as? AccountFailure)?.status == 401 {
+          handle(error, owner: owner)
+        } else {
+          _ = revalidateActiveSession()
+        }
       }
       throw error
     }
