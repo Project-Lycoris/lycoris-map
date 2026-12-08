@@ -1324,6 +1324,67 @@ struct Release120Tests {
     #expect(await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en") == nil)
   }
 
+  // MARK: - R11 P2s: Unreadable Snapshot Eviction & Retaining Eviction Filter on Cleanup Failure
+
+  @Test func unreadableSnapshotIsDeletedOnEvictionAndFailedCleanupRetainsEvictionFilter()
+    async throws
+  {
+    let dir = tempDir("r11-eviction-resilience")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let origin = URL(string: "https://evict-resilience.example.test")!
+    let favA = makeMarker(id: 995, title: "Revoked A", isPublic: false, reviewStatus: "PENDING")
+    let favB = makeMarker(id: 996, title: "Kept B", isPublic: false, reviewStatus: "PENDING")
+    let pubC = makeMarker(id: 997, title: "Revoked Public", isPublic: true, reviewStatus: "APPROVED")
+
+    // 1. Corrupt/unreadable snapshot files are deleted on eviction rather than skipped.
+    let cache1 = OfflinePlaceCache(directory: dir)
+    let gen1 = await cache1.currentPrivateGeneration()
+    await cache1.saveFavorites([favA], origin: origin, owner: "owner-1", language: "en", generation: gen1)
+    await cache1.savePublicMarkers([pubC], origin: origin, language: "en")
+    let filesBefore = try FileManager.default.contentsOfDirectory(
+      at: dir, includingPropertiesForKeys: nil)
+    #expect(filesBefore.count == 2)
+    for file in filesBefore {
+      try Data("corrupt-unreadable".utf8).write(to: file)
+    }
+    await cache1.removeFavorite(id: 995, origin: origin, owner: "owner-1")
+    await cache1.removePublicMarker(id: 997, origin: origin)
+    let filesAfter = try FileManager.default.contentsOfDirectory(
+      at: dir, includingPropertiesForKeys: nil)
+    #expect(filesAfter.isEmpty)
+
+    // 2. When BOTH rewrite and file deletion fail, clearPrivateData() retains privateEvictedIDs
+    //    so the surviving file still suppresses the revoked marker ID on subsequent loads.
+    let blockIO = Mutex<Bool>(false)
+    let cache2 = OfflinePlaceCache(
+      directory: dir,
+      writeData: { data, url, options in
+        if blockIO.withLock({ $0 }) { throw CocoaError(.fileWriteOutOfSpace) }
+        try data.write(to: url, options: options)
+      },
+      removeFile: { url in
+        if blockIO.withLock({ $0 }) { throw CocoaError(.fileWriteNoPermission) }
+        try FileManager.default.removeItem(at: url)
+      })
+    let gen2 = await cache2.currentPrivateGeneration()
+    await cache2.saveFavorites(
+      [favA, favB], origin: origin, owner: "owner-1", language: "en", generation: gen2)
+
+    blockIO.withLock { $0 = true }
+    await cache2.removeFavorite(id: 995, origin: origin, owner: "owner-1")
+    await cache2.clearPrivateData()
+    await cache2.clearPrivateData(exceptOwner: "other-owner", origin: origin)
+
+    // File still exists on disk because removeFile threw, yet 995 remains suppressed!
+    let loaded = await cache2.loadFavorites(origin: origin, owner: "owner-1", language: "en")
+    #expect(loaded?.map(\.id) == [996])
+
+    // Once IO succeeds, clearPrivateData removes the file and clears the filter cleanly.
+    blockIO.withLock { $0 = false }
+    await cache2.clearPrivateData()
+    #expect(await cache2.loadFavorites(origin: origin, owner: "owner-1", language: "en") == nil)
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()
