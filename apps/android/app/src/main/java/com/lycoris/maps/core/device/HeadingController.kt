@@ -44,7 +44,12 @@ class HeadingController(context: Context) : SensorEventListener {
     @MainThread
     fun start() {
         checkMainThread()
-        if (started) return
+        if (started && source != null && state.value.status != HeadingStatus.UNAVAILABLE) return
+        if (started) {
+            runCatching { manager?.unregisterListener(this) }
+            expiry?.let(handler::removeCallbacks)
+            expiry = null
+        }
         started = true
         smoother.reset()
         gravityTimestamp = 0L
@@ -52,22 +57,38 @@ class HeadingController(context: Context) : SensorEventListener {
         magneticAccuracy = HeadingAccuracy.UNRELIABLE
         if (manager == null) { unavailable(); return }
         val vector = manager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-        if (vector != null && manager.registerListener(this, vector, SensorManager.SENSOR_DELAY_UI, handler)) {
+        val vectorRegistered = vector != null && runCatching {
+            manager.registerListener(this, vector, SensorManager.SENSOR_DELAY_UI, handler)
+        }.getOrDefault(false)
+        if (vectorRegistered) {
             source = HeadingSource.ROTATION_VECTOR
         } else {
             // TYPE_GAME_ROTATION_VECTOR intentionally excluded: it cannot reference north.
             val acceleration = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
             val magnetometer = manager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
-            if (acceleration == null || magnetometer == null ||
-                !manager.registerListener(this, acceleration, SensorManager.SENSOR_DELAY_UI, handler) ||
-                !manager.registerListener(this, magnetometer, SensorManager.SENSOR_DELAY_UI, handler)) {
-                manager.unregisterListener(this)
+            val accelRegistered = acceleration != null && runCatching {
+                manager.registerListener(this, acceleration, SensorManager.SENSOR_DELAY_UI, handler)
+            }.getOrDefault(false)
+            val magRegistered = magnetometer != null && runCatching {
+                manager.registerListener(this, magnetometer, SensorManager.SENSOR_DELAY_UI, handler)
+            }.getOrDefault(false)
+            if (!accelRegistered || !magRegistered) {
+                runCatching { manager.unregisterListener(this) }
                 unavailable()
                 return
             }
             source = HeadingSource.ACCELEROMETER_MAGNETOMETER
         }
         mutableState.value = HeadingState(status = HeadingStatus.CALIBRATING, source = source)
+    }
+
+    /** Re-registers sensor listeners on resume if no live heading has arrived yet (e.g. after granting an OEM motion-sensor prompt). */
+    @MainThread
+    fun retryIfInactive() {
+        checkMainThread()
+        if (!started || state.value.status == HeadingStatus.READY) return
+        stop()
+        start()
     }
 
     @MainThread
@@ -118,9 +139,16 @@ class HeadingController(context: Context) : SensorEventListener {
         when (event.sensor.type) {
             Sensor.TYPE_ROTATION_VECTOR -> {
                 if (source != HeadingSource.ROTATION_VECTOR) return
-                accuracy = event.accuracy.toHeadingAccuracy()
+                if (event.accuracy == SensorManager.SENSOR_STATUS_NO_CONTACT) {
+                    calibrating(HeadingAccuracy.UNRELIABLE); return
+                }
+                val estimatedError = event.values.getOrNull(4)
+                // Many Android OEM HALs report event.accuracy == 0 (UNRELIABLE) for the fused
+                // TYPE_ROTATION_VECTOR sensor even while streaming valid quaternions; rely on
+                // finite quaternion values and the optional values[4] error bound instead.
+                accuracy = rotationVectorAccuracy(event.accuracy, estimatedError)
                 if (event.values.size < 3 || event.values.take(4).any { !it.isFinite() } ||
-                    !HeadingSamplePolicy.canUse(accuracy, event.timestamp, now, event.values.getOrNull(4))) {
+                    !HeadingSamplePolicy.canUse(accuracy, event.timestamp, now, estimatedError)) {
                     calibrating(accuracy); return
                 }
                 SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
@@ -157,7 +185,10 @@ class HeadingController(context: Context) : SensorEventListener {
         if (!SensorManager.remapCoordinateSystem(rotationMatrix, axes.first, axes.second, screenMatrix)) {
             calibrating(accuracy); return
         }
+        // Project screen top edge (+Y) onto the horizontal plane; when holding the phone
+        // upright while walking, fall back to the rear-facing axis (-Z) so the cone stays live.
         val rawHeading = HeadingSamplePolicy.projectedBearing(screenMatrix[1], screenMatrix[4])
+            ?: HeadingSamplePolicy.projectedBearing(-screenMatrix[2], -screenMatrix[5])
             ?: run { calibrating(accuracy); return }
         val magneticHeading = smoother.update(rawHeading, event.timestamp) ?: return
         mutableState.value = HeadingState(
@@ -175,9 +206,13 @@ class HeadingController(context: Context) : SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
         if (!started) return
-        if (sensor?.type == Sensor.TYPE_MAGNETIC_FIELD) magneticAccuracy = accuracy.toHeadingAccuracy()
-        if ((sensor?.type == Sensor.TYPE_ROTATION_VECTOR || sensor?.type == Sensor.TYPE_MAGNETIC_FIELD) &&
-            accuracy.toHeadingAccuracy() < HeadingAccuracy.MEDIUM) calibrating(accuracy.toHeadingAccuracy())
+        if (sensor?.type == Sensor.TYPE_MAGNETIC_FIELD) {
+            magneticAccuracy = accuracy.toHeadingAccuracy()
+            if (magneticAccuracy < HeadingAccuracy.LOW) calibrating(magneticAccuracy)
+        } else if (sensor?.type == Sensor.TYPE_ROTATION_VECTOR &&
+            accuracy == SensorManager.SENSOR_STATUS_NO_CONTACT) {
+            calibrating(HeadingAccuracy.UNRELIABLE)
+        }
     }
 
     private fun unavailable() {
@@ -189,6 +224,22 @@ class HeadingController(context: Context) : SensorEventListener {
         smoother.reset()
         mutableState.value = HeadingState(status = HeadingStatus.CALIBRATING, accuracy = accuracy, source = source)
     }
+}
+
+internal fun rotationVectorAccuracy(rawAccuracy: Int, estimatedErrorRadians: Float?): HeadingAccuracy {
+    val reported = rawAccuracy.toHeadingAccuracy()
+    if (reported >= HeadingAccuracy.LOW) return reported
+    if (estimatedErrorRadians != null && estimatedErrorRadians.isFinite() && estimatedErrorRadians >= 0f) {
+        return when {
+            estimatedErrorRadians <= 0.35f -> HeadingAccuracy.HIGH
+            estimatedErrorRadians <= 0.8f -> HeadingAccuracy.MEDIUM
+            estimatedErrorRadians <= HeadingSamplePolicy.MAX_ESTIMATED_ERROR_RADIANS -> HeadingAccuracy.LOW
+            else -> HeadingAccuracy.UNRELIABLE
+        }
+    }
+    // OEM HAL omitted accuracy on the fused rotation vector (rawAccuracy == 0 with no error bound):
+    // treat as usable LOW accuracy rather than permanently hiding the heading cone.
+    return HeadingAccuracy.LOW
 }
 
 private fun Int.toHeadingAccuracy(): HeadingAccuracy = when (this) {

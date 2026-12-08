@@ -1,17 +1,21 @@
 package com.lycoris.maps.core.designsystem
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import coil3.compose.rememberAsyncImagePainter
+import coil3.annotation.ExperimentalCoilApi
+import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.size.Precision
 import coil3.svg.SvgDecoder
 
 object LycorisColors {
@@ -90,9 +94,11 @@ fun LycorisTheme(
 }
 
 /**
- * Exact exported Figma bytes. Decorative icons inherit the surrounding button's semantics.
- * Pass [tint] for monochrome icons (tabs, search, layers, locate) so they invert cleanly in dark mode.
+ * Bundled Figma SVG icon rasterized at exact 1:1 physical pixel dimensions via [AsyncImage]
+ * (with [Precision.EXACT] and [SvgDecoder.PLATFORM_DENSITY] fallback) so icons stay crisp on
+ * xxhdpi/xxxhdpi displays. Pass [tint] for monochrome icons so they adapt cleanly to dark mode.
  */
+@OptIn(ExperimentalCoilApi::class)
 @Composable
 fun FigmaIcon(
     name: String,
@@ -101,13 +107,19 @@ fun FigmaIcon(
     tint: Color? = null,
 ) {
     val context = LocalContext.current
-    Image(
-        painter = rememberAsyncImagePainter(
-            ImageRequest.Builder(context).data("file:///android_asset/figma/$name.svg")
-                .decoderFactory(SvgDecoder.Factory()).build(),
-        ),
+    val request = remember(context, name) {
+        ImageRequest.Builder(context)
+            .data("file:///android_asset/figma/$name.svg")
+            .decoderFactory(SvgDecoder.Factory(density = SvgDecoder.PLATFORM_DENSITY))
+            .precision(Precision.EXACT)
+            .build()
+    }
+    AsyncImage(
+        model = request,
         contentDescription = description,
         modifier = modifier,
+        contentScale = ContentScale.Fit,
         colorFilter = tint?.let { ColorFilter.tint(it) },
+        filterQuality = FilterQuality.High,
     )
 }

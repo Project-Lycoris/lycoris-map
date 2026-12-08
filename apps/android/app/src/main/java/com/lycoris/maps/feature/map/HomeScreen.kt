@@ -383,7 +383,13 @@ fun HomeScreen(
                             NavigationRailItem(
                                 selected = section == item,
                                 onClick = { focus.clearFocus(); onSection(item) },
-                                icon = { FigmaIcon(icon, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurface) },
+                                icon = {
+                                    FigmaIcon(
+                                        icon,
+                                        Modifier.size(24.dp),
+                                        tint = if (section == item) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                },
                                 label = { Text(label) },
                             )
                         }
@@ -479,9 +485,17 @@ fun HomeScreen(
                                             ),
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            FigmaIcon(icon, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.onSurface)
+                                            FigmaIcon(
+                                                icon,
+                                                Modifier.size(28.dp),
+                                                tint = if (section == item) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
                                         }
-                                        Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(
+                                            label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (section == item) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
                                 }
                             }

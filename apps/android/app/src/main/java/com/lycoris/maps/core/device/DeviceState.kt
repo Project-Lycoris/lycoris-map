@@ -99,18 +99,20 @@ data class VoiceState(
 internal fun firstVoiceResult(results: List<String>?): String? =
     results?.firstOrNull { it.isNotBlank() }?.trim()
 
-/** Reject untrustworthy compass samples instead of displaying a plausible but invented bearing. */
+/** Reject untrustworthy compass samples while staying usable indoors on real Android devices. */
 internal object HeadingSamplePolicy {
     const val STALE_NANOS = 2_000_000_000L
-    const val MAX_ESTIMATED_ERROR_RADIANS = Math.PI / 4.0
+    const val MAX_FUTURE_SKEW_NANOS = 500_000_000L
+    const val MAX_ESTIMATED_ERROR_RADIANS = Math.PI / 2.0
 
     fun canUse(
         accuracy: HeadingAccuracy,
         timestampNanos: Long,
         nowNanos: Long,
         estimatedErrorRadians: Float? = null,
-    ): Boolean = accuracy >= HeadingAccuracy.MEDIUM && timestampNanos > 0L &&
-        timestampNanos <= nowNanos && nowNanos - timestampNanos <= STALE_NANOS &&
+    ): Boolean = accuracy >= HeadingAccuracy.LOW && timestampNanos > 0L &&
+        timestampNanos <= nowNanos + MAX_FUTURE_SKEW_NANOS &&
+        nowNanos - timestampNanos <= STALE_NANOS &&
         (estimatedErrorRadians == null || estimatedErrorRadians == -1f ||
             (estimatedErrorRadians.isFinite() && estimatedErrorRadians in 0.0..MAX_ESTIMATED_ERROR_RADIANS))
 

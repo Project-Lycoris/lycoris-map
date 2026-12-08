@@ -132,6 +132,7 @@ fun rememberDeviceActions(
     }
 
     DisposableEffect(lifecycle, locationController, headingController, voiceController, view) {
+        var pausedWhileStarted = false
         fun updateRotation() { headingController.setDisplayRotation(view.display?.rotation ?: Surface.ROTATION_0) }
         fun sync() {
             val started = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
@@ -140,13 +141,19 @@ fun rememberDeviceActions(
             if (started) {
                 updateRotation()
                 locationController.start()
+                if (resumed && pausedWhileStarted) {
+                    pausedWhileStarted = false
+                    headingController.retryIfInactive()
+                }
             } else {
+                pausedWhileStarted = false
                 locationController.stop()
                 headingController.stop()
             }
             voiceController.setForeground(resumed)
         }
         val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) pausedWhileStarted = true
             if (event == Lifecycle.Event.ON_STOP && !microphoneRequestInFlight) voiceRequested = false
             sync()
         }
@@ -212,9 +219,8 @@ fun rememberDeviceActions(
     LaunchedEffect(lifecycle, locationController, headingController) {
         withContext(Dispatchers.Main.immediate) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                // Observe location continuously: granting permission or receiving the first fix
-                // must enable direction without another Activity start. Fix expiry also emits a
-                // new location state, which stops sensors when there is no dot to attach it to.
+                // Start heading sensing immediately on entering the foreground and keep feeding
+                // permitted location fixes into true-north declination correction.
                 collectLocatedHeading(
                     locations = locationController.state,
                     nowNanos = android.os.SystemClock::elapsedRealtimeNanos,

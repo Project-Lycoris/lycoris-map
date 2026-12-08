@@ -67,17 +67,23 @@ class DevicePoliciesTest {
         assertEquals(90.0, smoother.update(90.0, 5_000_000_000L)!!, 1e-9)
     }
 
-    @Test fun `unreliable low accuracy stale and future headings never render`() {
+    @Test fun `indoor low accuracy and minor sensor skew work while unreliable stale and huge future headings reject`() {
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.UNRELIABLE, 1L, 1L))
-        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.LOW, 1L, 1L))
+        assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.LOW, 1L, 1L))
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 0L, 1L))
-        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 2L, 1L))
+        assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 100_000_001L, 1L))
+        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 600_000_002L, 1L))
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 3_000_000_000L))
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, Float.NaN))
-        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 1f))
+        assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 1f))
+        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 2f))
         assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.MEDIUM, 1L, 1L, -1f))
         assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 0.1f))
         assertNull(HeadingState(HeadingStatus.CALIBRATING, magneticDegrees = 10.0).degrees)
+        assertEquals(HeadingAccuracy.LOW, rotationVectorAccuracy(0, null))
+        assertEquals(HeadingAccuracy.LOW, rotationVectorAccuracy(0, -1f))
+        assertEquals(HeadingAccuracy.HIGH, rotationVectorAccuracy(0, 0.2f))
+        assertEquals(HeadingAccuracy.UNRELIABLE, rotationVectorAccuracy(0, 2.5f))
     }
 
     @Test fun `screen top projection preserves compass quadrants and rejects vertical ambiguity`() {

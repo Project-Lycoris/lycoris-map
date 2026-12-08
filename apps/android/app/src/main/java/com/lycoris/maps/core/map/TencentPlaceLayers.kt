@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Composable
@@ -24,7 +23,7 @@ import com.tencent.tencentmap.mapsdk.maps.model.CircleOptions
 import com.tencent.tencentmap.mapsdk.maps.model.LatLng
 import com.tencent.tencentmap.mapsdk.maps.model.MarkerOptions
 import com.lycoris.maps.core.device.DeviceLocation
-import com.lycoris.maps.core.designsystem.LycorisNativeFonts
+import com.lycoris.maps.core.device.HeadingSamplePolicy
 import com.lycoris.maps.core.device.HeadingState
 import com.lycoris.maps.core.device.LocationFixPolicy
 import com.lycoris.maps.core.model.Marker
@@ -32,7 +31,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlin.math.min
 import kotlin.math.roundToInt
 import com.tencent.tencentmap.mapsdk.maps.model.Marker as TencentMarker
 
@@ -48,13 +46,11 @@ fun TencentPlaceLayers(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current.density
-    val clusterTypeface = remember(context) { LycorisNativeFonts.medium(context) }
     val selected by rememberUpdatedState(onSelect)
     val pick by rememberUpdatedState(onPickCoordinate)
     val map = state.tencentMap
     val ready = state.ready
     val coordinates = state.tencentCoordinates
-    val band = PlaceClustering.zoomBand(state.camera.zoom)
     val bitmaps by produceState<PlaceBitmaps?>(null, context, density) {
         value = try {
             PlaceBitmaps.load(context)
@@ -65,8 +61,8 @@ fun TencentPlaceLayers(
             null
         }
     }
-    val renderer = remember(state, map, density, coordinates, clusterTypeface) {
-        map?.takeIf { coordinates != null }?.let { TencentPlaceRenderer(state, it, coordinates!!, density, clusterTypeface,
+    val renderer = remember(state, map, density, coordinates) {
+        map?.takeIf { coordinates != null }?.let { TencentPlaceRenderer(state, it, coordinates!!, density,
             onSelect = { selected(it) },
             onPick = { latitude, longitude ->
                 val callback = pick
@@ -80,9 +76,9 @@ fun TencentPlaceLayers(
     LaunchedEffect(renderer, ready, bitmaps) {
         withContext(Dispatchers.Main.immediate) { if (ready) renderer?.attach(bitmaps) }
     }
-    LaunchedEffect(renderer, ready, places, band) {
+    LaunchedEffect(renderer, ready, places) {
         if (renderer != null && ready) {
-            val symbols = withContext(Dispatchers.Default) { PlaceClustering.cluster(places, band.toDouble()) }
+            val symbols = withContext(Dispatchers.Default) { PlaceSymbols.from(places) }
             withContext(Dispatchers.Main.immediate) { renderer.updatePlaces(symbols) }
         }
     }
@@ -100,7 +96,7 @@ fun TencentPlaceLayers(
         val degrees = reliableHeadingDegrees(heading, now)
         withContext(Dispatchers.Main.immediate) { renderer?.updateHeading(degrees) }
         if (degrees != null) {
-            val remaining = ((heading!!.elapsedRealtimeNanos!! + 2_000_000_000L - now) / 1_000_000L + 1).coerceAtLeast(1)
+            val remaining = ((heading!!.elapsedRealtimeNanos!! + HeadingSamplePolicy.STALE_NANOS - now) / 1_000_000L + 1).coerceAtLeast(1)
             delay(remaining)
             withContext(Dispatchers.Main.immediate) { renderer?.updateHeading(null) }
         }
@@ -116,7 +112,6 @@ private class TencentPlaceRenderer(
     private val map: TencentMap,
     private val coordinates: TencentCoordinates,
     private val density: Float,
-    private val clusterTypeface: Typeface,
     private val onSelect: (Long) -> Unit,
     private val onPick: (Double, Double) -> Boolean,
 ) {
@@ -140,11 +135,7 @@ private class TencentPlaceRenderer(
             if (!active) return@setOnMarkerClickListener true
             if (coordinates.fromMap(marker.position)?.let { onPick(it.latitude, it.longitude) } == true) return@setOnMarkerClickListener true
             val symbol = symbols[marker.tag as? String] ?: return@setOnMarkerClickListener true
-            if (symbol.clustered) {
-                state.moveTo(symbol.latitude, symbol.longitude, min(state.camera.zoom + 2.0, 20.0))
-            } else {
-                onSelect(symbol.memberIds.single())
-            }
+            onSelect(symbol.id)
             // Disable Tencent's default camera shift, info window and external map toolbar.
             true
         }
@@ -184,18 +175,14 @@ private class TencentPlaceRenderer(
         if (!active) return
         val obsolete = markers.keys.filter { it !in symbols }
         obsolete.forEach { markers.remove(it)?.remove() }
-        val requiredIcons = HashSet<String>()
         symbols.forEach { (key, symbol) ->
-            val isPin = !symbol.clustered && artwork != null
-            val imageKey = if (symbol.clustered) "cluster:${symbol.category}:${symbol.count}"
-                else if (isPin) "pin:${symbol.category}" else "fallback:${symbol.category}"
-            requiredIcons.add(imageKey)
+            val isPin = artwork != null
+            val imageKey = if (isPin) "pin:${symbol.category}" else "fallback:${symbol.category}"
             val icon = descriptors.getOrPut(imageKey) {
-                BitmapDescriptorFactory.fromBitmap(when {
-                    symbol.clustered -> clusterBitmap(symbol.count, symbol.category, density, clusterTypeface)
-                    isPin -> artwork!!.pins.getValue(symbol.category!!)
-                    else -> circleBitmap(categoryColor(symbol.category), radiusDp = 7f, strokeDp = 2f)
-                })
+                BitmapDescriptorFactory.fromBitmap(
+                    if (isPin) artwork!!.pins.getValue(symbol.category)
+                    else circleBitmap(categoryColor(symbol.category), radiusDp = 7f, strokeDp = 2f),
+                )
             }
             val point = coordinates.toMap(symbol.latitude, symbol.longitude)
             // The shared Figma pin has the same four-dp bottom offset as the MapLibre symbol layer.
@@ -209,10 +196,6 @@ private class TencentPlaceRenderer(
                 marker.setIcon(icon)
                 marker.setAnchor(0.5f, anchorY)
             }
-        }
-        // A long map session cannot retain an unbounded bitmap descriptor for every cluster count.
-        if (descriptors.size > requiredIcons.size + 65) {
-            descriptors.keys.filter { it.startsWith("cluster:") && it !in requiredIcons }.forEach(descriptors::remove)
         }
     }
 

@@ -25,22 +25,24 @@ class HeadingLocationSessionTest {
         val events = mutableListOf<String>()
         var location: DeviceLocation? = null
         fun update(fix: DeviceLocation?) { location = fix; events += "location:${fix?.elapsedRealtimeNanos}" }
-        fun start() { assertNotNull("Set the location before starting direction", location); running = true; events += "start" }
+        fun start() { running = true; events += "start" }
         fun stop() { running = false; events += "stop" }
     }
 
     private fun TestScope.observe(locations: MutableStateFlow<LocationState>, sensor: Sensor, now: () -> Long = { firstTime }) =
         backgroundScope.launch { collectLocatedHeading(locations, now, sensor::update, sensor::start, sensor::stop) }
 
-    @Test fun `permission and first approximate fix start direction in the same session`() = runTest {
+    @Test fun `heading starts immediately on session entry before location permission or fix`() = runTest {
         val locations = MutableStateFlow(LocationState(LocationStatus.PERMISSION_REQUIRED))
         val sensor = Sensor()
         val session = observe(locations, sensor)
         runCurrent()
-        assertFalse(sensor.running)
+        assertTrue("Heading must start immediately upon entering the app", sensor.running)
+        assertNull(sensor.location)
         locations.value = LocationState(LocationStatus.ACQUIRING, LocationPermission.APPROXIMATE)
         runCurrent()
-        assertFalse("Permission alone is not a location", sensor.running)
+        assertTrue(sensor.running)
+        assertNull(sensor.location)
         val coarse = fix(approximate = true)
         locations.value = located(coarse)
         runCurrent()
@@ -70,47 +72,54 @@ class HeadingLocationSessionTest {
         assertFalse(sensor.running)
     }
 
-    @Test fun `permission downgrade and revocation stop until a permitted replacement fix arrives`() = runTest {
+    @Test fun `permission downgrade and revocation clear declination location while keeping compass active`() = runTest {
         val locations = MutableStateFlow(located())
         val sensor = Sensor()
         val session = observe(locations, sensor)
         runCurrent()
         assertTrue(sensor.running)
+        assertNotNull(sensor.location)
         // refreshPermission clears the precise fix before beginning approximate acquisition.
         locations.value = LocationState(permission = LocationPermission.APPROXIMATE)
         runCurrent()
-        assertFalse(sensor.running)
+        assertTrue(sensor.running)
         assertNull(sensor.location)
         locations.value = located(fix(approximate = true))
         runCurrent()
         assertTrue(sensor.running)
+        assertNotNull(sensor.location)
         locations.value = LocationState(LocationStatus.PERMISSION_REQUIRED)
         runCurrent()
-        assertFalse(sensor.running)
+        assertTrue(sensor.running)
         assertNull(sensor.location)
-        assertEquals(2, sensor.events.count { it == "start" })
+        assertEquals(1, sensor.events.count { it == "start" })
         session.cancelAndJoin()
+        assertFalse(sensor.running)
     }
 
-    @Test fun `fix expiry and disabled providers stop direction and a later fix restarts it`() = runTest {
+    @Test fun `fix expiry and disabled providers clear stale declination location without stopping compass`() = runTest {
         var now = firstTime
         val locations = MutableStateFlow(located())
         val sensor = Sensor()
         val session = observe(locations, sensor) { now }
         runCurrent()
+        assertNotNull(sensor.location)
         now += 60_001_000_000L
         // LocationController.watchFixExpiry emits ACQUIRING without the expired fix.
         locations.value = LocationState(LocationStatus.ACQUIRING, LocationPermission.PRECISE)
         runCurrent()
-        assertFalse(sensor.running)
+        assertTrue(sensor.running)
+        assertNull(sensor.location)
         locations.value = located(fix(now))
         runCurrent()
         assertTrue(sensor.running)
+        assertEquals(now, sensor.location?.elapsedRealtimeNanos)
         locations.value = LocationState(LocationStatus.DISABLED, LocationPermission.PRECISE)
         runCurrent()
-        assertFalse(sensor.running)
+        assertTrue(sensor.running)
         assertNull(sensor.location)
         session.cancelAndJoin()
+        assertFalse(sensor.running)
     }
 
     @Test fun `rotation cancels the old session and replacement uses the current fix`() = runTest {
@@ -131,20 +140,21 @@ class HeadingLocationSessionTest {
         assertFalse(replacement.running)
     }
 
-    @Test fun `background return rejects retained stopped and stale fixes before resuming`() = runTest {
+    @Test fun `background return rejects retained stopped and stale declination fixes while starting compass`() = runTest {
         var now = firstTime
         val locations = MutableStateFlow(located(status = LocationStatus.STOPPED))
         val sensor = Sensor()
         val session = observe(locations, sensor) { now }
         runCurrent()
-        assertFalse(sensor.running)
+        assertTrue(sensor.running)
+        assertNull(sensor.location)
         now += 60_001_000_000L
         locations.value = located(status = LocationStatus.ACQUIRING)
         runCurrent()
-        assertFalse("An expired cached fix must not start direction after resume", sensor.running)
+        assertNull("An expired cached fix must not be applied to declination", sensor.location)
         locations.value = located(fix(now))
         runCurrent()
-        assertTrue(sensor.running)
+        assertEquals(now, sensor.location?.elapsedRealtimeNanos)
         session.cancelAndJoin()
         assertFalse(sensor.running)
     }
