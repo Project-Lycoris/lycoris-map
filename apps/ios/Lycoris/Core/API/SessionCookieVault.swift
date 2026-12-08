@@ -16,7 +16,25 @@ enum SessionCookieIdentification: Equatable, Sendable {
 }
 
 enum LocalSessionState: Equatable, Sendable {
-  case valid
+  /// Session is locally valid; `offlinePrivateAllowed` is true ONLY when a known, unambiguous
+  /// session cookie matches the cryptographically bound owner digest (never `.liveOnly`).
+  case valid(offlinePrivateAllowed: Bool)
+  case expired
+  case temporarilyUnavailable
+
+  var isValid: Bool {
+    if case .valid = self { return true }
+    return false
+  }
+
+  var allowsOfflinePrivateData: Bool {
+    if case .valid(let allowed) = self { return allowed }
+    return false
+  }
+}
+
+enum PersistedOwnerState: Equatable, Sendable {
+  case valid(String)
   case expired
   case temporarilyUnavailable
 }
@@ -489,21 +507,41 @@ struct SessionCookieVault: Sendable {
     }
   }
 
-  /// Returns the last verified owner publicId ONLY when a known, unambiguous, unexpired
-  /// session cookie exists right now AND its exact value matches the bound owner digest.
-  func loadOwner(matching storage: HTTPCookieStorage?, now: Date = Date()) -> String? {
+  /// Evaluates the persisted offline session owner against the live cookie jar while
+  /// distinguishing transient Keychain read unavailability (`.temporarilyUnavailable`) from
+  /// genuine expiration, absence, ambiguity, or ownership mismatch (`.expired`).
+  func persistedOwnerState(
+    matching storage: HTTPCookieStorage?, now: Date = Date()
+  ) -> PersistedOwnerState {
     Self.vaultLock.withLock { _ in
-      guard !UserDefaults.standard.bool(forKey: pendingWipeKey),
-        let storage,
-        let payload = loadStoredPayload()
-      else { return nil }
+      guard !UserDefaults.standard.bool(forKey: pendingWipeKey), let storage else {
+        return .expired
+      }
+      let payload: StoredVaultPayload
+      switch readStoredPayload() {
+      case .found(let found):
+        payload = found
+      case .notFound:
+        return .expired
+      case .unreadable:
+        return .temporarilyUnavailable
+      }
       let cookies = storage.cookies(for: cookieURL) ?? []
       let resolvedId = Self.resolvedIdentification(from: payload)
       guard let validOwner = Self.validatedBoundOwner(
         payload.boundOwner, identification: resolvedId, cookies: cookies, now: now)
-      else { return nil }
-      return validOwner.publicId
+      else { return .expired }
+      return .valid(validOwner.publicId)
     }
+  }
+
+  /// Returns the last verified owner publicId ONLY when a known, unambiguous, unexpired
+  /// session cookie exists right now AND its exact value matches the bound owner digest.
+  func loadOwner(matching storage: HTTPCookieStorage?, now: Date = Date()) -> String? {
+    if case .valid(let owner) = persistedOwnerState(matching: storage, now: now) {
+      return owner
+    }
+    return nil
   }
 
   /// Evaluates a live warm session against the live cookie jar right now while distinguishing
@@ -533,12 +571,14 @@ struct SessionCookieVault: Sendable {
         guard let validOwner = Self.validatedBoundOwner(
           payload.boundOwner, identification: resolvedId, cookies: cookies, now: now)
         else { return .expired }
-        return validOwner.publicId == owner ? .valid : .expired
+        return validOwner.publicId == owner
+          ? .valid(offlinePrivateAllowed: true)
+          : .expired
       case .liveOnly(let names):
         guard !names.isEmpty else { return .expired }
         return names.allSatisfy({ name in
           Self.hasValidSessionCookie(in: cookies, sessionCookieName: name, now: now)
-        }) ? .valid : .expired
+        }) ? .valid(offlinePrivateAllowed: false) : .expired
       }
     }
   }
@@ -547,7 +587,7 @@ struct SessionCookieVault: Sendable {
   func hasValidWarmSession(
     matching storage: HTTPCookieStorage?, owner: String, now: Date = Date()
   ) -> Bool {
-    warmSessionState(matching: storage, owner: owner, now: now) == .valid
+    warmSessionState(matching: storage, owner: owner, now: now).isValid
   }
 
   private static func resolvedIdentification(

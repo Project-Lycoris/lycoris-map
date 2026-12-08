@@ -68,6 +68,7 @@ protocol AccountServing: Sendable {
   func clearSession()
   func recordSessionOwner(_ publicId: String)
   func persistedSessionOwner() -> String?
+  func persistedSessionOwnerState() -> PersistedOwnerState
   func localSessionState(for owner: String) -> LocalSessionState
   func hasValidLocalSession(for owner: String) -> Bool
   func canServeOfflinePrivateData(for owner: String) -> Bool
@@ -78,8 +79,15 @@ extension AccountServing {
   func clearSession() {}
   func recordSessionOwner(_ publicId: String) {}
   func persistedSessionOwner() -> String? { nil }
+  func persistedSessionOwnerState() -> PersistedOwnerState {
+    if let owner = persistedSessionOwner(), !owner.isEmpty {
+      return .valid(owner)
+    }
+    return .expired
+  }
   func localSessionState(for owner: String) -> LocalSessionState {
-    hasValidLocalSession(for: owner) ? .valid : .expired
+    guard hasValidLocalSession(for: owner) else { return .expired }
+    return .valid(offlinePrivateAllowed: canServeOfflinePrivateData(for: owner))
   }
   func hasValidLocalSession(for owner: String) -> Bool {
     guard tracksPersistentSession else { return true }
@@ -133,22 +141,29 @@ struct AccountAPI: AccountServing {
     cookieVault?.saveOwner(publicId, matching: cookieStorage)
   }
 
+  func persistedSessionOwnerState() -> PersistedOwnerState {
+    guard let cookieVault else { return .expired }
+    return cookieVault.persistedOwnerState(matching: cookieStorage)
+  }
+
   func persistedSessionOwner() -> String? {
-    cookieVault?.loadOwner(matching: cookieStorage)
+    if case .valid(let owner) = persistedSessionOwnerState() {
+      return owner
+    }
+    return nil
   }
 
   func localSessionState(for owner: String) -> LocalSessionState {
-    guard let cookieVault else { return .valid }
+    guard let cookieVault else { return .valid(offlinePrivateAllowed: true) }
     return cookieVault.warmSessionState(matching: cookieStorage, owner: owner)
   }
 
   func hasValidLocalSession(for owner: String) -> Bool {
-    localSessionState(for: owner) == .valid
+    localSessionState(for: owner).isValid
   }
 
   func canServeOfflinePrivateData(for owner: String) -> Bool {
-    guard let cookieVault else { return true }
-    return cookieVault.loadOwner(matching: cookieStorage) == owner
+    localSessionState(for: owner).allowsOfflinePrivateData
   }
 
   func send(_ input: AccountRequest) async throws -> Data {

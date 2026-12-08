@@ -1980,7 +1980,8 @@ struct Release120Tests {
     #expect((liveStorage.cookies(for: origin) ?? []).isEmpty)
 
     // R17 P2 #1b: Login returning B with only a non-HttpOnly cookie (even if /api/me erroneously
-    // returns A!) MUST wipe prior cookie A & reject identity mismatch in authenticate().
+    // returns A on BOTH initial verification and reconcile!) MUST wipe prior cookie A, reject
+    // identity mismatch, and leave store.user == nil with empty cookies/bookmarks.
     try vault.applyAcceptedCookies(
       [cookieA], into: liveStorage,
       sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
@@ -1989,10 +1990,155 @@ struct Release120Tests {
     let switchedMismatch = await store.authenticate(
       username: "userB", email: "", password: "pw", register: false)
     #expect(!switchedMismatch)
-    #expect(
-      !(liveStorage.cookies(for: origin) ?? []).contains {
-        $0.name == SessionCookieVault.defaultSessionCookieName
+    #expect(store.user == nil)
+    #expect(store.bookmarks.isEmpty)
+    #expect((liveStorage.cookies(for: origin) ?? []).isEmpty)
+    #expect(vault.loadOwner(matching: liveStorage) == nil)
+  }
+
+  // MARK: - R18 P2 #2 & #3: Offline Revalidation, Offline Restore & Library Fallback Under Transient Keychain Outage
+
+  @Test func offlineRevalidationRestoreAndLibraryFallbackSurviveTransientKeychainOutageAndClosePrivateDetail()
+    async throws
+  {
+    let dir = tempDir("r18-transient-keychain")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let host = "r18-transient-\(UUID().uuidString.lowercased()).example.test"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let failReads = Mutex<Bool>(false)
+    let failOnNextFavoritesRead = Mutex<Bool>(false)
+    let vault = SessionCookieVault(
+      origin: origin, service: service, installSentinelKey: sentinel,
+      readKeychain: { query in
+        if failReads.withLock({ $0 }) {
+          return (errSecInteractionNotAllowed, nil)
+        }
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item as? Data)
       })
+    defer {
+      failReads.withLock { $0 = false }
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+    }
+
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [R17SwitchAndTransientProtocol.self]
+    let storage = try #require(config.httpCookieStorage)
+    let cookieA = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "tok-A", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    try vault.applyAcceptedCookies(
+      [cookieA], into: storage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-A", matching: storage, now: now)
+
+    let favMarker = makeMarker(
+      id: 1030, title: "Private Offline Fav", isPublic: false, reviewStatus: "PENDING")
+    let cache = OfflinePlaceCache(
+      directory: dir,
+      beforeFavoritesReadHook: {
+        let shouldFail = failOnNextFavoritesRead.withLock { flag -> Bool in
+          let current = flag
+          flag = false
+          return current
+        }
+        if shouldFail {
+          failReads.withLock { $0 = true }
+        }
+      })
+    let gen = await cache.currentPrivateGeneration()
+    await cache.saveFavorites(
+      [favMarker], origin: origin, owner: "owner-A", language: "en", generation: gen,
+      isAuthorized: { true })
+
+    defer { R17SwitchAndTransientProtocol.clear(host: host) }
+    let api = AccountAPI(baseURL: origin, session: URLSession(configuration: config), cookieVault: vault)
+    let liveStorage = try #require(api.session.configuration.httpCookieStorage)
+    let store = AccountStore(api: api, offlineCache: cache, initialLanguage: "en")
+
+    // Part A: Offline mode (user == nil, offline favorites loaded + offline detail open).
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .offline)
+    await store.restore()
+    #expect(store.user == nil)
+    #expect(store.offlineCachedOwner == "owner-A")
+    #expect(store.bookmarks.map(\.id) == [1030])
+    #expect(store.selectOfflineFavorite(favMarker, owner: "owner-A", token: store.epoch))
+    #expect(store.selectedMarker?.id == 1030)
+    #expect(store.selectedOfflineOwner == "owner-A")
+
+    // Transient Keychain read outage in offline mode: foreground revalidation AND offline restore
+    // retry MUST close open detail & deny access WITHOUT calling expire() or wiping credentials.
+    failReads.withLock { $0 = true }
+    #expect(!store.revalidateActiveSession())
+    #expect(store.selectedMarker == nil)
+    #expect(store.selectedOfflineOwner == nil)
+    #expect(!(liveStorage.cookies(for: origin) ?? []).isEmpty)
+
+    await store.restore()
+    #expect(store.selectedMarker == nil)
+    #expect(!(liveStorage.cookies(for: origin) ?? []).isEmpty)
+
+    // Keychain recovers: session + disk cache are completely intact and reload cleanly offline.
+    failReads.withLock { $0 = false }
+    #expect(store.revalidateOfflineOwner() == "owner-A")
+    #expect(store.revalidateActiveSession())
+    await store.restore()
+    #expect(store.offlineCachedOwner == "owner-A")
+    #expect(store.bookmarks.map(\.id) == [1030])
+
+    // Part B: Signed-in library fallback when Keychain outage starts BEFORE catch block
+    // (both when bookmarks are already loaded AND when bookmarks are empty).
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .validMeAFavoritesOffline)
+    await store.restore()
+    #expect(store.user?.publicId == "owner-A")
+    store.select(favMarker)
+    #expect(store.selectedMarker?.id == 1030)
+    failReads.withLock { $0 = true }
+    await store.loadLibrary()
+    #expect(store.selectedMarker == nil)
+    #expect(store.user?.publicId == "owner-A")
+    #expect(!(liveStorage.cookies(for: origin) ?? []).isEmpty)
+
+    // Empty bookmarks + Keychain outage BEFORE catch block: closes open detail and withholds cache.
+    let freshMidStore = AccountStore(api: api, offlineCache: cache, initialLanguage: "en")
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .validMeAFavoritesOffline)
+    await freshMidStore.restore()
+    await freshMidStore.loadLibrary()
+    #expect(freshMidStore.user?.publicId == "owner-A")
+    #expect(freshMidStore.bookmarks.isEmpty)
+    freshMidStore.select(favMarker)
+    #expect(freshMidStore.selectedMarker?.id == 1030)
+    await freshMidStore.loadLibrary()
+    #expect(freshMidStore.selectedMarker == nil)
+    #expect(freshMidStore.bookmarks.isEmpty)
+    #expect(freshMidStore.user?.publicId == "owner-A")
+
+    // Part C: Signed-in library fallback when Keychain outage starts MID-READ inside loadFavorites.
+    failReads.withLock { $0 = false }
+    freshMidStore.select(favMarker)
+    #expect(freshMidStore.selectedMarker?.id == 1030)
+    failOnNextFavoritesRead.withLock { $0 = true }
+    await freshMidStore.loadLibrary()
+    #expect(freshMidStore.selectedMarker == nil)
+    #expect(freshMidStore.bookmarks.isEmpty)
+    #expect(freshMidStore.user?.publicId == "owner-A")
+    #expect(!(liveStorage.cookies(for: origin) ?? []).isEmpty)
+
+    // Keychain recovers again -> retry succeeds and serves cached favorites without re-login.
+    failReads.withLock { $0 = false }
+    await freshMidStore.loadLibrary()
+    #expect(freshMidStore.user?.publicId == "owner-A")
+    #expect(freshMidStore.bookmarks.map(\.id) == [1030])
   }
 
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
@@ -2271,6 +2417,8 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     case validMeA
     case loginBNoCookie
     case loginBNonHttpOnlyAndMeReturnsA
+    case offline
+    case validMeAFavoritesOffline
   }
   private static let modes = Mutex<[String: Mode]>([:])
 
@@ -2289,6 +2437,16 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     let url = request.url!
     let mode = Self.modes.withLock { $0[url.host ?? ""] ?? .validMeA }
     let cookieHeader = request.value(forHTTPHeaderField: "Cookie") ?? ""
+
+    if mode == .offline {
+      client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+      return
+    }
+
+    if mode == .validMeAFavoritesOffline && url.path.hasSuffix("api/markers/me/favorites/details") {
+      client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+      return
+    }
 
     if url.path.hasSuffix("api/login") {
       var headers = ["Content-Type": "application/json"]

@@ -214,22 +214,22 @@ enum PlaceLinkResolver {
           access: .authenticated(
             owner: owner, epoch: token, evictionVersion: startAccountEviction))
       }
-      if let offlineCache, let origin = account.baseURL,
+      if let offlineCache, let origin = account.baseURL {
         let favorites = await offlineCache.loadFavorites(
           origin: origin, owner: owner, language: account.language,
-          isAuthorized: account.offlinePrivateAuthorizer(for: owner)),
-        let cachedFavorite = favorites.first(where: { $0.id == link.id })
-      {
+          isAuthorized: account.offlinePrivateAuthorizer(for: owner))
         guard !Task.isCancelled, account.epoch == token, account.user?.publicId == owner,
           account.canServeOfflinePrivateSession()
         else { return .cancelled }
-        guard account.markerEvictionVersion(for: link.id) == startAccountEviction else {
-          return .failed(.unavailable)
+        if let cachedFavorite = favorites?.first(where: { $0.id == link.id }) {
+          guard account.markerEvictionVersion(for: link.id) == startAccountEviction else {
+            return .failed(.unavailable)
+          }
+          return .opened(
+            cachedFavorite,
+            access: .authenticated(
+              owner: owner, epoch: token, evictionVersion: startAccountEviction))
         }
-        return .opened(
-          cachedFavorite,
-          access: .authenticated(
-            owner: owner, epoch: token, evictionVersion: startAccountEviction))
       }
       return nil
     }
@@ -244,16 +244,16 @@ enum PlaceLinkResolver {
     if let inMemory = account.bookmarks.first(where: { $0.id == link.id }) {
       return .opened(inMemory, access: .offlineFavorite(owner: owner, epoch: offlineToken))
     }
-    if let offlineCache, let origin = account.baseURL,
+    if let offlineCache, let origin = account.baseURL {
       let favorites = await offlineCache.loadFavorites(
         origin: origin, owner: owner, language: account.language,
-        isAuthorized: account.persistedOwnerAuthorizer(for: owner)),
-      let cachedFavorite = favorites.first(where: { $0.id == link.id })
-    {
+        isAuthorized: account.persistedOwnerAuthorizer(for: owner))
       guard !Task.isCancelled, account.epoch == offlineToken,
         account.revalidateOfflineOwner() == owner
       else { return .cancelled }
-      return .opened(cachedFavorite, access: .offlineFavorite(owner: owner, epoch: offlineToken))
+      if let cachedFavorite = favorites?.first(where: { $0.id == link.id }) {
+        return .opened(cachedFavorite, access: .offlineFavorite(owner: owner, epoch: offlineToken))
+      }
     }
     return nil
   }

@@ -163,7 +163,8 @@ final class AccountStore {
         message = failureText
         lastRestoreFailure = Self.mapRestoreFailure(error)
         if user == nil {
-          if let owner = api.persistedSessionOwner(), !owner.isEmpty {
+          switch api.persistedSessionOwnerState() {
+          case .valid(let owner) where !owner.isEmpty:
             if let existingOwner = offlineCachedOwner, existingOwner != owner {
               expire()
               hasVerifiedIdentity = false
@@ -175,10 +176,18 @@ final class AccountStore {
               owner: owner, token: epoch, generation: identityGeneration,
               targetLanguage: language, expectedLibraryGeneration: libGen,
               errorMessage: failureText)
-          } else if offlineCachedOwner != nil {
-            // The persisted cookie expired locally while offline; immediately revoke read-only cache.
-            expire()
-            hasVerifiedIdentity = false
+          case .valid, .expired:
+            if offlineCachedOwner != nil || selectedOfflineOwner != nil {
+              // The persisted cookie expired locally while offline; immediately revoke read-only cache.
+              expire()
+              hasVerifiedIdentity = false
+            }
+          case .temporarilyUnavailable:
+            // Transient Keychain read failure: close any open private detail and cancel offline
+            // cache loads without wiping credentials or disk cache so retry recovers cleanly.
+            libraryTask?.cancel()
+            libraryGeneration = UUID()
+            closeDetail()
           }
         }
       }
@@ -200,11 +209,26 @@ final class AccountStore {
   /// Returns `true` only when offline private data (favorites/private links) may be served:
   /// requires an unambiguous, locally unexpired session cookie (never an ambiguous cookie jar).
   func canServeOfflinePrivateSession() -> Bool {
-    guard revalidateActiveSession() else { return false }
     if let owner = user?.publicId {
-      return api.canServeOfflinePrivateData(for: owner)
+      return authorizeLibraryOfflineFallback(for: owner)
     }
     return revalidateOfflineOwner() != nil
+  }
+
+  /// Evaluates in one atomic check whether signed-in `owner` may read offline private cache.
+  /// On genuine local expiry, expires the session; on transient Keychain unavailability, closes
+  /// any open private detail without wiping credentials so recovery succeeds on retry.
+  private func authorizeLibraryOfflineFallback(for owner: String) -> Bool {
+    switch api.localSessionState(for: owner) {
+    case .valid(let offlinePrivateAllowed):
+      return offlinePrivateAllowed
+    case .expired:
+      expire()
+      return false
+    case .temporarilyUnavailable:
+      closeDetail()
+      return false
+    }
   }
 
   /// Revalidates that an unexpired local session cookie backs either the live signed-in user
@@ -229,26 +253,32 @@ final class AccountStore {
   }
 
   /// Revalidates that an unexpired persisted session cookie still backs the offline cache.
-  /// If the local cookie has expired or belongs to another owner, immediately wipes read-only
-  /// favorites, offline selections, and private disk snapshots.
+  /// If the local cookie has genuinely expired or belongs to another owner, immediately wipes
+  /// read-only favorites, offline selections, and private disk snapshots. On transient Keychain
+  /// unavailability, closes any open private detail and denies access without wiping credentials.
   @discardableResult
   func revalidateOfflineOwner() -> String? {
     guard user == nil else { return nil }
-    guard let persisted = api.persistedSessionOwner(), !persisted.isEmpty else {
+    switch api.persistedSessionOwnerState() {
+    case .valid(let persisted) where !persisted.isEmpty:
+      if let current = offlineCachedOwner, current != persisted {
+        let verifiedBefore = hasVerifiedIdentity
+        expire()
+        hasVerifiedIdentity = verifiedBefore
+        return nil
+      }
+      return persisted
+    case .valid, .expired:
       if offlineCachedOwner != nil || selectedOfflineOwner != nil {
         let verifiedBefore = hasVerifiedIdentity
         expire()
         hasVerifiedIdentity = verifiedBefore
       }
       return nil
-    }
-    if let current = offlineCachedOwner, current != persisted {
-      let verifiedBefore = hasVerifiedIdentity
-      expire()
-      hasVerifiedIdentity = verifiedBefore
+    case .temporarilyUnavailable:
+      closeDetail()
       return nil
     }
-    return persisted
   }
 
   /// Selects a read-only offline favorite inside `AccountStore` (never the public `PlaceStore`)
@@ -287,10 +317,16 @@ final class AccountStore {
         expectedLibraryGeneration == libraryGeneration,
         user == nil
       else { return }
-      guard let preOwner = api.persistedSessionOwner(), preOwner == owner else {
+      switch api.persistedSessionOwnerState() {
+      case .valid(let preOwner) where preOwner == owner:
+        break
+      case .valid, .expired:
         let verifiedBefore = hasVerifiedIdentity
         expire()
         hasVerifiedIdentity = verifiedBefore
+        return
+      case .temporarilyUnavailable:
+        closeDetail()
         return
       }
       let cached = await cache.loadFavorites(
@@ -302,22 +338,28 @@ final class AccountStore {
         user == nil
       else { return }
       // Re-verify cookie proof right after async cache I/O AND before any language-switch retry
-      // so an expiry during the read immediately clears state without starting a second read.
-      guard let validOwner = api.persistedSessionOwner(), validOwner == owner else {
+      // so an expiry during the read immediately clears state without starting a second read,
+      // while a transient Keychain outage closes open detail without wiping credentials.
+      switch api.persistedSessionOwnerState() {
+      case .valid(let validOwner) where validOwner == owner:
+        if target != language {
+          // Language switched mid-read (e.g. during cold-start offline restore); retry for current language.
+          target = language
+          continue
+        }
+        offlineCachedOwner = validOwner
+        bookmarks = cached ?? []
+        if let errorMessage { libraryMessage = errorMessage }
+        return
+      case .valid, .expired:
         let verifiedBefore = hasVerifiedIdentity
         expire()
         hasVerifiedIdentity = verifiedBefore
         return
+      case .temporarilyUnavailable:
+        closeDetail()
+        return
       }
-      if target != language {
-        // Language switched mid-read (e.g. during cold-start offline restore); retry for current language.
-        target = language
-        continue
-      }
-      offlineCachedOwner = validOwner
-      bookmarks = cached ?? []
-      if let errorMessage { libraryMessage = errorMessage }
-      return
     }
   }
 
@@ -341,6 +383,7 @@ final class AccountStore {
       isBusy = false
       hasChecked = true
     }
+    var expectedAuthenticatedPublicId: String?
     do {
       var fields = [
         "username": username.trimmingCharacters(in: .whitespacesAndNewlines), "password": password,
@@ -351,17 +394,31 @@ final class AccountStore {
       }
       let authenticated = try await api.user(
         .json(register ? "api/register" : "api/login", fields: fields))
+      expectedAuthenticatedPublicId = authenticated.publicId
       // Verify the cookie establishes the exact identity returned by the login/register envelope.
       let current = try await api.user()
       guard current.publicId == authenticated.publicId else {
-        throw AccountFailure(status: 401)
+        // Do NOT reconcile into the mismatched account; wipe any session cookies and fail closed.
+        lastRestoreFailure = nil
+        expire()
+        message =
+          !register
+          ? String(
+            appLocalized: "The email, username, or password is incorrect.", table: "AccountFeedback")
+          : AccountFailure(status: 401).message
+        return false
       }
       loginLockedUntil = .distantPast
       accept(current)
       reloadLibrary()
       return true
     } catch {
-      await reconcile()
+      if expectedAuthenticatedPublicId != nil, (error as? AccountFailure)?.status == 401 {
+        lastRestoreFailure = nil
+        expire()
+      } else {
+        await reconcile(expectedPublicId: expectedAuthenticatedPublicId)
+      }
       let failure = error as? AccountFailure
       if [4005, 40021, 40022, 42931, 42932, 42933, 50321].contains(failure?.code ?? 0) {
         message = failureMessage(error)
@@ -716,47 +773,46 @@ final class AccountStore {
         return
       }
       handle(error, owner: owner)
-      if (error as? AccountFailure)?.status != 401, bookmarks.isEmpty,
-        api.canServeOfflinePrivateData(for: owner),
-        let cache = offlineCache, let origin = api.baseURL
-      {
-        let targetLanguage = language
-        await flushPendingCacheOperations()
+      guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
+        return
+      }
+      if (error as? AccountFailure)?.status != 401 {
+        let canFallback = authorizeLibraryOfflineFallback(for: owner)
         guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
           return
         }
-        switch api.localSessionState(for: owner) {
-        case .valid: break
-        case .expired:
-          expire()
-          return
-        case .temporarilyUnavailable:
-          return
-        }
-        if language == targetLanguage, api.canServeOfflinePrivateData(for: owner) {
-          let cached = await cache.loadFavorites(
-            origin: origin, owner: owner, language: targetLanguage,
-            isAuthorized: offlinePrivateAuthorizer(for: owner))
+        if canFallback, bookmarks.isEmpty,
+          let cache = offlineCache, let origin = api.baseURL
+        {
+          let targetLanguage = language
+          await flushPendingCacheOperations()
           guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
             return
           }
-          switch api.localSessionState(for: owner) {
-          case .valid: break
-          case .expired:
-            expire()
-            return
-          case .temporarilyUnavailable:
+          let authorizedBeforeRead = authorizeLibraryOfflineFallback(for: owner)
+          guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
             return
           }
-          if let cached, !cached.isEmpty,
-            language == targetLanguage,
-            api.canServeOfflinePrivateData(for: owner)
-          {
-            acceptBookmarks(cached, revision: revision)
+          if authorizedBeforeRead, language == targetLanguage {
+            let cached = await cache.loadFavorites(
+              origin: origin, owner: owner, language: targetLanguage,
+              isAuthorized: offlinePrivateAuthorizer(for: owner))
+            guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
+              return
+            }
+            let authorizedAfterRead = authorizeLibraryOfflineFallback(for: owner)
+            guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
+              return
+            }
+            if authorizedAfterRead, let cached, !cached.isEmpty, language == targetLanguage {
+              acceptBookmarks(cached, revision: revision)
+            }
           }
         }
+        if matches(owner, token), generation == libraryGeneration {
+          libraryMessage = failureMessage(error)
+        }
       }
-      libraryMessage = failureMessage(error)
     }
   }
 
@@ -1049,9 +1105,15 @@ final class AccountStore {
     user = current
   }
 
-  @discardableResult private func reconcile() async -> Bool {
+  @discardableResult private func reconcile(expectedPublicId: String? = nil) async -> Bool {
     do {
-      accept(try await api.user())
+      let current = try await api.user()
+      if let expectedPublicId, current.publicId != expectedPublicId {
+        lastRestoreFailure = nil
+        expire()
+        return false
+      }
+      accept(current)
       reloadLibrary()
       return true
     } catch {
