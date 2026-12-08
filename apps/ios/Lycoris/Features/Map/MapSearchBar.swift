@@ -22,7 +22,9 @@ struct MapSearchBar: View {
   var body: some View {
     HStack(spacing: 8) {
       HStack(spacing: 4) {
-        Image("Search").resizable().frame(width: 18, height: 18)
+        // Template rendering matches the trailing mic control in both light and dark modes.
+        Image("Search").renderingMode(.template).resizable().frame(width: 18, height: 18)
+          .foregroundStyle(.secondary)
           .accessibilityHidden(true)
         TextField("Search Maps", text: $query)
           .font(.subheadline.weight(.medium))

@@ -224,6 +224,13 @@ enum PlaceFailure: Error, Equatable {
     }
   }
 
+  var isRetryable: Bool {
+    switch self {
+    case .unavailable, .unconfigured: false
+    default: true
+    }
+  }
+
   var message: String {
     switch self {
     case .unconfigured: String(appLocalized: "The map service is not configured yet.")
@@ -276,6 +283,21 @@ struct MarkerAPI: MarkerServing {
       configuration.timeoutIntervalForResource = 60
       self.session = URLSession(configuration: configuration)
     }
+  }
+
+  /// Cookie-free client that fails promptly offline so deep links can fall back
+  /// to on-device caches immediately instead of waiting for connectivity.
+  static func linkLookup(
+    baseURL: URL? = (try? AppConfiguration.bundled())?.apiBaseURL
+  ) -> MarkerAPI {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.httpShouldSetCookies = false
+    configuration.httpCookieStorage = nil
+    configuration.urlCredentialStorage = nil
+    configuration.timeoutIntervalForRequest = 10
+    configuration.waitsForConnectivity = false
+    configuration.timeoutIntervalForResource = 15
+    return MarkerAPI(baseURL: baseURL, session: URLSession(configuration: configuration))
   }
 
   func markers(_ query: MarkerQuery, language: String) async throws -> [Marker] {

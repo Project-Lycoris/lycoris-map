@@ -50,6 +50,13 @@ final class PlaceStore {
   private var detailGeneration = UUID()
   private var locationGeneration = UUID()
   private var networkGeneration = 0
+  private var unavailableVersions: [Int64: UInt64] = [:]
+
+  /// Monotonic per-marker eviction version bumped synchronously whenever a public 404
+  /// removes `id`, letting concurrent deep-link lookups reject stale pre-404 responses.
+  func evictionVersion(for id: Int64) -> UInt64 {
+    unavailableVersions[id] ?? 0
+  }
 
   func updatePreferences(language: String, radius: Int, searchType: SearchType = .all) {
     self.searchType = searchType
@@ -181,6 +188,7 @@ final class PlaceStore {
     let cache = offlineCache
     let origin = api.baseURL
     viewportTask = Task { [weak self, api] in
+      let cacheGeneration = await cache?.currentPublicGeneration()
       do {
         if debounce { try await Task.sleep(for: .milliseconds(250)) }
         var markers: [Marker] = []
@@ -194,7 +202,8 @@ final class PlaceStore {
         self.viewportMarkers = unique
         self.viewportState = .loaded
         if let cache, let origin {
-          await cache.savePublicMarkers(unique, origin: origin, language: language)
+          await cache.savePublicMarkers(
+            unique, origin: origin, language: language, generation: cacheGeneration)
         }
       } catch {
         guard !Task.isCancelled, let self, generation == self.viewportGeneration else { return }
@@ -208,10 +217,12 @@ final class PlaceStore {
         {
           let cached = await cache.loadPublicMarkers(
             in: viewport.bounds, origin: origin, language: language)
-          if !Task.isCancelled, generation == self.viewportGeneration, !cached.isEmpty {
+          guard !Task.isCancelled, generation == self.viewportGeneration else { return }
+          if !cached.isEmpty {
             self.viewportMarkers = cached
           }
         }
+        guard !Task.isCancelled, generation == self.viewportGeneration else { return }
         self.viewportState = .failed(reason)
       }
     }
@@ -288,6 +299,10 @@ final class PlaceStore {
   }
 
   func select(_ place: PlacePresentation) {
+    // Public PlaceStore must never hold non-public or unapproved markers.
+    if place.isPublic == false || (place.reviewStatus != nil && place.reviewStatus != "APPROVED") {
+      return
+    }
     locationGeneration = UUID()
     pendingNearby = nil
     selectedMarker = nil
@@ -297,6 +312,32 @@ final class PlaceStore {
     if let point = place.point { focus = MapFocus(point: point) }
     guard !isPreview, let id = Int64(place.id) else { return }
     loadDetail(id)
+  }
+
+  /// Presents a public marker already resolved by `PlaceLinkResolver` without issuing a
+  /// redundant connectivity-waiting GET (preventing a 60s loading spinner in airplane mode).
+  /// Rejects the handoff synchronously on `@MainActor` if a newer public 404 evicted `marker.id`.
+  @discardableResult
+  func selectResolvedPublic(
+    _ marker: Marker, cachedFailure: PlaceFailure?, expectedEvictionVersion: UInt64? = nil
+  ) -> Bool {
+    if marker.isPublic == false || (marker.reviewStatus != nil && marker.reviewStatus != "APPROVED")
+    {
+      return false
+    }
+    if let expectedEvictionVersion, evictionVersion(for: marker.id) != expectedEvictionVersion {
+      return false
+    }
+    locationGeneration = UUID()
+    pendingNearby = nil
+    detailTask?.cancel()
+    detailGeneration = UUID()
+    selectedMarker = marker
+    let presented = presentation(marker)
+    selectedPlace = presented
+    detailState = cachedFailure.map { .failed($0) } ?? .loaded
+    if let point = presented.point { focus = MapFocus(point: point) }
+    return true
   }
 
   private func loadDetail(_ id: Int64) {
@@ -309,6 +350,7 @@ final class PlaceStore {
     let cache = offlineCache
     let origin = api.baseURL
     detailTask = Task { [weak self, api] in
+      let cacheGeneration = await cache?.currentPublicGeneration()
       do {
         let marker = try await api.detail(id: id, language: language)
         try Task.checkCancellation()
@@ -317,7 +359,8 @@ final class PlaceStore {
         self.selectedPlace = self.presentation(marker)
         self.detailState = .loaded
         if let cache, let origin {
-          await cache.savePublicMarkers([marker], origin: origin, language: language)
+          await cache.savePublicMarkers(
+            [marker], origin: origin, language: language, generation: cacheGeneration)
         }
       } catch {
         guard !Task.isCancelled, let self, generation == self.detailGeneration else { return }
@@ -327,14 +370,16 @@ final class PlaceStore {
         }
         let failure = self.failureReason(error)
         if (failure == .network || failure == .timeout), self.selectedMarker == nil,
-          let cache, let origin,
-          let cached = await cache.loadPublicMarker(id: id, origin: origin, language: language)
+          let cache, let origin
         {
-          if !Task.isCancelled, generation == self.detailGeneration {
+          let cached = await cache.loadPublicMarker(id: id, origin: origin, language: language)
+          guard !Task.isCancelled, generation == self.detailGeneration else { return }
+          if let cached {
             self.selectedMarker = cached
             self.selectedPlace = self.presentation(cached)
           }
         }
+        guard !Task.isCancelled, generation == self.detailGeneration else { return }
         self.detailState = .failed(failure)
         if failure == .unavailable {
           self.removeUnavailable(id)
@@ -343,14 +388,18 @@ final class PlaceStore {
     }
   }
 
-  func removeUnavailable(_ id: Int64) {
+  func removeUnavailable(_ id: Int64, clearSelected: Bool = false) {
     // Cancel pre-404 reads before removing an inaccessible place from public caches.
+    unavailableVersions[id, default: 0] &+= 1
     viewportTask?.cancel()
     browseTask?.cancel()
     viewportGeneration = UUID()
     browseGeneration = UUID()
     viewportMarkers.removeAll { $0.id == id }
     unfilteredResults.removeAll { $0.id == id }
+    if clearSelected, selectedPlace?.id == String(id) {
+      closeDetail()
+    }
     if let cache = offlineCache, let origin = api.baseURL {
       Task { await cache.removePublicMarker(id: id, origin: origin) }
     }
@@ -389,6 +438,10 @@ final class PlaceStore {
 
   func retryDetail() {
     if let id = selectedPlace.flatMap({ Int64($0.id) }) { loadDetail(id) }
+  }
+
+  func retryViewport() {
+    if let viewport { viewportChanged(viewport, debounce: false) }
   }
 
   /// Retry safe reads after a network grant/reconnection without moving the camera.

@@ -63,16 +63,40 @@ struct AccountRequest: Sendable {
 
 protocol AccountServing: Sendable {
   var baseURL: URL? { get }
+  var tracksPersistentSession: Bool { get }
   func send(_ request: AccountRequest) async throws -> Data
   func clearSession()
   func recordSessionOwner(_ publicId: String)
   func persistedSessionOwner() -> String?
+  func persistedSessionOwnerState() -> PersistedOwnerState
+  func localSessionState(for owner: String) -> LocalSessionState
+  func hasValidLocalSession(for owner: String) -> Bool
+  func canServeOfflinePrivateData(for owner: String) -> Bool
 }
 
 extension AccountServing {
+  var tracksPersistentSession: Bool { false }
   func clearSession() {}
   func recordSessionOwner(_ publicId: String) {}
   func persistedSessionOwner() -> String? { nil }
+  func persistedSessionOwnerState() -> PersistedOwnerState {
+    if let owner = persistedSessionOwner(), !owner.isEmpty {
+      return .valid(owner)
+    }
+    return .expired
+  }
+  func localSessionState(for owner: String) -> LocalSessionState {
+    guard hasValidLocalSession(for: owner) else { return .expired }
+    return .valid(offlinePrivateAllowed: canServeOfflinePrivateData(for: owner))
+  }
+  func hasValidLocalSession(for owner: String) -> Bool {
+    guard tracksPersistentSession else { return true }
+    return persistedSessionOwner() == owner
+  }
+  func canServeOfflinePrivateData(for owner: String) -> Bool {
+    guard tracksPersistentSession else { return true }
+    return persistedSessionOwner() == owner
+  }
 }
 
 /// Only this session carries account cookies. Cookies live in an isolated ephemeral
@@ -83,9 +107,14 @@ struct AccountAPI: AccountServing {
   private let cookieVault: SessionCookieVault?
   private let cookieStorage: HTTPCookieStorage?
 
-  init(baseURL: URL? = (try? AppConfiguration.bundled())?.apiBaseURL, session: URLSession? = nil) {
+  init(
+    baseURL: URL? = (try? AppConfiguration.bundled())?.apiBaseURL,
+    session: URLSession? = nil,
+    cookieVault injectedVault: SessionCookieVault? = nil,
+    restoreFromVault: Bool? = nil
+  ) {
     self.baseURL = baseURL
-    cookieVault = session == nil ? baseURL.map { SessionCookieVault(origin: $0) } : nil
+    cookieVault = injectedVault ?? (session == nil ? baseURL.map { SessionCookieVault(origin: $0) } : nil)
     let configuration = URLSessionConfiguration.ephemeral
     let ephemeralStorage = configuration.httpCookieStorage
     configuration.httpCookieStorage = ephemeralStorage
@@ -98,21 +127,47 @@ struct AccountAPI: AccountServing {
     // so an offline login cannot hold its nondismissable sheet through two waits.
     configuration.waitsForConnectivity = false
     configuration.timeoutIntervalForResource = 60
-    if session == nil, let ephemeralStorage { cookieVault?.restore(into: ephemeralStorage) }
-    self.cookieStorage = session == nil ? ephemeralStorage : session?.configuration.httpCookieStorage
+    let targetStorage = session == nil ? ephemeralStorage : session?.configuration.httpCookieStorage
+    if restoreFromVault ?? (session == nil), let targetStorage {
+      _ = cookieVault?.restore(into: targetStorage)
+    }
+    self.cookieStorage = targetStorage
     self.session = session ?? URLSession(configuration: configuration)
   }
+
+  var tracksPersistentSession: Bool { cookieVault != nil }
 
   func clearSession() {
     cookieVault?.clear(from: cookieStorage)
   }
 
   func recordSessionOwner(_ publicId: String) {
-    cookieVault?.saveOwner(publicId)
+    cookieVault?.saveOwner(publicId, matching: cookieStorage)
+  }
+
+  func persistedSessionOwnerState() -> PersistedOwnerState {
+    guard let cookieVault else { return .expired }
+    return cookieVault.persistedOwnerState(matching: cookieStorage)
   }
 
   func persistedSessionOwner() -> String? {
-    cookieVault?.loadOwner(matching: cookieStorage)
+    if case .valid(let owner) = persistedSessionOwnerState() {
+      return owner
+    }
+    return nil
+  }
+
+  func localSessionState(for owner: String) -> LocalSessionState {
+    guard let cookieVault else { return .valid(offlinePrivateAllowed: true) }
+    return cookieVault.warmSessionState(matching: cookieStorage, owner: owner)
+  }
+
+  func hasValidLocalSession(for owner: String) -> Bool {
+    localSessionState(for: owner).isValid
+  }
+
+  func canServeOfflinePrivateData(for owner: String) -> Bool {
+    localSessionState(for: owner).allowsOfflinePrivateData
   }
 
   func send(_ input: AccountRequest) async throws -> Data {
@@ -137,12 +192,65 @@ struct AccountAPI: AccountServing {
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
     request.setValue(AppLanguage.current().rawValue, forHTTPHeaderField: "X-App-Language")
+    // Disable automatic URLSession cookie mutation so unvalidated in-flight Set-Cookie headers
+    // can never pollute live storage or concurrent Keychain snapshots before envelope validation.
+    request.httpShouldHandleCookies = false
+    let requiresRestoredSession = ![
+      "api/login", "api/register", "api/auth/email-code", "api/auth/reset-password",
+    ].contains(input.path)
+    if let requestURL = request.url, let storage = cookieStorage {
+      let outbound: [HTTPCookie]
+      if let cookieVault {
+        outbound = try cookieVault.outboundCookies(
+          from: storage, for: requestURL, requireRestored: requiresRestoredSession)
+      } else {
+        outbound = storage.cookies(for: requestURL) ?? []
+      }
+      for (header, value) in HTTPCookie.requestHeaderFields(with: outbound) {
+        request.setValue(value, forHTTPHeaderField: header)
+      }
+    }
     let (data, response) = try await session.data(for: request)
     guard let response = response as? HTTPURLResponse else { throw AccountFailure(status: 0) }
-    if response.value(forHTTPHeaderField: "Set-Cookie") != nil,
+    let isAuthExchange = ["api/login", "api/register"].contains(input.path)
+    let isHTTP2xx = (200..<300).contains(response.statusCode)
+    let isAcceptedCookieResponse =
+      isHTTP2xx && (!isAuthExchange || Self.isSuccessfulAuthEnvelope(data))
+    let hasSetCookie = response.value(forHTTPHeaderField: "Set-Cookie") != nil
+    if (hasSetCookie || (isAuthExchange && isAcceptedCookieResponse)),
       let storage = cookieStorage
     {
-      try cookieVault?.save(from: storage)
+      let responseCookies =
+        hasSetCookie
+        ? Self.parsedSetCookies(from: response, fallbackURL: request.url ?? baseURL)
+        : []
+      if isAcceptedCookieResponse {
+        // Only a verified successful authentication envelope (HTTP 2xx + code == 0 + non-empty user)
+        // may establish a new session-cookie binding, and it ALWAYS replaces any prior session
+        // even when Set-Cookie is missing or contains only non-session cookies.
+        let detectedSession: SessionCookieIdentification? =
+          isAuthExchange
+          ? Self.identifySessionCookie(from: responseCookies)
+          : nil
+        if let cookieVault {
+          try cookieVault.applyAcceptedCookies(
+            responseCookies, into: storage, sessionCookie: detectedSession,
+            replacingSession: isAuthExchange)
+        } else {
+          if isAuthExchange {
+            for cookie in storage.cookies ?? [] {
+              storage.deleteCookie(cookie)
+            }
+          }
+          for cookie in responseCookies {
+            storage.setCookie(cookie)
+          }
+        }
+      } else {
+        // Rejected auth or non-2xx responses must never install or extend cookies; only apply
+        // exact (name, domain, path) revocations.
+        cookieVault?.applyRevocationsOnly(from: responseCookies, into: storage)
+      }
     }
     guard (200..<300).contains(response.statusCode) else {
       let decoded = try? JSONDecoder().decode(ServiceErrorBody.self, from: data)
@@ -154,6 +262,45 @@ struct AccountAPI: AccountServing {
         retryAfterSeconds: headerRetry ?? decoded?.data?.retryAfterSeconds)
     }
     return data
+  }
+
+  private static func isSuccessfulAuthEnvelope(_ data: Data) -> Bool {
+    guard let envelope = try? JSONDecoder().decode(AccountEnvelope.self, from: data),
+      envelope.code == 0, let user = envelope.data, !user.publicId.isEmpty
+    else { return false }
+    return true
+  }
+
+  /// Unambiguously identifies the backend session cookie from `api/login` / `api/register`:
+  /// - Prefers exact `LYCORIS_SESSION`.
+  /// - Accepts a single persistent HttpOnly cookie for custom `SESSION_COOKIE_NAME` deployments.
+  /// - Marks multiple non-default persistent HttpOnly cookies as `.liveOnly` instead of guessing.
+  static func identifySessionCookie(
+    from setCookies: [HTTPCookie], now: Date = Date()
+  ) -> SessionCookieIdentification? {
+    let persistentHttpOnly = setCookies.filter { cookie in
+      cookie.isHTTPOnly && !cookie.isSessionOnly && (cookie.expiresDate ?? .distantPast) > now
+    }
+    guard !persistentHttpOnly.isEmpty else { return nil }
+    if persistentHttpOnly.contains(where: { $0.name == SessionCookieVault.defaultSessionCookieName })
+    {
+      return .known(SessionCookieVault.defaultSessionCookieName)
+    }
+    let uniqueNames = Set(persistentHttpOnly.map(\.name))
+    if uniqueNames.count == 1, let soleName = uniqueNames.first {
+      return .known(soleName)
+    }
+    return .liveOnly(uniqueNames)
+  }
+
+  private static func parsedSetCookies(
+    from response: HTTPURLResponse, fallbackURL: URL
+  ) -> [HTTPCookie] {
+    var headers: [String: String] = [:]
+    for (k, v) in response.allHeaderFields {
+      if let key = k as? String, let value = v as? String { headers[key] = value }
+    }
+    return HTTPCookie.cookies(withResponseHeaderFields: headers, for: response.url ?? fallbackURL)
   }
 }
 

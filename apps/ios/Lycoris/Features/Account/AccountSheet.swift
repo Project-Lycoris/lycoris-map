@@ -386,6 +386,7 @@ struct AccountPlacesView: View {
       } else {
         await store.loadLibrary()
       }
+      contributions?.refreshDrafts()
     }
   }
 

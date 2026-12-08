@@ -53,6 +53,10 @@ final class ContributionStore {
       invalidate(force: true)
       return
     }
+    guard account.revalidateActiveSession(), owner == account.user?.publicId else {
+      invalidate(force: true)
+      return
+    }
     guard boundEpoch != account.epoch else {
       resume()
       return
@@ -103,6 +107,12 @@ final class ContributionStore {
     guard let account, let owner = account.user?.publicId,
       let origin = account.baseURL?.absoluteString, boundEpoch == account.epoch
     else { throw AccountFailure(status: 401) }
+    guard account.revalidateActiveSession(), owner == account.user?.publicId,
+      boundEpoch == account.epoch
+    else {
+      invalidate(force: true)
+      throw CancellationError()
+    }
     guard !isWorking else { throw ContributionFailure.accountBusy }
     stop()
     if let current = draft {
@@ -117,9 +127,7 @@ final class ContributionStore {
     var value = ContributionDraft(
       owner: owner, origin: origin, point: point, language: "zh")
     value.fields = Self.normalized(value.fields)
-    try journal.save(value)
-    draft = value
-    refreshDrafts()
+    try checkpoint(value)
     message = nil
   }
 
@@ -128,6 +136,8 @@ final class ContributionStore {
     guard let account, let owner = account.user?.publicId, let token = boundEpoch,
       let origin = account.baseURL?.absoluteString
     else { throw AccountFailure(status: 401) }
+    guard account.revalidateActiveSession(), owner == account.user?.publicId, token == boundEpoch
+    else { throw CancellationError() }
     guard !isWorking else { throw ContributionFailure.accountBusy }
     // Reopening the same point resumes its edits and upload receipts. An
     // unrelated draft must never substitute for the requested point.
@@ -147,12 +157,15 @@ final class ContributionStore {
     draft = nil
     photoPreview = nil
     let generation = self.generation
+    let startSuspension = account.currentPrivateViewGeneration
     let data = try await account.contributionRequest(
       AccountRequest(path: "api/markers/\(id)", query: ["lang": "zh"]), owner: owner,
       token: token, waitForAccount: true)
     let marker = try JSONDecoder().decode(Marker.self, from: data)
     guard generation == self.generation, draft == nil, token == boundEpoch,
-      owner == account.user?.publicId
+      owner == account.user?.publicId,
+      account.currentPrivateViewGeneration == startSuspension,
+      account.revalidateActiveSession()
     else { throw CancellationError() }
     guard marker.id == id, let point = marker.point else {
       throw ContributionFailure.invalidReceipt
@@ -160,15 +173,15 @@ final class ContributionStore {
     let value = ContributionDraft(
       owner: owner, origin: origin, point: point,
       language: "zh", marker: marker)
-    try journal.save(value)
-    draft = value
-    refreshDrafts()
+    try checkpoint(value)
     message = nil
   }
 
   func update(_ fields: ContributionFields) {
+    guard ensureAuthorizedDraftAccess() else { return }
     guard var value = draft, value.editable, !isWorking else { return }
     value.fields = Self.normalized(fields)
+    value.requestBody = nil
     do {
       try journal.save(value)
       draft = value
@@ -210,6 +223,7 @@ final class ContributionStore {
   }
 
   func choosePhoto(_ encoded: Data) throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard var value = draft, !isWorking, value.editable || value.photoRejected else { return }
     let old = value.photoID
     let id = UUID()
@@ -223,15 +237,17 @@ final class ContributionStore {
       journal.removePhoto(id)
       throw error
     }
+    journal.removePhoto(old)
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     draft = value
     photoPreview = encoded
     message = nil
     paused = false
-    journal.removePhoto(old)
     if value.phase == .uploading { resume() }
   }
 
   func addPhoto(_ encoded: Data) throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard var value = draft, value.editable, !isWorking else { return }
     if value.photoID == nil {
       try choosePhoto(encoded)
@@ -244,13 +260,20 @@ final class ContributionStore {
       (value.queuedPhotos ?? []) + [
         QueuedContributionPhoto(id: id, hash: saved.hash, size: saved.size)
       ]
-    do { try checkpoint(value) } catch {
+    do {
+      try checkpoint(value)
+    } catch is CancellationError {
+      // `checkpoint` already committed the draft referencing `id` to disk before suspension;
+      // keep the JPEG on disk so the recovered draft can upload it cleanly.
+      throw CancellationError()
+    } catch {
       journal.removePhoto(id)
       throw error
     }
   }
 
   func removeQueuedPhoto(_ id: UUID) throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard var value = draft, value.editable, !isWorking else { return }
     if id == value.photoID {
       if let next = value.queuedPhotos?.first {
@@ -259,21 +282,38 @@ final class ContributionStore {
         value.photoHash = next.hash
         value.photoSize = next.size
         value.upload = nil
-        try checkpoint(value)
-        journal.removePhoto(id)
-        photoPreview = try? journal.photo(value)
+        try checkpoint(value, removingPhotoID: id)
+        if ensureAuthorizedDraftAccess(), draft?.id == value.id {
+          photoPreview = try? journal.photo(value)
+        }
       } else {
         try removePhoto()
       }
     } else {
       value.queuedPhotos?.removeAll { $0.id == id }
-      try checkpoint(value)
-      journal.removePhoto(id)
+      try checkpoint(value, removingPhotoID: id)
     }
   }
 
   func refreshDrafts() {
-    guard let owner = account?.user?.publicId, let origin = account?.baseURL?.absoluteString else {
+    guard let account,
+      let owner = account.user?.publicId,
+      let origin = account.baseURL?.absoluteString
+    else {
+      drafts = []
+      hasUnreadableDrafts = false
+      return
+    }
+    if boundEpoch != account.epoch {
+      // Re-synchronize from the preserved disk journal after a transient suspension clears
+      // `boundEpoch`, so reopening or refreshing My Places recovers drafts cleanly.
+      synchronize()
+      return
+    }
+    guard account.revalidateActiveSession(),
+      owner == account.user?.publicId,
+      boundEpoch == account.epoch
+    else {
       drafts = []
       hasUnreadableDrafts = false
       return
@@ -288,9 +328,15 @@ final class ContributionStore {
   }
   func openDraft(_ id: UUID) throws {
     guard !isWorking else { throw ContributionFailure.accountBusy }
-    guard let owner = account?.user?.publicId,
-      let origin = account?.baseURL?.absoluteString
+    guard let account, let owner = account.user?.publicId,
+      let origin = account.baseURL?.absoluteString
     else { throw AccountFailure(status: 401) }
+    guard account.revalidateActiveSession(), owner == account.user?.publicId,
+      boundEpoch == account.epoch
+    else {
+      invalidate(force: true)
+      throw CancellationError()
+    }
     let values = try journal.list(owner: owner, origin: origin)
     guard var value = values.first(where: { $0.id == id }) else {
       refreshDrafts()
@@ -306,9 +352,13 @@ final class ContributionStore {
     message = nil
     paused = false
     resume()
+    guard boundEpoch == account.epoch, draft?.id == value.id else {
+      throw CancellationError()
+    }
   }
   func modifiedAt(_ id: UUID) -> Date? { journal.modifiedAt(id) }
   func deleteDraft(_ id: UUID) throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard !isWorking, let value = drafts.first(where: { $0.id == id }) else { return }
     if draft?.id == id {
       try discard()
@@ -318,6 +368,7 @@ final class ContributionStore {
     }
   }
   func leaveDraft() throws {
+    guard ensureAuthorizedDraftAccess() else { return }
     guard !isWorking else { return }
     if let draft { try journal.save(draft) }
     stop()
@@ -327,13 +378,16 @@ final class ContributionStore {
   }
 
   func move(to point: GeoPoint) throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard var value = draft, value.original == nil, value.editable, !isWorking else { return }
     value.point = point
+    value.requestBody = nil
     try checkpoint(value)
   }
 
   func selectLocation(_ point: GeoPoint, for draftID: UUID?) throws {
     if let draftID {
+      guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
       guard let draft, draft.id == draftID, draft.original == nil,
         draft.editable, !isWorking
       else { throw ContributionFailure.accountBusy }
@@ -344,6 +398,7 @@ final class ContributionStore {
   }
 
   func removePhoto() throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard var value = draft, value.editable, !isWorking else { return }
     let old = value.photoID
     value.photoID = nil
@@ -352,12 +407,14 @@ final class ContributionStore {
     value.upload = nil
     value.photoRejected = false
     try journal.save(value)
+    journal.removePhoto(old)
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     draft = value
     photoPreview = nil
-    journal.removePhoto(old)
   }
 
   func submit() {
+    guard ensureAuthorizedDraftAccess() else { return }
     guard let draft, draft.editable, draft.canSubmit else { return }
     paused = false
     attempts = 0
@@ -365,6 +422,7 @@ final class ContributionStore {
   }
 
   func retry() {
+    guard ensureAuthorizedDraftAccess() else { return }
     paused = false
     attempts = 0
     resume()
@@ -372,14 +430,27 @@ final class ContributionStore {
 
   /// The caller must explain the duplicate-proposal risk before this explicit action.
   func resendEdit() throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard var value = draft, value.phase == .uncertainEdit else { return }
+    let prior = value
     value.phase = .draft
-    try journal.save(value)
-    draft = value
+    value.requestBody = nil
+    do {
+      try checkpoint(value)
+    } catch is CancellationError {
+      if draft?.id == value.id { draft = nil }
+      try? journal.save(prior)
+      throw CancellationError()
+    }
     submit()
+    guard boundEpoch == account?.epoch, draft?.id == value.id else {
+      try? journal.save(prior)
+      throw CancellationError()
+    }
   }
 
   func discard() throws {
+    guard ensureAuthorizedDraftAccess() else { return }
     stop()
     if let draft { try journal.remove(draft) }
     draft = nil
@@ -396,10 +467,25 @@ final class ContributionStore {
   }
 
   func resume() {
+    guard ensureAuthorizedDraftAccess() else { return }
     guard let draft, [.creating, .uploading].contains(draft.phase),
       !draft.photoRejected, !paused
     else { return }
     start()
+  }
+
+  private func ensureAuthorizedDraftAccess() -> Bool {
+    guard let account,
+      account.user != nil,
+      boundEpoch == account.epoch,
+      account.revalidateActiveSession(),
+      boundEpoch == account.epoch,
+      account.user != nil
+    else {
+      invalidate(force: true)
+      return false
+    }
+    return true
   }
 
   private func invalidate(force: Bool = false) {
@@ -485,10 +571,28 @@ final class ContributionStore {
     else { throw CancellationError() }
   }
 
-  private func checkpoint(_ value: ContributionDraft) throws {
+  private func checkpoint(
+    _ value: ContributionDraft,
+    removingPhotoID oldPhotoID: UUID? = nil
+  ) throws {
     try journal.save(value)
+    if let oldPhotoID {
+      journal.removePhoto(oldPhotoID)
+    }
+    // Clear any stale in-memory `.editing` draft BEFORE authorization checks may trigger
+    // `invalidate()` -> `stop()`, so `stop()` can never overwrite this confirmed receipt
+    // on disk with `.uncertainEdit`.
+    if draft?.id == value.id && draft?.phase == .editing && value.phase != .editing {
+      draft = nil
+    }
+    guard ensureAuthorizedDraftAccess() else {
+      throw CancellationError()
+    }
     draft = value
     refreshDrafts()
+    guard boundEpoch == account?.epoch, draft?.id == value.id else {
+      throw CancellationError()
+    }
   }
 
   private func run(_ token: UUID) async throws {
@@ -506,12 +610,26 @@ final class ContributionStore {
             method: editing ? "PATCH" : "POST", body: value.requestBody,
             query: ["lang": value.fields.language]), token: token,
           beforeSend: {
+            guard self.ensureAuthorizedDraftAccess() else { throw CancellationError() }
+            var priorDraft = value
+            if priorDraft.phase == .draft {
+              priorDraft.requestBody = nil
+            }
             if editing {
               value.phase = .editing
-              try self.checkpoint(value)
             } else if value.phase != .creating {
               value.phase = .creating
+            } else {
+              return
+            }
+            do {
               try self.checkpoint(value)
+            } catch is CancellationError {
+              // The network request has NOT been sent yet: roll disk back to the prior `.draft`
+              // so recovery never forces a duplicate-proposal warning for an unsent edit.
+              if self.draft?.id == value.id { self.draft = nil }
+              try? self.journal.save(priorDraft)
+              throw CancellationError()
             }
           })
         createAttemptWasInitial = false
@@ -524,8 +642,12 @@ final class ContributionStore {
         }
         value.markerID = marker.id
       }
-      value.phase = value.photoID == nil ? .complete : .uploading
-      try checkpoint(value)
+      if value.photoID == nil {
+        value.phase = .complete
+      } else {
+        value.phase = .uploading
+        try checkpoint(value)
+      }
     }
     while value.phase == .uploading {
       let path = "api/markers/\(value.markerID!)/image-uploads"
@@ -581,18 +703,28 @@ final class ContributionStore {
         value.photoSize = next.size
         value.upload = nil
         value.uploadedPhotoCount = (value.uploadedPhotoCount ?? 0) + 1
-        try checkpoint(value)
-        journal.removePhoto(completedID)
+        try checkpoint(value, removingPhotoID: completedID)
       } else {
         value.phase = .complete
-        try checkpoint(value)
       }
     }
     if value.phase == .complete {
-      account?.reloadLibrary()
+      if draft?.id == value.id && draft?.phase == .editing {
+        draft = nil
+      }
+      // Remove the completed draft and its final uploaded photo BEFORE authorization checks
+      // may throw `CancellationError`, so suspension never strands an unreachable JPEG on disk.
       try journal.remove(value)
-      refreshDrafts()
+      guard ensureAuthorizedDraftAccess() else {
+        throw CancellationError()
+      }
+      draft = value
       photoPreview = nil
+      refreshDrafts()
+      guard boundEpoch == account?.epoch, draft?.id == value.id else {
+        throw CancellationError()
+      }
+      account?.reloadLibrary()
     }
   }
 
@@ -604,13 +736,13 @@ final class ContributionStore {
       value.phase =
         status.map { (400..<500).contains($0) && $0 != 408 } == true ? .draft : .uncertainEdit
       if value.phase == .draft { value.requestBody = nil }
-      draft = value
-      try? checkpoint(value)
-      message =
-        value.phase == .draft
-        ? (error as? AccountFailure)?.message
-        : String(
-          appLocalized: "The edit could not be confirmed. It may already be awaiting review.")
+      if (try? checkpoint(value)) != nil {
+        message =
+          value.phase == .draft
+          ? (error as? AccountFailure)?.message
+          : String(
+            appLocalized: "The edit could not be confirmed. It may already be awaiting review.")
+      }
       return false
     }
     if value.phase == .creating, createAttemptWasInitial,
@@ -620,9 +752,8 @@ final class ContributionStore {
       value.phase = .draft
       value.requestBody = nil
       if (try? checkpoint(value)) != nil {
-        draft = value
+        message = (error as? AccountFailure)?.message
       }
-      message = (error as? AccountFailure)?.message
       return false
     }
     if error as? ContributionFailure == .accountBusy {
@@ -636,9 +767,10 @@ final class ContributionStore {
       || (value.phase == .uploading && [400, 413, 415].contains(status ?? 0))
     {
       value.photoRejected = true
-      try? checkpoint(value)
-      message = String(
-        appLocalized: "Please choose the photo again. Your place submission is saved.")
+      if (try? checkpoint(value)) != nil {
+        message = String(
+          appLocalized: "Please choose the photo again. Your place submission is saved.")
+      }
       return false
     }
     let transient = (error is URLError) || status == 0 || status == 408 || (status ?? 0) >= 500

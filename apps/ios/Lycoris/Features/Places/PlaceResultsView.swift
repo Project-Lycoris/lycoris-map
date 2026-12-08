@@ -32,7 +32,7 @@ struct PlaceResultsView: View {
             PlaceRow(place: place) { onSelect(place) }
           }
         }
-        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 24))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24))
         .padding(.horizontal, 3)
       }
     }
@@ -65,7 +65,9 @@ struct PlaceLoadStatus: View {
         }
       case .failed(let error):
         Text(error.message)
-        Button("Try again", action: retry).buttonStyle(.borderless)
+        if error.isRetryable {
+          Button("Try again", action: retry).buttonStyle(.borderless)
+        }
       case .loaded where empty: Text("No places found.")
       default: EmptyView()
       }

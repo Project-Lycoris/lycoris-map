@@ -25,22 +25,57 @@ final class AccountStore {
   /// Non-nil when `bookmarks` currently displays read-only offline cache for a persisted
   /// session cookie whose live `/api/me` verification failed due to a network outage.
   private(set) var offlineCachedOwner: String?
+  /// Non-nil when `selectedMarker` was opened from read-only offline favorites before `/api/me` succeeded.
+  private(set) var selectedOfflineOwner: String?
+  /// Preserves the last non-401 identity-check failure so callers (e.g. private deep links)
+  /// can distinguish transient network/server outages from confirmed unauthenticated guests.
+  private(set) var lastRestoreFailure: PlaceFailure?
   private(set) var avatar: Data?
   private(set) var selectedMarker: Marker?
   private(set) var selectedPhoto: Data?
   private(set) var photoFailed = false
   private(set) var detailState: PlaceStore.LoadState = .idle
+  /// Remembers an offline cache owner whose in-memory rows were temporarily withheld during a
+  /// transient Keychain outage so a subsequent confirmed `.expired` (or owner switch) still
+  /// triggers `expire()` and wipes that owner's private disk snapshot.
+  @ObservationIgnored private var suspendedOfflineOwner: String?
+  @ObservationIgnored private var hasSuspendedOfflineSession = false
+  /// Observable generation bumped on every suspension or private-data invalidation so SwiftUI
+  /// views (e.g. open Share / Navigate sheets on `MapScreen`) dismiss immediately on suspension.
+  private(set) var privateViewGeneration: UInt64 = 0
+  var currentPrivateViewGeneration: UInt64 { privateViewGeneration }
   private var libraryGeneration = UUID()
   private var detailGeneration = UUID()
   private var identityGeneration = UUID()
   private var networkGeneration = 0
   private var bookmarkOverrides: [Int64: Bool] = [:]
+  private var evictionClock: UInt64 = 0
+  private var evictedMarkers: [Int64: UInt64] = [:]
+
+  func markerEvictionVersion(for id: Int64) -> UInt64 {
+    evictedMarkers[id] ?? 0
+  }
+
+  private func recordMarkerEviction(_ id: Int64) {
+    evictionClock += 1
+    evictedMarkers[id] = evictionClock
+  }
   private var bookmarkRevision = UUID()
   private var bookmarkWritePending = false
   private var hasLoadedBookmarks = false
   private var bookmarkTask: Task<Void, Never>?
   @ObservationIgnored private var accountWaiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
   @ObservationIgnored private var cacheOpsTask: Task<Void, Never>?
+  @ObservationIgnored private var cacheOpsVersion: UInt64 = 0
+
+  /// Waits for all pending private-cache writes and evictions enqueued before this call to finish.
+  func flushPendingCacheOperations() async {
+    while let task = cacheOpsTask {
+      let version = cacheOpsVersion
+      await task.value
+      if cacheOpsVersion == version { break }
+    }
+  }
   private var libraryTask: Task<Void, Never>?
   private var detailTask: Task<Void, Never>?
   @ObservationIgnored var onPrivateDataInvalidated: (() -> Void)?
@@ -54,10 +89,13 @@ final class AccountStore {
     guard language != value else { return }
     language = value
     if user != nil {
+      guard revalidateActiveSession() else { return }
       message = nil
+      bookmarkTask?.cancel()
+      bookmarkRevision = UUID()
       reloadLibrary()
       if let selectedMarker { select(selectedMarker) }
-    } else if let owner = offlineCachedOwner {
+    } else if offlineCachedOwner != nil, let owner = revalidateOfflineOwner() {
       // Keep current bookmarks displayed until the async cache read finishes to avoid an empty-state flash,
       // and cancel/version the task so rapid language switches never publish out of order.
       libraryTask?.cancel()
@@ -104,6 +142,7 @@ final class AccountStore {
   func restore() async {
     guard !isBusy, !isChecking else { return }
     isChecking = true
+    lastRestoreFailure = nil
     let token = epoch
     let generation = identityGeneration
     let network = networkGeneration
@@ -114,6 +153,7 @@ final class AccountStore {
     do {
       let value = try await api.user()
       guard token == epoch, generation == identityGeneration else { return }
+      lastRestoreFailure = nil
       accept(value)
       message = nil
       reloadLibrary()
@@ -126,21 +166,194 @@ final class AccountStore {
         return
       }
       if (error as? AccountFailure)?.status == 401 {
+        lastRestoreFailure = nil
         expire()
       } else {
         let failureText = failureMessage(error)
         message = failureText
-        if user == nil, let owner = api.persistedSessionOwner(), !owner.isEmpty {
-          libraryTask?.cancel()
-          let libGen = UUID()
-          libraryGeneration = libGen
-          await loadOfflineFavorites(
-            owner: owner, token: token, generation: generation,
-            targetLanguage: language, expectedLibraryGeneration: libGen,
-            errorMessage: failureText)
+        lastRestoreFailure = Self.mapRestoreFailure(error)
+        if user == nil {
+          let knownOfflineOwner = offlineCachedOwner ?? selectedOfflineOwner ?? suspendedOfflineOwner
+          let hadOfflineState = knownOfflineOwner != nil || hasSuspendedOfflineSession
+          switch api.persistedSessionOwnerState() {
+          case .valid(let owner) where !owner.isEmpty:
+            if let existingOwner = knownOfflineOwner, existingOwner != owner {
+              expire()
+              hasVerifiedIdentity = false
+            }
+            libraryTask?.cancel()
+            let libGen = UUID()
+            libraryGeneration = libGen
+            await loadOfflineFavorites(
+              owner: owner, token: epoch, generation: identityGeneration,
+              targetLanguage: language, expectedLibraryGeneration: libGen,
+              errorMessage: failureText)
+          case .valid, .expired:
+            if hadOfflineState {
+              // The persisted cookie expired locally while offline (including after a transient
+              // Keychain outage); immediately revoke read-only cache and wipe private disk data.
+              expire()
+              hasVerifiedIdentity = false
+            } else if let cache = offlineCache {
+              // Cold-start offline launch after cookie expired while terminated: wipe any leftover
+              // private disk snapshots and persist a clear watermark without touching `.liveOnly`
+              // online session cookies in Keychain.
+              enqueueCacheOp {
+                await cache.clearPrivateData()
+              }
+            }
+          case .temporarilyUnavailable:
+            // Transient Keychain read failure: withhold in-memory private rows, close open detail,
+            // and cancel pending loads/mutations without wiping credentials or disk cache.
+            suspendPrivateView()
+          }
+        } else {
+          if revalidateActiveSession(), !libraryLoading, !hasLoadedBookmarks, bookmarks.isEmpty {
+            reloadLibrary()
+          }
         }
       }
     }
+  }
+
+  /// Thread-safe synchronous check for private disk-cache operations on the cache actor.
+  nonisolated func offlinePrivateAuthorizer(for owner: String) -> @Sendable () -> Bool {
+    let service = api
+    return { service.canServeOfflinePrivateData(for: owner) }
+  }
+
+  /// Thread-safe synchronous check that the persisted cookie still proves `owner`.
+  nonisolated func persistedOwnerAuthorizer(for owner: String) -> @Sendable () -> Bool {
+    let service = api
+    return { service.persistedSessionOwner() == owner }
+  }
+
+  /// Returns `true` only when offline private data (favorites/private links) may be served:
+  /// requires an unambiguous, locally unexpired session cookie (never an ambiguous cookie jar).
+  func canServeOfflinePrivateSession() -> Bool {
+    if let owner = user?.publicId {
+      return authorizeLibraryOfflineFallback(for: owner)
+    }
+    return revalidateOfflineOwner() != nil
+  }
+
+  /// Temporarily withholds in-memory private rows, invalidates in-flight row/library/bookmark
+  /// updates, and closes any open private detail during a transient Keychain read outage WITHOUT
+  /// wiping credentials, live cookies, or on-device private disk caches. Remembers any offline
+  /// owner so a subsequent confirmed `.expired` or owner switch still wipes private disk data.
+  private func suspendPrivateView(offlineOwner: String? = nil) {
+    let activeOfflineOwner = offlineCachedOwner ?? selectedOfflineOwner ?? offlineOwner
+    if let activeOfflineOwner {
+      suspendedOfflineOwner = activeOfflineOwner
+    }
+    if user == nil {
+      hasSuspendedOfflineSession = true
+    }
+    let hadOfflineView = activeOfflineOwner != nil
+    privateViewGeneration += 1
+    libraryTask?.cancel()
+    libraryGeneration = UUID()
+    libraryLoading = false
+    bookmarkStatusLoading = false
+    bookmarkTask?.cancel()
+    bookmarkRevision = UUID()
+    closeDetail()
+    bookmarks = []
+    created = []
+    submissions = []
+    avatar = nil
+    bookmarkOverrides.removeAll()
+    hasLoadedBookmarks = false
+    offlineCachedOwner = nil
+    if hadOfflineView {
+      onOfflineFavoritesInvalidated?()
+    }
+    onPrivateDataInvalidated?()
+  }
+
+  /// Evaluates in one atomic check whether signed-in `owner` may read offline private cache.
+  /// On genuine local expiry, expires the session; on transient Keychain unavailability,
+  /// withholds in-memory private rows and closes open detail without wiping credentials.
+  private func authorizeLibraryOfflineFallback(for owner: String) -> Bool {
+    switch api.localSessionState(for: owner) {
+    case .valid(let offlinePrivateAllowed):
+      return offlinePrivateAllowed
+    case .expired:
+      expire()
+      return false
+    case .temporarilyUnavailable:
+      suspendPrivateView()
+      return false
+    }
+  }
+
+  /// Revalidates that an unexpired local session cookie backs either the live signed-in user
+  /// or the read-only offline cache. Immediately expires and wipes private state if genuinely
+  /// expired; on transient Keychain unavailability, withholds in-memory private rows and closes
+  /// open detail without wiping credentials so recovery succeeds on retry.
+  @discardableResult
+  func revalidateActiveSession() -> Bool {
+    if let owner = user?.publicId {
+      switch api.localSessionState(for: owner) {
+      case .valid:
+        return true
+      case .expired:
+        expire()
+        return false
+      case .temporarilyUnavailable:
+        suspendPrivateView()
+        return false
+      }
+    }
+    return revalidateOfflineOwner() != nil
+  }
+
+  /// Revalidates that an unexpired persisted session cookie still backs the offline cache.
+  /// If the local cookie has genuinely expired or belongs to another owner, immediately wipes
+  /// read-only favorites, offline selections, and private disk snapshots. On transient Keychain
+  /// unavailability, withholds in-memory offline rows and closes open detail without wiping credentials.
+  @discardableResult
+  func revalidateOfflineOwner() -> String? {
+    guard user == nil else { return nil }
+    let knownOfflineOwner = offlineCachedOwner ?? selectedOfflineOwner ?? suspendedOfflineOwner
+    let hadOfflineState = knownOfflineOwner != nil || hasSuspendedOfflineSession
+    switch api.persistedSessionOwnerState() {
+    case .valid(let persisted) where !persisted.isEmpty:
+      if let current = knownOfflineOwner, current != persisted {
+        let verifiedBefore = hasVerifiedIdentity
+        expire()
+        hasVerifiedIdentity = verifiedBefore
+        return nil
+      }
+      return persisted
+    case .valid, .expired:
+      if hadOfflineState {
+        let verifiedBefore = hasVerifiedIdentity
+        expire()
+        hasVerifiedIdentity = verifiedBefore
+      }
+      return nil
+    case .temporarilyUnavailable:
+      suspendPrivateView()
+      return nil
+    }
+  }
+
+  /// Selects a read-only offline favorite inside `AccountStore` (never the public `PlaceStore`)
+  /// so logout, 401 expiry, local cookie expiration, or account switch always closes it.
+  @discardableResult
+  func selectOfflineFavorite(_ marker: Marker, owner: String, token: UUID) -> Bool {
+    guard user == nil,
+      epoch == token,
+      let validOwner = revalidateOfflineOwner(),
+      validOwner == owner
+    else { return false }
+    closeDetail()
+    offlineCachedOwner = validOwner
+    selectedMarker = marker
+    selectedOfflineOwner = validOwner
+    detailState = .failed(.network)
+    return true
   }
 
   private func loadOfflineFavorites(
@@ -152,25 +365,66 @@ final class AccountStore {
     errorMessage: String? = nil
   ) async {
     guard let cache = offlineCache, let origin = api.baseURL else { return }
-    await cacheOpsTask?.value
+    // Remember the validated owner immediately before any suspension point so a transient
+    // Keychain outage or concurrent cancellation mid-read never loses the owner on later switch/expiry.
+    if offlineCachedOwner == nil {
+      suspendedOfflineOwner = owner
+    }
+    await flushPendingCacheOperations()
+    let ownerCheck = persistedOwnerAuthorizer(for: owner)
     var target = targetLanguage
     while true {
-      let cached = await cache.loadFavorites(origin: origin, owner: owner, language: target)
       guard !Task.isCancelled,
         token == epoch,
         generation == identityGeneration,
         expectedLibraryGeneration == libraryGeneration,
         user == nil
       else { return }
-      if target != language {
-        // Language switched mid-read (e.g. during cold-start offline restore); retry for current language.
-        target = language
-        continue
+      switch api.persistedSessionOwnerState() {
+      case .valid(let preOwner) where preOwner == owner:
+        break
+      case .valid, .expired:
+        let verifiedBefore = hasVerifiedIdentity
+        expire()
+        hasVerifiedIdentity = verifiedBefore
+        return
+      case .temporarilyUnavailable:
+        suspendPrivateView(offlineOwner: owner)
+        return
       }
-      offlineCachedOwner = owner
-      bookmarks = cached ?? []
-      if let errorMessage { libraryMessage = errorMessage }
-      return
+      let cached = await cache.loadFavorites(
+        origin: origin, owner: owner, language: target, isAuthorized: ownerCheck)
+      guard !Task.isCancelled,
+        token == epoch,
+        generation == identityGeneration,
+        expectedLibraryGeneration == libraryGeneration,
+        user == nil
+      else { return }
+      // Re-verify cookie proof right after async cache I/O AND before any language-switch retry
+      // so an expiry during the read immediately clears state without starting a second read,
+      // while a transient Keychain outage withholds in-memory rows without wiping credentials.
+      switch api.persistedSessionOwnerState() {
+      case .valid(let validOwner) where validOwner == owner:
+        if target != language {
+          // Language switched mid-read (e.g. during cold-start offline restore); retry for current language.
+          target = language
+          continue
+        }
+        offlineCachedOwner = validOwner
+        suspendedOfflineOwner = nil
+        hasSuspendedOfflineSession = false
+        bookmarks = cached ?? []
+        if let errorMessage { libraryMessage = errorMessage }
+        return
+      case .valid, .expired:
+        let verifiedBefore = hasVerifiedIdentity
+        expire()
+        hasVerifiedIdentity = verifiedBefore
+        return
+      case .temporarilyUnavailable:
+        suspendPrivateView(offlineOwner: owner)
+        return
+      }
     }
   }
 
@@ -187,11 +441,14 @@ final class AccountStore {
     isBusy = true
     invalidatePrivateData()
     user = nil
+    hasVerifiedIdentity = false
+    lastRestoreFailure = nil
     message = nil
     defer {
       isBusy = false
       hasChecked = true
     }
+    var expectedAuthenticatedPublicId: String?
     do {
       var fields = [
         "username": username.trimmingCharacters(in: .whitespacesAndNewlines), "password": password,
@@ -200,15 +457,33 @@ final class AccountStore {
         fields["email"] = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         fields["verificationCode"] = verificationCode
       }
-      _ = try await api.user(.json(register ? "api/register" : "api/login", fields: fields))
-      // Verify the cookie, rather than trusting only the login response body.
+      let authenticated = try await api.user(
+        .json(register ? "api/register" : "api/login", fields: fields))
+      expectedAuthenticatedPublicId = authenticated.publicId
+      // Verify the cookie establishes the exact identity returned by the login/register envelope.
       let current = try await api.user()
+      guard current.publicId == authenticated.publicId else {
+        // Do NOT reconcile into the mismatched account; wipe any session cookies and fail closed.
+        lastRestoreFailure = nil
+        expire()
+        message =
+          !register
+          ? String(
+            appLocalized: "The email, username, or password is incorrect.", table: "AccountFeedback")
+          : AccountFailure(status: 401).message
+        return false
+      }
       loginLockedUntil = .distantPast
       accept(current)
       reloadLibrary()
       return true
     } catch {
-      await reconcile()
+      if expectedAuthenticatedPublicId != nil, (error as? AccountFailure)?.status == 401 {
+        lastRestoreFailure = nil
+        expire()
+      } else {
+        await reconcile(expectedPublicId: expectedAuthenticatedPublicId)
+      }
       let failure = error as? AccountFailure
       if [4005, 40021, 40022, 42931, 42932, 42933, 50321].contains(failure?.code ?? 0) {
         message = failureMessage(error)
@@ -384,13 +659,16 @@ final class AccountStore {
   }
 
   func toggleBookmark(_ id: Int64, marker: Marker? = nil) async {
-    guard id > 0, !isBusy, let owner = user?.publicId else { return }
+    guard id > 0, !isBusy, let owner = user?.publicId, revalidateActiveSession() else { return }
     let token = epoch
+    let startSuspension = privateViewGeneration
+    let startEvictionVersion = markerEvictionVersion(for: id)
     let saved = isBookmarked(id)
     let previousOverride = bookmarkOverrides[id]
-    let previousBookmarks = bookmarks
+    let removedMarker = saved ? bookmarks.first(where: { $0.id == id }) : nil
     bookmarkTask?.cancel()
-    bookmarkRevision = UUID()
+    let writeRevision = UUID()
+    bookmarkRevision = writeRevision
     bookmarkWritePending = true
     bookmarkOverrides[id] = !saved
     if saved {
@@ -410,40 +688,98 @@ final class AccountStore {
       _ = try await api.send(
         AccountRequest(path: "api/markers/\(id)/favorite", method: saved ? "DELETE" : "POST"))
       guard owner == user?.publicId, token == epoch else { return }
+      if saved {
+        // Confirmed unfavorite: evict across ALL language offline favorite snapshots (not only
+        // the current language refreshed below) so offline relaunch in another language cannot
+        // resurrect or reopen the removed favorite.
+        recordMarkerEviction(id)
+        if let cache = offlineCache, let origin = api.baseURL {
+          let authorizer = offlinePrivateAuthorizer(for: owner)
+          enqueueCacheOp {
+            await cache.removeFavorite(
+              id: id, origin: origin, owner: owner, isAuthorized: authorizer)
+          }
+        }
+      }
+      if privateViewGeneration != startSuspension || !revalidateActiveSession() {
+        // Private view was suspended or expired while this mutation was in flight; keep rows withheld.
+        bookmarkOverrides.removeValue(forKey: id)
+        bookmarks.removeAll { $0.id == id }
+        return
+      }
       // Keep the acknowledged state while refreshing only favorites. Unrelated
       // created-place and avatar requests must not hold the bookmark button busy.
       let revision = UUID()
       bookmarkRevision = revision
-      bookmarkTask = Task { await refreshBookmarks(owner: owner, token: token, revision: revision) }
+      let requestLanguage = language
+      bookmarkTask = Task {
+        await refreshBookmarks(
+          owner: owner, token: token, revision: revision, requestLanguage: requestLanguage)
+      }
     } catch {
       guard matches(owner, token) else { return }
-      bookmarkRevision = UUID()
-      bookmarkOverrides[id] = previousOverride
-      bookmarks = previousBookmarks
       handle(error, owner: owner)
+      guard matches(owner, token) else { return }
+      let sessionStillValid = revalidateActiveSession()
+      let suspended = privateViewGeneration != startSuspension || !sessionStillValid
+      let revisionChanged = bookmarkRevision != writeRevision
+      let wasEvicted = markerEvictionVersion(for: id) != startEvictionVersion
+      if suspended || wasEvicted {
+        bookmarkOverrides.removeValue(forKey: id)
+        bookmarks.removeAll { $0.id == id }
+      } else {
+        bookmarkOverrides[id] = previousOverride
+        if saved, let removedMarker, !bookmarks.contains(where: { $0.id == id }) {
+          bookmarks.append(removedMarker)
+        } else if !saved {
+          bookmarks.removeAll { $0.id == id }
+        }
+      }
+      bookmarkRevision = UUID()
+      if !suspended && revisionChanged && !wasEvicted && user?.publicId == owner {
+        reloadLibrary()
+      }
     }
   }
 
-  private func refreshBookmarks(owner: String, token: UUID, revision: UUID) async {
+  private func refreshBookmarks(
+    owner: String, token: UUID, revision: UUID, requestLanguage: String
+  ) async {
+    let startClock = evictionClock
     do {
-      let values = try await api.places("api/markers/me/favorites/details", language: language)
-      guard matches(owner, token), !Task.isCancelled else { return }
-      acceptBookmarks(values, revision: revision)
-      persistFavorites(values, owner: owner, token: token, language: language)
+      let values = try await api.places(
+        "api/markers/me/favorites/details", language: requestLanguage)
+      guard matches(owner, token), revision == bookmarkRevision, language == requestLanguage,
+        !Task.isCancelled, revalidateActiveSession()
+      else { return }
+      let filtered = values.filter { (evictedMarkers[$0.id] ?? 0) <= startClock }
+      if acceptBookmarks(filtered, revision: revision) {
+        persistFavorites(filtered, owner: owner, token: token, language: requestLanguage)
+      }
     } catch {
-      guard matches(owner, token), revision == bookmarkRevision, !Task.isCancelled else { return }
+      guard matches(owner, token), revision == bookmarkRevision, language == requestLanguage,
+        !Task.isCancelled
+      else { return }
       // A failed refresh does not undo a successful write.
-      if (error as? AccountFailure)?.status == 401 { handle(error, owner: owner) }
-      libraryMessage = failureMessage(error)
+      if (error as? AccountFailure)?.status == 401 {
+        handle(error, owner: owner)
+      } else {
+        guard revalidateActiveSession(), matches(owner, token), revision == bookmarkRevision else {
+          return
+        }
+        libraryMessage = failureMessage(error)
+      }
     }
   }
 
-  private func acceptBookmarks(_ values: [Marker], revision: UUID) {
-    guard revision == bookmarkRevision, !bookmarkWritePending else { return }
+  @discardableResult
+  private func acceptBookmarks(_ values: [Marker], revision: UUID) -> Bool {
+    guard revision == bookmarkRevision, !bookmarkWritePending else { return false }
     bookmarks = values
     bookmarkOverrides.removeAll()
     hasLoadedBookmarks = true
     libraryMessage = nil
+    return true
   }
 
   func reloadLibrary() {
@@ -462,8 +798,12 @@ final class AccountStore {
 
   private func readLibrary(generation: UUID) async {
     guard let owner = user?.publicId, generation == libraryGeneration else { return }
+    guard revalidateActiveSession(), matches(owner, epoch), generation == libraryGeneration else {
+      return
+    }
     let token = epoch
     let revision = bookmarkRevision
+    let requestLanguage = language
     libraryLoading = true
     bookmarkStatusLoading = !hasLoadedBookmarks
     libraryMessage = nil
@@ -475,17 +815,28 @@ final class AccountStore {
       }
     }
     do {
-      let values = try await api.places("api/markers/me/favorites/details", language: language)
-      guard matches(owner, token), generation == libraryGeneration else { return }
-      acceptBookmarks(values, revision: revision)
-      persistFavorites(values, owner: owner, token: token, language: language)
+      let favoritesStartClock = evictionClock
+      let values = try await api.places(
+        "api/markers/me/favorites/details", language: requestLanguage)
+      guard matches(owner, token), generation == libraryGeneration, language == requestLanguage,
+        revalidateActiveSession()
+      else { return }
+      let filtered = values.filter { (evictedMarkers[$0.id] ?? 0) <= favoritesStartClock }
+      if acceptBookmarks(filtered, revision: revision) {
+        persistFavorites(filtered, owner: owner, token: token, language: requestLanguage)
+      }
       bookmarkStatusLoading = false
-      let own = try await api.places("api/markers/me/created", language: language)
-      guard matches(owner, token), generation == libraryGeneration else { return }
-      created = own
+      let createdStartClock = evictionClock
+      let own = try await api.places("api/markers/me/created", language: requestLanguage)
+      guard matches(owner, token), generation == libraryGeneration, language == requestLanguage,
+        revalidateActiveSession()
+      else { return }
+      created = own.filter { (evictedMarkers[$0.id] ?? 0) <= createdStartClock }
       do {
-        let fetched = try await api.submissions(language: language)
-        guard matches(owner, token), generation == libraryGeneration else { return }
+        let fetched = try await api.submissions(language: requestLanguage)
+        guard matches(owner, token), generation == libraryGeneration, language == requestLanguage,
+          revalidateActiveSession()
+        else { return }
         if let fetched {
           submissionsSupported = true
           submissions = fetched
@@ -500,17 +851,25 @@ final class AccountStore {
         if (error as? AccountFailure)?.status == 401 {
           handle(error, owner: owner)
         } else {
+          guard revalidateActiveSession(), matches(owner, token), generation == libraryGeneration
+          else { return }
           submissionsMessage = failureMessage(error)
         }
       }
       if user?.avatarUrl != nil {
         do {
           let bytes = try await api.send(AccountRequest(path: "api/me/avatar"))
-          guard matches(owner, token), generation == libraryGeneration else { return }
+          guard matches(owner, token), generation == libraryGeneration, revalidateActiveSession()
+          else { return }
           avatar = bytes
         } catch {
           guard matches(owner, token), generation == libraryGeneration else { return }
-          if (error as? AccountFailure)?.status == 401 { handle(error, owner: owner) }
+          if (error as? AccountFailure)?.status == 401 {
+            handle(error, owner: owner)
+          } else {
+            guard revalidateActiveSession(), matches(owner, token), generation == libraryGeneration
+            else { return }
+          }
           // An unavailable avatar falls back to initials without hiding the library.
           avatar = nil
         }
@@ -522,22 +881,67 @@ final class AccountStore {
         return
       }
       handle(error, owner: owner)
-      if (error as? AccountFailure)?.status != 401, bookmarks.isEmpty,
-        let cache = offlineCache, let origin = api.baseURL
-      {
-        await cacheOpsTask?.value
-        let cached = await cache.loadFavorites(origin: origin, owner: owner, language: language)
-        if let cached, !cached.isEmpty, matches(owner, token), generation == libraryGeneration {
-          acceptBookmarks(cached, revision: revision)
+      guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
+        return
+      }
+      if (error as? AccountFailure)?.status != 401 {
+        let canFallback = authorizeLibraryOfflineFallback(for: owner)
+        guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
+          return
+        }
+        if canFallback, bookmarks.isEmpty,
+          let cache = offlineCache, let origin = api.baseURL
+        {
+          let targetLanguage = language
+          await flushPendingCacheOperations()
+          guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
+            return
+          }
+          let authorizedBeforeRead = authorizeLibraryOfflineFallback(for: owner)
+          guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
+            return
+          }
+          if authorizedBeforeRead, language == targetLanguage {
+            let cached = await cache.loadFavorites(
+              origin: origin, owner: owner, language: targetLanguage,
+              isAuthorized: offlinePrivateAuthorizer(for: owner))
+            guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
+              return
+            }
+            let authorizedAfterRead = authorizeLibraryOfflineFallback(for: owner)
+            guard matches(owner, token), generation == libraryGeneration, !Task.isCancelled else {
+              return
+            }
+            if authorizedAfterRead, let cached, !cached.isEmpty, language == targetLanguage {
+              acceptBookmarks(cached, revision: revision)
+            }
+          }
+        }
+        if matches(owner, token), generation == libraryGeneration {
+          libraryMessage = failureMessage(error)
         }
       }
-      libraryMessage = failureMessage(error)
     }
+  }
+
+  @discardableResult
+  func selectResolvedAuthenticated(
+    _ marker: Marker,
+    owner: String,
+    token: UUID,
+    expectedEvictionVersion: UInt64
+  ) -> Bool {
+    guard matches(owner, token),
+      markerEvictionVersion(for: marker.id) == expectedEvictionVersion,
+      revalidateActiveSession()
+    else { return false }
+    select(marker)
+    return true
   }
 
   func select(_ marker: Marker) {
     closeDetail()
-    guard let owner = user?.publicId else { return }
+    guard let owner = user?.publicId, revalidateActiveSession() else { return }
     let token = epoch
     let generation = detailGeneration
     selectedMarker = marker
@@ -550,30 +954,51 @@ final class AccountStore {
         guard current.id == marker.id, current.point != nil else {
           throw PlaceFailure.invalidResponse
         }
-        guard matches(owner, token), generation == detailGeneration else { return }
+        guard matches(owner, token), generation == detailGeneration, revalidateActiveSession() else {
+          return
+        }
         selectedMarker = current
         detailState = .loaded
         if let url = PlacePresentation.imageURL(current.markImage, baseURL: api.baseURL) {
           do {
             let bytes = try await api.send(AccountRequest(path: String(url.path.dropFirst())))
-            guard matches(owner, token), generation == detailGeneration else { return }
+            guard matches(owner, token), generation == detailGeneration, revalidateActiveSession()
+            else { return }
             selectedPhoto = bytes
           } catch {
             guard matches(owner, token), generation == detailGeneration else { return }
             handle(error, owner: owner)
+            guard matches(owner, token), generation == detailGeneration, revalidateActiveSession()
+            else { return }
             photoFailed = true
           }
         }
       } catch {
         guard matches(owner, token), generation == detailGeneration else { return }
         handle(error, owner: owner)
+        guard matches(owner, token), generation == detailGeneration else { return }
+        let stillAuthorized = revalidateActiveSession()
         if (error as? AccountFailure)?.status == 404 {
+          recordMarkerEviction(marker.id)
           libraryTask?.cancel()
           libraryGeneration = UUID()
+          bookmarkTask?.cancel()
+          bookmarkRevision = UUID()
+          bookmarkOverrides.removeValue(forKey: marker.id)
           bookmarks.removeAll { $0.id == marker.id }
           created.removeAll { $0.id == marker.id }
-          reloadLibrary()
+          if let cache = offlineCache, let origin = api.baseURL {
+            let authorizer = offlinePrivateAuthorizer(for: owner)
+            enqueueCacheOp {
+              await cache.removeFavorite(
+                id: marker.id, origin: origin, owner: owner, isAuthorized: authorizer)
+            }
+          }
+          if stillAuthorized {
+            reloadLibrary()
+          }
         }
+        guard stillAuthorized, matches(owner, token), generation == detailGeneration else { return }
         if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
         let failure: PlaceFailure
         if let known = error as? PlaceFailure {
@@ -592,9 +1017,45 @@ final class AccountStore {
     }
   }
 
+  /// Evicts a marker denied with an authenticated 404 from this owner's in-memory library
+  /// and all-language offline favorite snapshots so it cannot be reopened offline later.
+  /// Pass the pre-request `expectedPrivateViewGeneration` so a late 404 arriving after
+  /// `suspendPrivateView()` evicts the marker without reloading rows into a suspended view.
+  func removeUnavailableMarker(
+    _ id: Int64,
+    owner: String,
+    token: UUID,
+    expectedPrivateViewGeneration: UInt64? = nil
+  ) async {
+    guard matches(owner, token) else { return }
+    let startSuspension = expectedPrivateViewGeneration ?? privateViewGeneration
+    recordMarkerEviction(id)
+    libraryTask?.cancel()
+    libraryGeneration = UUID()
+    bookmarkTask?.cancel()
+    bookmarkRevision = UUID()
+    bookmarkOverrides.removeValue(forKey: id)
+    bookmarks.removeAll { $0.id == id }
+    created.removeAll { $0.id == id }
+    if selectedMarker?.id == id { closeDetail() }
+    if let cache = offlineCache, let origin = api.baseURL {
+      let authorizer = offlinePrivateAuthorizer(for: owner)
+      enqueueCacheOp {
+        await cache.removeFavorite(
+          id: id, origin: origin, owner: owner, isAuthorized: authorizer)
+      }
+      await flushPendingCacheOperations()
+    }
+    guard matches(owner, token), privateViewGeneration == startSuspension,
+      revalidateActiveSession()
+    else { return }
+    reloadLibrary()
+  }
+
   func deleteMarker(_ id: Int64) async -> Bool {
     guard id > 0, !isBusy, let owner = user?.publicId else { return false }
     let token = epoch
+    let startSuspension = privateViewGeneration
     isBusy = true
     identityGeneration = UUID()
     message = nil
@@ -603,24 +1064,35 @@ final class AccountStore {
       try await verifyOwner(owner, token: token)
       _ = try await api.send(AccountRequest(path: "api/markers/\(id)", method: "DELETE"))
       guard matches(owner, token) else { return false }
+      recordMarkerEviction(id)
+      bookmarkTask?.cancel()
+      bookmarkRevision = UUID()
       bookmarks.removeAll { $0.id == id }
       created.removeAll { $0.id == id }
       submissions.removeAll { $0.markerId == id }
       bookmarkOverrides.removeValue(forKey: id)
       if selectedMarker?.id == id { closeDetail() }
       if let cache = offlineCache, let origin = api.baseURL {
+        let authorizer = offlinePrivateAuthorizer(for: owner)
         enqueueCacheOp {
           await cache.removePublicMarker(id: id, origin: origin)
-          await cache.removeFavorite(id: id, origin: origin, owner: owner)
+          await cache.removeFavorite(
+            id: id, origin: origin, owner: owner, isAuthorized: authorizer)
         }
       }
       onMarkerDeleted?(id)
-      reloadLibrary()
+      if privateViewGeneration == startSuspension && revalidateActiveSession() {
+        reloadLibrary()
+      }
       return true
     } catch {
       guard matches(owner, token) else { return false }
       handle(error, owner: owner)
-      if (error as? AccountFailure)?.status == 409 { await reconcile() }
+      if (error as? AccountFailure)?.status == 409 {
+        await reconcile()
+      } else if matches(owner, token) {
+        _ = revalidateActiveSession()
+      }
       return false
     }
   }
@@ -629,6 +1101,9 @@ final class AccountStore {
     guard let owner = user?.publicId, let marker = selectedMarker,
       let allowedPath = allowedPhotoPath(for: url, marker: marker)
     else { throw AccountFailure(status: 404) }
+    guard revalidateActiveSession(), matches(owner, epoch), selectedMarker?.id == marker.id else {
+      throw CancellationError()
+    }
     if let cached = selectedPhoto,
       let primary = PlacePresentation.imageURL(marker.markImage, baseURL: baseURL),
       primary.path == allowedPath
@@ -639,11 +1114,18 @@ final class AccountStore {
     let generation = detailGeneration
     do {
       let bytes = try await api.send(AccountRequest(path: String(allowedPath.dropFirst())))
-      guard matches(owner, token), generation == detailGeneration else { throw CancellationError() }
+      guard matches(owner, token), generation == detailGeneration, revalidateActiveSession()
+      else { throw CancellationError() }
       return bytes
     } catch {
-      if matches(owner, token), (error as? AccountFailure)?.status == 401 {
+      guard matches(owner, token), generation == detailGeneration else {
+        throw CancellationError()
+      }
+      if (error as? AccountFailure)?.status == 401 {
         handle(error, owner: owner)
+        throw CancellationError()
+      } else if !revalidateActiveSession() {
+        throw CancellationError()
       }
       throw error
     }
@@ -663,6 +1145,7 @@ final class AccountStore {
     detailTask?.cancel()
     detailGeneration = UUID()
     selectedMarker = nil
+    selectedOfflineOwner = nil
     selectedPhoto = nil
     photoFailed = false
     detailState = .idle
@@ -683,7 +1166,9 @@ final class AccountStore {
       }
       try Task.checkCancellation()
     }
-    guard matches(owner, token) else { throw CancellationError() }
+    guard matches(owner, token), revalidateActiveSession(), matches(owner, token) else {
+      throw CancellationError()
+    }
     guard !isBusy, !isChecking else { throw ContributionFailure.accountBusy }
     isBusy = true
     identityGeneration = UUID()
@@ -694,10 +1179,18 @@ final class AccountStore {
       try beforeSend()
       let data = try await api.send(request)
       try Task.checkCancellation()
-      guard matches(owner, token) else { throw CancellationError() }
+      guard matches(owner, token), revalidateActiveSession(), matches(owner, token) else {
+        throw CancellationError()
+      }
       return data
     } catch {
-      if matches(owner, token), (error as? AccountFailure)?.status == 401 { expire() }
+      if matches(owner, token) {
+        if (error as? AccountFailure)?.status == 401 {
+          expire()
+        } else {
+          _ = revalidateActiveSession()
+        }
+      }
       throw error
     }
   }
@@ -750,7 +1243,11 @@ final class AccountStore {
     } catch {
       guard matches(owner, token) else { return false }
       handle(error, owner: owner)
-      if (error as? AccountFailure)?.status == 409 { await reconcile() }
+      if (error as? AccountFailure)?.status == 409 {
+        await reconcile()
+      } else if matches(owner, token) {
+        _ = revalidateActiveSession()
+      }
       return false
     }
   }
@@ -767,24 +1264,38 @@ final class AccountStore {
     user = current
   }
 
-  @discardableResult private func reconcile() async -> Bool {
+  @discardableResult private func reconcile(expectedPublicId: String? = nil) async -> Bool {
     do {
-      accept(try await api.user())
+      let current = try await api.user()
+      if let expectedPublicId, current.publicId != expectedPublicId {
+        lastRestoreFailure = nil
+        expire()
+        return false
+      }
+      accept(current)
       reloadLibrary()
       return true
     } catch {
       if (error as? AccountFailure)?.status == 401 {
+        lastRestoreFailure = nil
         expire()
         return true
       } else {
+        hasVerifiedIdentity = false
+        lastRestoreFailure = Self.mapRestoreFailure(error)
         message = failureMessage(error)
+        if user != nil {
+          _ = revalidateActiveSession()
+        }
         return false
       }
     }
   }
 
   private func accept(_ value: AccountUser) {
-    let previousOwner = user?.publicId ?? offlineCachedOwner
+    let previousOwner = user?.publicId ?? offlineCachedOwner ?? suspendedOfflineOwner
+    let offlineSelectionToUpgrade =
+      selectedOfflineOwner == value.publicId ? selectedMarker : nil
     if let previousOwner, previousOwner != value.publicId {
       // Switching between two accounts (or recovering online under a different owner than
       // the offline cache) wipes all private disk caches immediately.
@@ -796,8 +1307,14 @@ final class AccountStore {
     }
     user = value
     offlineCachedOwner = nil
+    suspendedOfflineOwner = nil
+    hasSuspendedOfflineSession = false
+    lastRestoreFailure = nil
     hasVerifiedIdentity = true
     api.recordSessionOwner(value.publicId)
+    if let offlineSelectionToUpgrade {
+      select(offlineSelectionToUpgrade)
+    }
   }
 
   private func matches(_ owner: String, _ token: UUID) -> Bool {
@@ -811,16 +1328,18 @@ final class AccountStore {
   }
 
   private func invalidatePrivateData(preservingOwnerOnDisk ownerToPreserve: String? = nil) {
-    if ownerToPreserve == nil && offlineCachedOwner != nil {
+    if ownerToPreserve == nil && (offlineCachedOwner != nil || selectedOfflineOwner != nil) {
       onOfflineFavoritesInvalidated?()
     }
     onPrivateDataInvalidated?()
     epoch = UUID()
     identityGeneration = UUID()
+    privateViewGeneration += 1
     libraryTask?.cancel()
     bookmarkTask?.cancel()
     bookmarkRevision = UUID()
     bookmarkOverrides.removeAll()
+    evictedMarkers.removeAll()
     hasLoadedBookmarks = false
     bookmarkStatusLoading = false
     libraryGeneration = UUID()
@@ -828,6 +1347,9 @@ final class AccountStore {
     libraryMessage = nil
     submissionsMessage = nil
     offlineCachedOwner = nil
+    selectedOfflineOwner = nil
+    suspendedOfflineOwner = nil
+    hasSuspendedOfflineSession = false
     bookmarks = []
     created = []
     submissions = []
@@ -847,18 +1369,26 @@ final class AccountStore {
   }
 
   private func persistFavorites(_ values: [Marker], owner: String, token: UUID, language: String) {
-    guard let cache = offlineCache, let origin = api.baseURL else { return }
+    guard let cache = offlineCache, let origin = api.baseURL,
+      api.canServeOfflinePrivateData(for: owner)
+    else { return }
+    let authorizer = offlinePrivateAuthorizer(for: owner)
     enqueueCacheOp { [weak self] in
       let generation = await cache.currentPrivateGeneration()
-      let stillValid = await MainActor.run { self?.matches(owner, token) ?? false }
+      let stillValid = await MainActor.run {
+        guard let self else { return false }
+        return self.matches(owner, token) && self.api.canServeOfflinePrivateData(for: owner)
+      }
       guard stillValid else { return }
       await cache.saveFavorites(
-        values, origin: origin, owner: owner, language: language, generation: generation)
+        values, origin: origin, owner: owner, language: language, generation: generation,
+        isAuthorized: authorizer)
     }
   }
 
   private func enqueueCacheOp(_ operation: @escaping @Sendable () async -> Void) {
     let previous = cacheOpsTask
+    cacheOpsVersion += 1
     cacheOpsTask = Task {
       await previous?.value
       await operation()
@@ -869,6 +1399,16 @@ final class AccountStore {
     guard user?.publicId == owner else { return }
     if (error as? AccountFailure)?.status == 401 { expire() }
     message = failureMessage(error)
+  }
+
+  private static func mapRestoreFailure(_ error: Error) -> PlaceFailure {
+    if let urlError = error as? URLError {
+      return urlError.code == .timedOut ? .timeout : .network
+    }
+    if let accountFailure = error as? AccountFailure {
+      return .http(accountFailure.status)
+    }
+    return .requestFailed
   }
 
   private func failureMessage(_ error: Error) -> String {
