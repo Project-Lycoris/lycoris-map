@@ -3070,8 +3070,10 @@ struct Release120Tests {
     #expect(!FileManager.default.fileExists(atPath: journal.photoURL(queuedID).path))
     failAfterReads.withLock { $0 = nil }
 
-    // R27 P2 #3: Confirmed PATCH receipt whose post-save checkpoint hits Keychain outage MUST NOT
-    // let invalidate()->stop() overwrite `.uploading` on disk with `.uncertainEdit`!
+    // R28 P2 #2: Mid-beforeSend Keychain outage MUST roll an unsent edit back to `.draft`
+    // (with `requestBody == nil`) and NEVER send `PATCH` or recover as `.uncertainEdit`!
+    // Exercise both checkpoint failure points: (a) before `draft = .editing` (read #1 passes, #2 fails)
+    // and (b) inside `refreshDrafts()` after `draft = .editing` (reads #1 & #2 pass, #3 fails).
     contribution.refreshDrafts()
     try contribution.openDraft(savedDraftID)
     var editedFields = try #require(contribution.draft?.fields)
@@ -3080,6 +3082,36 @@ struct Release120Tests {
     let updatedMarker = makeMarker(
       id: 1038, title: "Updated Private R27 Title", isPublic: false, reviewStatus: "PENDING")
     let updatedMarkerData = try JSONEncoder().encode(updatedMarker)
+    for allowedBeforeSendReads in [1, 2] {
+      let patchAttempts = Mutex<Int>(0)
+      R17SwitchAndTransientProtocol.configure(
+        host: host, mode: .validMeA, favoritesData: favPayload, detailData: updatedMarkerData,
+        onMeSuccess: {
+          failAfterReads.withLock { $0 = allowedBeforeSendReads }
+        },
+        onPatchAttempt: {
+          patchAttempts.withLock { $0 += 1 }
+        })
+      contribution.submit()
+      for _ in 0..<200 where contribution.isWorking || contribution.draft != nil {
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      failAfterReads.withLock { $0 = nil }
+      #expect(patchAttempts.withLock { $0 } == 0)
+      let afterCancelDrafts = try journal.list(owner: "owner-A", origin: origin.absoluteString)
+      let rolledBack = try #require(afterCancelDrafts.first(where: { $0.id == savedDraftID }))
+      #expect(rolledBack.phase == .draft)
+      #expect(rolledBack.requestBody == nil)
+      // Recover cleanly after Keychain returns so the next sub-test reopens the same `.draft`.
+      R17SwitchAndTransientProtocol.configure(
+        host: host, mode: .validMeA, favoritesData: favPayload, detailData: updatedMarkerData)
+      contribution.refreshDrafts()
+      try contribution.openDraft(savedDraftID)
+      #expect(contribution.draft?.phase == .draft)
+    }
+
+    // R27 P2 #3: Confirmed PATCH receipt whose post-save checkpoint hits Keychain outage MUST NOT
+    // let invalidate()->stop() overwrite `.uploading` on disk with `.uncertainEdit`!
     R17SwitchAndTransientProtocol.configure(
       host: host, mode: .validMeA, favoritesData: favPayload, detailData: updatedMarkerData,
       onPatchSuccess: {
@@ -3096,6 +3128,39 @@ struct Release120Tests {
     let persistedAfterPatch = try #require(diskDrafts.first(where: { $0.id == savedDraftID }))
     #expect(persistedAfterPatch.phase == .uploading)
     #expect(persistedAfterPatch.markerID == 1038)
+
+    // R28 P2 #1: Keychain suspension right at final photo completion (`phase == .complete`) MUST
+    // still delete BOTH the draft JSON and final uploaded JPEG from disk (zero stranded files)!
+    let finalPhotoID = try #require(persistedAfterPatch.photoID)
+    let finalPhotoSize = try #require(persistedAfterPatch.photoSize)
+    #expect(FileManager.default.fileExists(atPath: journal.photoURL(finalPhotoID).path))
+    let completedReceipt = try JSONEncoder().encode(
+      UploadReceipt(
+        uploadId: UUID().uuidString, markerId: 1038, totalBytes: finalPhotoSize,
+        receivedBytes: finalPhotoSize, chunkSize: 262_144, status: "COMPLETED"))
+    let uploadInitCount = Mutex<Int>(0)
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload, detailData: updatedMarkerData,
+      uploadInitData: completedReceipt,
+      onUploadInitSuccess: {
+        uploadInitCount.withLock { $0 += 1 }
+        // Let contributionRequest post-send revalidate (#1) and receipt checkpoint (#2 + #3)
+        // pass, then fail `ensureAuthorizedDraftAccess()` inside `if value.phase == .complete` (#4).
+        failAfterReads.withLock { $0 = 3 }
+      })
+    // Reopening the `.uploading` draft triggers `resume()` automatically.
+    contribution.refreshDrafts()
+    for _ in 0..<200 where uploadInitCount.withLock({ $0 }) == 0 || contribution.isWorking || contribution.draft != nil {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    failAfterReads.withLock { $0 = nil }
+    #expect(uploadInitCount.withLock { $0 } == 1)
+    #expect(contribution.draft == nil)
+    #expect(try journal.list(owner: "owner-A", origin: origin.absoluteString).isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: journal.photoURL(finalPhotoID).path))
+    let remainingJournalFiles = try FileManager.default.contentsOfDirectory(
+      at: journalDir, includingPropertiesForKeys: nil)
+    #expect(remainingJournalFiles.isEmpty)
 
     // 2. R25 P2 #1: Secondary photo download times out AFTER another session check ALREADY expired
     // the account (so matches(owner, token) is already false!) -> MUST throw CancellationError.
@@ -3412,7 +3477,11 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     let detailGate: DeferredFetchGate?
     let photoGate: DeferredFetchGate?
     let delete409Gate: DeferredFetchGate?
+    let onMeSuccess: (@Sendable () -> Void)?
+    let onPatchAttempt: (@Sendable () -> Void)?
     let onPatchSuccess: (@Sendable () -> Void)?
+    let uploadInitData: Data?
+    let onUploadInitSuccess: (@Sendable () -> Void)?
   }
   private static let configs = Mutex<[String: Config]>([:])
 
@@ -3426,13 +3495,19 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     detailGate: DeferredFetchGate? = nil,
     photoGate: DeferredFetchGate? = nil,
     delete409Gate: DeferredFetchGate? = nil,
-    onPatchSuccess: (@Sendable () -> Void)? = nil
+    onMeSuccess: (@Sendable () -> Void)? = nil,
+    onPatchAttempt: (@Sendable () -> Void)? = nil,
+    onPatchSuccess: (@Sendable () -> Void)? = nil,
+    uploadInitData: Data? = nil,
+    onUploadInitSuccess: (@Sendable () -> Void)? = nil
   ) {
     configs.withLock {
       $0[host] = Config(
         mode: mode, favoritesData: favoritesData, favoriteGate: favoriteGate,
         marker404Gate: marker404Gate, detailData: detailData, detailGate: detailGate,
-        photoGate: photoGate, delete409Gate: delete409Gate, onPatchSuccess: onPatchSuccess)
+        photoGate: photoGate, delete409Gate: delete409Gate, onMeSuccess: onMeSuccess,
+        onPatchAttempt: onPatchAttempt, onPatchSuccess: onPatchSuccess,
+        uploadInitData: uploadInitData, onUploadInitSuccess: onUploadInitSuccess)
     }
   }
 
@@ -3520,8 +3595,20 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
       return
     }
 
+    if url.path.hasSuffix("/image-uploads"), let payload = config?.uploadInitData {
+      config?.onUploadInitSuccess?()
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+        headerFields: ["Content-Type": "application/json"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: payload)
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+
     if url.path.contains("api/markers/1038"), let payload = config?.detailData {
       if request.httpMethod == "PATCH" {
+        config?.onPatchAttempt?()
         config?.onPatchSuccess?()
       }
       let response = HTTPURLResponse(
@@ -3582,6 +3669,7 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
 
     if url.path.hasSuffix("api/me") {
       if mode == .loginBNonHttpOnlyAndMeReturnsA || cookieHeader.contains("LYCORIS_SESSION=tok-A") {
+        config?.onMeSuccess?()
         let response = HTTPURLResponse(
           url: url, statusCode: 200, httpVersion: "HTTP/1.1",
           headerFields: ["Content-Type": "application/json"])!
