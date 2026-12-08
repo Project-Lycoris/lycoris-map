@@ -95,9 +95,13 @@ struct AccountAPI: AccountServing {
   private let cookieVault: SessionCookieVault?
   private let cookieStorage: HTTPCookieStorage?
 
-  init(baseURL: URL? = (try? AppConfiguration.bundled())?.apiBaseURL, session: URLSession? = nil) {
+  init(
+    baseURL: URL? = (try? AppConfiguration.bundled())?.apiBaseURL,
+    session: URLSession? = nil,
+    cookieVault injectedVault: SessionCookieVault? = nil
+  ) {
     self.baseURL = baseURL
-    cookieVault = session == nil ? baseURL.map { SessionCookieVault(origin: $0) } : nil
+    cookieVault = injectedVault ?? (session == nil ? baseURL.map { SessionCookieVault(origin: $0) } : nil)
     let configuration = URLSessionConfiguration.ephemeral
     let ephemeralStorage = configuration.httpCookieStorage
     configuration.httpCookieStorage = ephemeralStorage
@@ -166,9 +170,10 @@ struct AccountAPI: AccountServing {
     if response.value(forHTTPHeaderField: "Set-Cookie") != nil,
       let storage = cookieStorage
     {
-      // Only a successful authentication exchange may establish a new session-cookie binding.
+      // Only a verified successful authentication envelope (HTTP 2xx + code == 0 + non-empty user)
+      // may establish a new session-cookie binding.
       let detectedSession: SessionCookieIdentification? =
-        (200..<300).contains(response.statusCode)
+        (200..<300).contains(response.statusCode) && Self.isSuccessfulAuthEnvelope(data)
         ? Self.identifySessionCookie(
           from: response, path: input.path, fallbackURL: request.url ?? baseURL)
         : nil
@@ -186,10 +191,17 @@ struct AccountAPI: AccountServing {
     return data
   }
 
+  private static func isSuccessfulAuthEnvelope(_ data: Data) -> Bool {
+    guard let envelope = try? JSONDecoder().decode(AccountEnvelope.self, from: data),
+      envelope.code == 0, let user = envelope.data, !user.publicId.isEmpty
+    else { return false }
+    return true
+  }
+
   /// Unambiguously identifies the backend session cookie from `api/login` / `api/register`:
   /// - Prefers exact `LYCORIS_SESSION`.
   /// - Accepts a single persistent HttpOnly cookie for custom `SESSION_COOKIE_NAME` deployments.
-  /// - Marks multiple non-default persistent HttpOnly cookies as `.ambiguous` instead of guessing.
+  /// - Marks multiple non-default persistent HttpOnly cookies as `.liveOnly` instead of guessing.
   static func identifySessionCookie(
     from setCookies: [HTTPCookie], now: Date = Date()
   ) -> SessionCookieIdentification? {
@@ -205,8 +217,7 @@ struct AccountAPI: AccountServing {
     if uniqueNames.count == 1, let soleName = uniqueNames.first {
       return .known(soleName)
     }
-    let earliestExpiry = persistentHttpOnly.compactMap(\.expiresDate).min() ?? .distantPast
-    return .ambiguous(earliestExpiry: earliestExpiry)
+    return .liveOnly(uniqueNames)
   }
 
   private static func identifySessionCookie(

@@ -511,21 +511,23 @@ final class AccountStore {
       }
     } catch {
       guard matches(owner, token) else { return }
+      let revisionChanged = bookmarkRevision != writeRevision
       if unavailableMarkerIDs.contains(id) {
         bookmarkOverrides.removeValue(forKey: id)
         bookmarks.removeAll { $0.id == id }
       } else {
         bookmarkOverrides[id] = previousOverride
-        if bookmarkRevision == writeRevision {
-          if saved, let removedMarker, !bookmarks.contains(where: { $0.id == id }) {
-            bookmarks.append(removedMarker)
-          } else if !saved {
-            bookmarks.removeAll { $0.id == id }
-          }
+        if saved, let removedMarker, !bookmarks.contains(where: { $0.id == id }) {
+          bookmarks.append(removedMarker)
+        } else if !saved {
+          bookmarks.removeAll { $0.id == id }
         }
       }
       bookmarkRevision = UUID()
       handle(error, owner: owner)
+      if revisionChanged && !unavailableMarkerIDs.contains(id) && user?.publicId == owner {
+        reloadLibrary()
+      }
     }
   }
 

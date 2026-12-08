@@ -476,15 +476,11 @@ struct Release120Tests {
     #expect(
       AccountAPI.identifySessionCookie(from: [authToken], now: now) == .known("auth_token"))
 
-    // 3. auth_token + analytics_session without LYCORIS_SESSION is marked .ambiguous with shortest expiry.
-    let ambiguousID = AccountAPI.identifySessionCookie(from: [authToken, analyticsSession], now: now)
-    guard case .ambiguous(let earliest) = ambiguousID else {
-      Issue.record("Expected .ambiguous, got \(String(describing: ambiguousID))")
-      return
-    }
-    #expect(abs(earliest.timeIntervalSince(authToken.expiresDate!)) < 1)
+    // 3. auth_token + analytics_session without LYCORIS_SESSION is marked .liveOnly (never offline proof!).
+    let liveOnlyID = AccountAPI.identifySessionCookie(from: [authToken, analyticsSession], now: now)
+    #expect(liveOnlyID == .liveOnly(["auth_token", "analytics_session"]))
 
-    // Verify Keychain vault behavior for .known("auth_token"), .ambiguous, AND pre-1.2.0 upgrade.
+    // Verify Keychain vault behavior for .known("auth_token"), .liveOnly, AND pre-1.2.0 upgrades.
     let vault = SessionCookieVault(origin: origin)
     defer { vault.clear() }
     let storage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
@@ -500,19 +496,23 @@ struct Release120Tests {
       !vault.hasValidWarmSession(
         matching: storage, owner: "owner-custom", now: now.addingTimeInterval(4000)))
 
-    // Ambiguous cookies: never grants offline owner proof, AND warm session expires once
-    // the shorter-lived auth_token expires even while analytics_session is still valid!
+    // R5 #3: Live-only ambiguous cookies never grant offline proof, AND if a later response
+    // shortens auth_token to 60s, warm validation immediately revokes at +90s even while
+    // analytics_session still has hours left!
     storage.setCookie(analyticsSession)
-    try vault.save(from: storage, sessionCookie: ambiguousID)
+    try vault.save(from: storage, sessionCookie: liveOnlyID)
     vault.saveOwner("owner-ambiguous")
     #expect(vault.loadOwner(matching: storage, now: now) == nil)
     #expect(vault.hasValidWarmSession(matching: storage, owner: "owner-ambiguous", now: now))
+    let shortenedAuth = try makeCookie(name: "auth_token", expiresIn: 60)
+    storage.setCookie(shortenedAuth)
+    try vault.save(from: storage, sessionCookie: nil)
     #expect(
       !vault.hasValidWarmSession(
-        matching: storage, owner: "owner-ambiguous", now: now.addingTimeInterval(4000)))
+        matching: storage, owner: "owner-ambiguous", now: now.addingTimeInterval(90)))
 
-    // Pre-1.2.0 in-place upgrade with custom auth_token (no sessionCookieNameKey in Keychain):
-    // restore() infers .known("auth_token") without destructively logging the user out.
+    // R4 #6: Pre-1.2.0 in-place upgrade with custom auth_token -> .liveOnly keeps valid online
+    // session alive without destructive logout, while never granting unverified offline proof.
     let upgradeHost = "upgrade-custom-\(UUID().uuidString).example.invalid"
     let upgradeOrigin = URL(string: "https://\(upgradeHost)")!
     let upgradeVault = SessionCookieVault(origin: upgradeOrigin)
@@ -525,17 +525,47 @@ struct Release120Tests {
       ]))
     let seedStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
     seedStorage.setCookie(upgradeCookie)
-    // Save cookies without a sessionCookie identification (simulates origin/main pre-1.2.0 vault).
     try upgradeVault.save(from: seedStorage, sessionCookie: nil)
     UserDefaults.standard.set(true, forKey: "com.lycoris.maps.session-cookies.installed")
     let restoredStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
-    upgradeVault.restore(into: restoredStorage)
-    upgradeVault.saveOwner("owner-upgraded")
+    upgradeVault.restore(into: restoredStorage, now: now)
     #expect(upgradeVault.hasValidWarmSession(matching: restoredStorage, owner: "owner-upgraded", now: now))
-    #expect(upgradeVault.loadOwner(matching: restoredStorage, now: now) == "owner-upgraded")
+    #expect(upgradeVault.loadOwner(matching: restoredStorage, now: now) == nil)
     #expect(
       !upgradeVault.hasValidWarmSession(
         matching: restoredStorage, owner: "owner-upgraded", now: now.addingTimeInterval(4000)))
+
+    // R5 #1: Pre-1.2.0 upgrade where LYCORIS_SESSION expired and analytics_session survived
+    // MUST NOT designate analytics_session as offline proof and MUST delete ownerKey!
+    let expUpgradeHost = "upgrade-exp-\(UUID().uuidString).example.invalid"
+    let expUpgradeOrigin = URL(string: "https://\(expUpgradeHost)")!
+    let expVault = SessionCookieVault(origin: expUpgradeOrigin)
+    defer { expVault.clear() }
+    let oldRealSession = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "old-real",
+        .domain: expUpgradeHost, .path: "/", .secure: "TRUE",
+        HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(300),
+      ]))
+    let oldAnalytics = try #require(
+      HTTPCookie(properties: [
+        .name: "analytics_session", .value: "long-track", .domain: expUpgradeHost,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(7200),
+      ]))
+    let expSeedStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    expSeedStorage.setCookie(oldRealSession)
+    expSeedStorage.setCookie(oldAnalytics)
+    try expVault.save(from: expSeedStorage, sessionCookie: nil)
+    expVault.saveOwner("owner-expired")
+    let expRestoredStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    // Upgrade occurs at +600s (oldRealSession expired, oldAnalytics still alive).
+    expVault.restore(into: expRestoredStorage, now: now.addingTimeInterval(600))
+    #expect(expVault.loadOwner(matching: expRestoredStorage, now: now.addingTimeInterval(600)) == nil)
+    #expect(
+      !expVault.hasValidWarmSession(
+        matching: expRestoredStorage, owner: "owner-expired", now: now.addingTimeInterval(600)))
   }
 
   // MARK: - R4 #2: Main-Actor Handoff Rejects Stale Eviction Version (Online & Offline Cache)
@@ -651,38 +681,74 @@ struct Release120Tests {
     #expect(cachedZh.first?.title == "中文车站")
   }
 
-  // MARK: - R4 #1: Failed Login Never Binds an Unrelated Cookie as Session Proof
+  // MARK: - R5 #4: Unrelated 404 Must Not Prevent Rollback of a Failed Unfavorite
 
-  @Test func failedLoginWithUnrelatedCookieDoesNotRebindSessionCookie() async throws {
-    let host = "failed-login-\(UUID().uuidString).example.invalid"
+  @Test func unrelated404DoesNotPreventRollbackOfFailedUnfavorite() async throws {
+    let origin = URL(string: "https://unrelated-404-rollback.example.test")!
+    let favA = makeMarker(id: 941, title: "Favorite A", isPublic: true, reviewStatus: "APPROVED")
+    let favB = makeMarker(id: 942, title: "Favorite B", isPublic: false, reviewStatus: "PENDING")
+    let detailGate = DeferredFetchGate()
+    let deleteFavGate = DeferredFetchGate()
+    let accountAPI = StubLinkAccountService(
+      baseURL: origin, identity: "owner-1", privateMarkers: [:],
+      favoriteList: [favA, favB], markerGate: detailGate)
+    await accountAPI.setFavoriteMutationGate(deleteFavGate)
+    let account = AccountStore(api: accountAPI, initialLanguage: "en")
+    await account.restore()
+    await account.loadLibrary()
+    #expect(account.bookmarks.map(\.id) == [941, 942])
+
+    // 1. Hold detail for B and start optimistically unfavoriting A (DELETE held).
+    account.select(favB)
+    await detailGate.waitUntilEntered()
+    let unfavoriteTask = Task { await account.toggleBookmark(941, marker: favA) }
+    await deleteFavGate.waitUntilEntered()
+
+    // 2. B returns 404 -> evicts B and bumps bookmarkRevision while A's DELETE is still pending.
+    await accountAPI.setFavoriteList([favA])
+    await detailGate.resume(with: .failure(AccountFailure(status: 404)))
+    for _ in 0..<200 where account.detailState != .failed(.unavailable) {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+
+    // 3. A's DELETE fails with HTTP 500 -> A MUST roll back into bookmarks while B stays gone!
+    await deleteFavGate.resume(with: .failure(AccountFailure(status: 500)))
+    await unfavoriteTask.value
+    #expect(account.bookmarks.contains(where: { $0.id == 941 }))
+    #expect(account.isBookmarked(941))
+    #expect(!account.bookmarks.contains(where: { $0.id == 942 }))
+  }
+
+  // MARK: - R5 #2: HTTP 200 Login Envelope Failure Never Rebinds Session Cookie End-to-End
+
+  @Test func http200NonzeroEnvelopeLoginDoesNotRebindSessionCookieToAnalytics() async throws {
+    let host = "login200fail-\(UUID().uuidString).example.invalid"
     let origin = URL(string: "https://\(host)")!
     let vault = SessionCookieVault(origin: origin)
     defer { vault.clear() }
     let now = Date()
 
-    // Pre-existing valid session with LYCORIS_SESSION.
-    let storage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [Login200EnvelopeFailProtocol.self]
+    let storage = try #require(config.httpCookieStorage)
     let realSession = try #require(
       HTTPCookie(properties: [
         .name: SessionCookieVault.defaultSessionCookieName, .value: "real-token", .domain: host,
         .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
         .expires: now.addingTimeInterval(600),
       ]))
-    let analyticsCookie = try #require(
-      HTTPCookie(properties: [
-        .name: "analytics_session", .value: "track-id", .domain: host,
-        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
-        .expires: now.addingTimeInterval(7200),
-      ]))
     storage.setCookie(realSession)
     try vault.save(from: storage, sessionCookie: .known(SessionCookieVault.defaultSessionCookieName))
     vault.saveOwner("owner-1")
 
-    // Failed login returns HTTP 401 with only analytics_session -> save passes sessionCookie: nil.
-    storage.setCookie(analyticsCookie)
-    try vault.save(from: storage, sessionCookie: nil)
+    let api = AccountAPI(baseURL: origin, session: URLSession(configuration: config), cookieVault: vault)
+    // End-to-end call through AccountAPI.user(.json("api/login", ...)):
+    // server returns HTTP 200 + {"code": 4001, "data": null} + Set-Cookie: analytics_session=...
+    await #expect(throws: AccountFailure(status: 502)) {
+      _ = try await api.user(.json("api/login", fields: ["username": "u", "password": "bad"]))
+    }
 
-    // Once realSession expires (at +1000s), analytics_session (still valid until +7200s) MUST NOT
+    // Once realSession expires at +1000s, analytics_session (valid until +7200s) MUST NOT
     // keep the session alive or return the owner offline.
     #expect(vault.loadOwner(matching: storage, now: now.addingTimeInterval(1000)) == nil)
     #expect(
@@ -907,6 +973,24 @@ struct Release120Tests {
       markImage: nil, contentLanguage: contentLanguage, isPublic: isPublic,
       reviewStatus: reviewStatus)
   }
+}
+
+private final class Login200EnvelopeFailProtocol: URLProtocol, @unchecked Sendable {
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    let url = request.url!
+    let headers = [
+      "Content-Type": "application/json",
+      "Set-Cookie": "analytics_session=track-id; HttpOnly; Secure; Path=/; Max-Age=7200",
+    ]
+    let response = HTTPURLResponse(
+      url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Data(#"{"code":4001,"data":null}"#.utf8))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
 }
 
 private struct StubMarkerService: MarkerServing {

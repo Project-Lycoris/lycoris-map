@@ -2,13 +2,16 @@ import Foundation
 import Security
 import Synchronization
 
-/// Unambiguous identification of the backend session cookie name.
-/// `.ambiguous(earliestExpiry:)` means login/register set multiple persistent HttpOnly cookies
-/// without `LYCORIS_SESSION`, so the app refuses offline private cache access and expires the
-/// warm session no later than the earliest cookie expiry.
+/// Identification of the backend session cookie(s):
+/// - `.known(name)`: exact verified session cookie name (e.g. `LYCORIS_SESSION`, or a sole
+///   persistent HttpOnly cookie observed on a verified successful login/register). May authorize
+///   both warm sessions and offline private cache reads while that exact cookie is unexpired.
+/// - `.liveOnly(names)`: multiple non-default persistent HttpOnly cookies (or upgraded non-default
+///   cookies without a fresh login). NEVER authorizes offline private cache reads; warm sessions
+///   require EVERY listed cookie name to remain present and unexpired in live storage right now.
 enum SessionCookieIdentification: Equatable, Sendable {
   case known(String)
-  case ambiguous(earliestExpiry: Date)
+  case liveOnly(Set<String>)
 }
 
 /// URLSession's cookie disk writes may lag an immediate process termination.
@@ -16,7 +19,7 @@ enum SessionCookieIdentification: Equatable, Sendable {
 struct SessionCookieVault: Sendable {
   let origin: URL
   static let defaultSessionCookieName = "LYCORIS_SESSION"
-  private static let ambiguousPrefix = "__LYCORIS_AMBIGUOUS__:"
+  private static let liveOnlyPrefix = "__LYCORIS_LIVE_ONLY__:"
   private static let service = "com.lycoris.maps.session-cookies"
   private static let installSentinelKey = "com.lycoris.maps.session-cookies.installed"
   private static let vaultLock = Mutex<Void>(())
@@ -48,7 +51,7 @@ struct SessionCookieVault: Sendable {
     ]
   }
 
-  func restore(into storage: HTTPCookieStorage) {
+  func restore(into storage: HTTPCookieStorage, now: Date = Date()) {
     Self.vaultLock.withLock { _ in
       // Legacy shared cookies live inside the app container and vanish on uninstall, so
       // their presence when the sentinel is absent proves an in-place upgrade rather than
@@ -68,7 +71,7 @@ struct SessionCookieVault: Sendable {
           return
         }
       }
-      restoreSnapshot(into: storage)
+      restoreSnapshot(into: storage, now: now)
     }
   }
 
@@ -79,25 +82,44 @@ struct SessionCookieVault: Sendable {
     }
   }
 
-  private func restoreSnapshot(into storage: HTTPCookieStorage) {
+  private func restoreSnapshot(into storage: HTTPCookieStorage, now: Date = Date()) {
     var query = key
     query[kSecReturnData as String] = true
     query[kSecMatchLimit as String] = kSecMatchLimitOne
     var value: CFTypeRef?
     let readStatus = SecItemCopyMatching(query as CFDictionary, &value)
     guard readStatus == errSecSuccess,
-      let data = value as? Data, let cookies = try? Self.decode(data)
+      let data = value as? Data,
+      let allStored = try? Self.decodeRecords(data),
+      let cookies = try? Self.decode(data, now: now)
     else { return }
     // The snapshot also records an empty jar after logout, overriding any stale cookies.
     for cookie in storage.cookies(for: cookieURL) ?? [] { storage.deleteCookie(cookie) }
     for cookie in cookies {
       storage.setCookie(cookie)
     }
-    // Migrate pre-1.2.0 upgraded Keychain snapshots that stored cookies without a cookie-name key.
-    if storedIdentification() == nil,
-      let inferred = AccountAPI.identifySessionCookie(from: cookies)
-    {
-      persistIdentification(inferred)
+    // Migrate pre-1.2.0 upgraded Keychain snapshots safely:
+    // - If `LYCORIS_SESSION` existed in the snapshot (live OR expired), bind `.known("LYCORIS_SESSION")`.
+    // - Otherwise, NEVER promote an unverified non-default cookie to offline proof; bind `.liveOnly`
+    //   for the live persistent HttpOnly names so upgraded custom-cookie online sessions survive
+    //   without ever allowing an analytics cookie to unlock offline favorites.
+    if storedIdentification() == nil, !allStored.isEmpty {
+      if allStored.contains(where: { $0.httpOnly && $0.name == Self.defaultSessionCookieName }) {
+        persistIdentification(.known(Self.defaultSessionCookieName))
+        if !Self.hasValidSessionCookie(
+          in: cookies, sessionCookieName: Self.defaultSessionCookieName, now: now)
+        {
+          SecItemDelete(ownerKey as CFDictionary)
+        }
+      } else {
+        let liveHttpOnlyNames = Set(
+          cookies.filter {
+            $0.isHTTPOnly && !$0.isSessionOnly && ($0.expiresDate ?? .distantPast) > now
+          }.map(\.name))
+        if !liveHttpOnlyNames.isEmpty {
+          persistIdentification(.liveOnly(liveHttpOnlyNames))
+        }
+      }
     }
   }
 
@@ -129,7 +151,7 @@ struct SessionCookieVault: Sendable {
         if !Self.hasValidSessionCookie(in: cookies, sessionCookieName: expectedName) {
           SecItemDelete(ownerKey as CFDictionary)
         }
-      case .ambiguous:
+      case .liveOnly:
         SecItemDelete(ownerKey as CFDictionary)
       }
     }
@@ -171,10 +193,10 @@ struct SessionCookieVault: Sendable {
     }
   }
 
-  /// Validates a live warm session:
+  /// Validates a live warm session against the live cookie jar right now:
   /// - `.known(name)`: requires that exact persistent HttpOnly cookie to be unexpired.
-  /// - `.ambiguous(earliestExpiry)`: expires no later than the shortest-lived login cookie so a
-  ///   longer-lived unrelated cookie (e.g. analytics) cannot keep a private session alive.
+  /// - `.liveOnly(names)`: requires EVERY listed cookie name to remain present and unexpired
+  ///   in live storage right now, so shortening any cookie's expiry takes effect immediately.
   func hasValidWarmSession(
     matching storage: HTTPCookieStorage?, owner: String, now: Date = Date()
   ) -> Bool {
@@ -189,10 +211,10 @@ struct SessionCookieVault: Sendable {
           return true
         }
         return storedOwner == owner
-      case .ambiguous(let earliestExpiry):
-        guard now < earliestExpiry else { return false }
-        return cookies.contains { cookie in
-          cookie.isHTTPOnly && !cookie.isSessionOnly && (cookie.expiresDate ?? .distantPast) > now
+      case .liveOnly(let names):
+        guard !names.isEmpty else { return false }
+        return names.allSatisfy { name in
+          Self.hasValidSessionCookie(in: cookies, sessionCookieName: name, now: now)
         }
       }
     }
@@ -202,10 +224,11 @@ struct SessionCookieVault: Sendable {
     switch identification {
     case .known(let name) where !name.isEmpty:
       storeKeychainString(name, for: sessionCookieNameKey)
-    case .ambiguous(let earliestExpiry):
-      storeKeychainString(
-        "\(Self.ambiguousPrefix)\(earliestExpiry.timeIntervalSince1970)",
-        for: sessionCookieNameKey)
+    case .liveOnly(let names):
+      let encoded =
+        (try? JSONEncoder().encode(names.sorted())).flatMap { String(data: $0, encoding: .utf8) }
+        ?? "[]"
+      storeKeychainString("\(Self.liveOnlyPrefix)\(encoded)", for: sessionCookieNameKey)
       SecItemDelete(ownerKey as CFDictionary)
     default:
       break
@@ -216,10 +239,12 @@ struct SessionCookieVault: Sendable {
     guard let stored = loadKeychainString(for: sessionCookieNameKey), !stored.isEmpty else {
       return nil
     }
-    if stored.hasPrefix(Self.ambiguousPrefix) {
-      let raw = String(stored.dropFirst(Self.ambiguousPrefix.count))
-      let expiry = Double(raw).map { Date(timeIntervalSince1970: $0) } ?? .distantPast
-      return .ambiguous(earliestExpiry: expiry)
+    if stored.hasPrefix(Self.liveOnlyPrefix) {
+      let raw = String(stored.dropFirst(Self.liveOnlyPrefix.count))
+      let names =
+        (raw.data(using: .utf8).flatMap { try? JSONDecoder().decode([String].self, from: $0) })
+        ?? []
+      return .liveOnly(Set(names))
     }
     return .known(stored)
   }
@@ -295,8 +320,12 @@ struct SessionCookieVault: Sendable {
       })
   }
 
+  private static func decodeRecords(_ data: Data) throws -> [StoredCookie] {
+    try JSONDecoder().decode([StoredCookie].self, from: data)
+  }
+
   static func decode(_ data: Data, now: Date = Date()) throws -> [HTTPCookie] {
-    try JSONDecoder().decode([StoredCookie].self, from: data).compactMap { record in
+    try decodeRecords(data).compactMap { record in
       guard record.expires > now else { return nil }
       var properties: [HTTPCookiePropertyKey: Any] = [
         .name: record.name, .value: record.value, .domain: record.domain,
