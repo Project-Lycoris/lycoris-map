@@ -53,6 +53,10 @@ final class ContributionStore {
       invalidate(force: true)
       return
     }
+    guard account.revalidateActiveSession(), owner == account.user?.publicId else {
+      invalidate(force: true)
+      return
+    }
     guard boundEpoch != account.epoch else {
       resume()
       return
@@ -103,6 +107,12 @@ final class ContributionStore {
     guard let account, let owner = account.user?.publicId,
       let origin = account.baseURL?.absoluteString, boundEpoch == account.epoch
     else { throw AccountFailure(status: 401) }
+    guard account.revalidateActiveSession(), owner == account.user?.publicId,
+      boundEpoch == account.epoch
+    else {
+      invalidate(force: true)
+      throw CancellationError()
+    }
     guard !isWorking else { throw ContributionFailure.accountBusy }
     stop()
     if let current = draft {
@@ -172,6 +182,7 @@ final class ContributionStore {
   }
 
   func update(_ fields: ContributionFields) {
+    guard ensureAuthorizedDraftAccess() else { return }
     guard var value = draft, value.editable, !isWorking else { return }
     value.fields = Self.normalized(fields)
     do {
@@ -215,6 +226,7 @@ final class ContributionStore {
   }
 
   func choosePhoto(_ encoded: Data) throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard var value = draft, !isWorking, value.editable || value.photoRejected else { return }
     let old = value.photoID
     let id = UUID()
@@ -237,6 +249,7 @@ final class ContributionStore {
   }
 
   func addPhoto(_ encoded: Data) throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard var value = draft, value.editable, !isWorking else { return }
     if value.photoID == nil {
       try choosePhoto(encoded)
@@ -256,6 +269,7 @@ final class ContributionStore {
   }
 
   func removeQueuedPhoto(_ id: UUID) throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard var value = draft, value.editable, !isWorking else { return }
     if id == value.photoID {
       if let next = value.queuedPhotos?.first {
@@ -278,7 +292,13 @@ final class ContributionStore {
   }
 
   func refreshDrafts() {
-    guard let owner = account?.user?.publicId, let origin = account?.baseURL?.absoluteString else {
+    guard let account,
+      let owner = account.user?.publicId,
+      let origin = account.baseURL?.absoluteString,
+      boundEpoch == account.epoch,
+      account.revalidateActiveSession(),
+      owner == account.user?.publicId
+    else {
       drafts = []
       hasUnreadableDrafts = false
       return
@@ -293,9 +313,15 @@ final class ContributionStore {
   }
   func openDraft(_ id: UUID) throws {
     guard !isWorking else { throw ContributionFailure.accountBusy }
-    guard let owner = account?.user?.publicId,
-      let origin = account?.baseURL?.absoluteString
+    guard let account, let owner = account.user?.publicId,
+      let origin = account.baseURL?.absoluteString
     else { throw AccountFailure(status: 401) }
+    guard account.revalidateActiveSession(), owner == account.user?.publicId,
+      boundEpoch == account.epoch
+    else {
+      invalidate(force: true)
+      throw CancellationError()
+    }
     let values = try journal.list(owner: owner, origin: origin)
     guard var value = values.first(where: { $0.id == id }) else {
       refreshDrafts()
@@ -314,6 +340,7 @@ final class ContributionStore {
   }
   func modifiedAt(_ id: UUID) -> Date? { journal.modifiedAt(id) }
   func deleteDraft(_ id: UUID) throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard !isWorking, let value = drafts.first(where: { $0.id == id }) else { return }
     if draft?.id == id {
       try discard()
@@ -323,6 +350,7 @@ final class ContributionStore {
     }
   }
   func leaveDraft() throws {
+    guard ensureAuthorizedDraftAccess() else { return }
     guard !isWorking else { return }
     if let draft { try journal.save(draft) }
     stop()
@@ -332,6 +360,7 @@ final class ContributionStore {
   }
 
   func move(to point: GeoPoint) throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard var value = draft, value.original == nil, value.editable, !isWorking else { return }
     value.point = point
     try checkpoint(value)
@@ -339,6 +368,7 @@ final class ContributionStore {
 
   func selectLocation(_ point: GeoPoint, for draftID: UUID?) throws {
     if let draftID {
+      guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
       guard let draft, draft.id == draftID, draft.original == nil,
         draft.editable, !isWorking
       else { throw ContributionFailure.accountBusy }
@@ -349,6 +379,7 @@ final class ContributionStore {
   }
 
   func removePhoto() throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard var value = draft, value.editable, !isWorking else { return }
     let old = value.photoID
     value.photoID = nil
@@ -363,6 +394,7 @@ final class ContributionStore {
   }
 
   func submit() {
+    guard ensureAuthorizedDraftAccess() else { return }
     guard let draft, draft.editable, draft.canSubmit else { return }
     paused = false
     attempts = 0
@@ -370,6 +402,7 @@ final class ContributionStore {
   }
 
   func retry() {
+    guard ensureAuthorizedDraftAccess() else { return }
     paused = false
     attempts = 0
     resume()
@@ -377,6 +410,7 @@ final class ContributionStore {
 
   /// The caller must explain the duplicate-proposal risk before this explicit action.
   func resendEdit() throws {
+    guard ensureAuthorizedDraftAccess() else { throw CancellationError() }
     guard var value = draft, value.phase == .uncertainEdit else { return }
     value.phase = .draft
     try journal.save(value)
@@ -385,6 +419,7 @@ final class ContributionStore {
   }
 
   func discard() throws {
+    guard ensureAuthorizedDraftAccess() else { return }
     stop()
     if let draft { try journal.remove(draft) }
     draft = nil
@@ -401,10 +436,25 @@ final class ContributionStore {
   }
 
   func resume() {
+    guard ensureAuthorizedDraftAccess() else { return }
     guard let draft, [.creating, .uploading].contains(draft.phase),
       !draft.photoRejected, !paused
     else { return }
     start()
+  }
+
+  private func ensureAuthorizedDraftAccess() -> Bool {
+    guard let account,
+      account.user != nil,
+      boundEpoch == account.epoch,
+      account.revalidateActiveSession(),
+      boundEpoch == account.epoch,
+      account.user != nil
+    else {
+      invalidate(force: true)
+      return false
+    }
+    return true
   }
 
   private func invalidate(force: Bool = false) {

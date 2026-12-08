@@ -2937,6 +2937,120 @@ struct Release120Tests {
     #expect(cachedZh == nil || cachedZh?.isEmpty == true)
   }
 
+  // MARK: - R25 P2 #1 & #2: Stale Photo Timeout After Prior Expiry & Saved Draft Suspension
+
+  @Test func stalePhotoTimeoutAfterExpiryThrowsCancellationAndSavedPrivateDraftsSuspendCleanly()
+    async throws
+  {
+    let journalDir = tempDir("r25-journal")
+    defer { try? FileManager.default.removeItem(at: journalDir) }
+    let host = "r25-p2-\(UUID().uuidString.lowercased()).example.test"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let failReads = Mutex<Bool>(false)
+    let vault = SessionCookieVault(
+      origin: origin, service: service, installSentinelKey: sentinel,
+      readKeychain: { query in
+        if failReads.withLock({ $0 }) { return (errSecInteractionNotAllowed, nil) }
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item as? Data)
+      })
+    defer {
+      failReads.withLock { $0 = false }
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+      R17SwitchAndTransientProtocol.clear(host: host)
+    }
+
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [R17SwitchAndTransientProtocol.self]
+    let storage = try #require(config.httpCookieStorage)
+    let cookieA = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "tok-A", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    try vault.applyAcceptedCookies(
+      [cookieA], into: storage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-A", matching: storage, now: now)
+
+    var privateMarker = makeMarker(
+      id: 1038, title: "Private R25 Marker", isPublic: false, reviewStatus: "PENDING")
+    privateMarker.photos = [
+      MarkerPhoto(id: 1, url: "/uploads/markers/p1.jpg", sortOrder: 0),
+      MarkerPhoto(id: 2, url: "/uploads/markers/p2.jpg", sortOrder: 1),
+    ]
+    let markerData = try JSONEncoder().encode(privateMarker)
+    let favPayload = try JSONEncoder().encode([privateMarker])
+    let api = AccountAPI(baseURL: origin, session: URLSession(configuration: config), cookieVault: vault)
+    let liveStorage = try #require(api.session.configuration.httpCookieStorage)
+    let store = AccountStore(api: api, initialLanguage: "en")
+
+    // 1. R25 P2 #2: Saved private edit draft MUST be withheld on Keychain suspension,
+    // blocked in openDraft() / synchronize() / update() during outage, and recover cleanly afterward.
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload, detailData: markerData)
+    await store.restore()
+    let contribution = ContributionStore(journal: ContributionJournal(directory: journalDir))
+    contribution.connect(store, monitorNetwork: false)
+    contribution.synchronize()
+    try await contribution.edit(1038)
+    let savedDraftID = try #require(contribution.draft?.id)
+    #expect(contribution.drafts.map(\.id) == [savedDraftID])
+
+    // Transient Keychain outage suspends private view AND hides drafts without deleting disk journal.
+    failReads.withLock { $0 = true }
+    #expect(!store.revalidateActiveSession())
+    #expect(contribution.drafts.isEmpty)
+    #expect(contribution.draft == nil)
+    #expect(throws: CancellationError.self) {
+      try contribution.openDraft(savedDraftID)
+    }
+    #expect(contribution.draft == nil)
+    contribution.synchronize()
+    #expect(contribution.drafts.isEmpty)
+
+    // Keychain recovers -> synchronize() reloads preserved journal and openDraft() works again.
+    failReads.withLock { $0 = false }
+    contribution.synchronize()
+    #expect(contribution.drafts.map(\.id) == [savedDraftID])
+    try contribution.openDraft(savedDraftID)
+    #expect(contribution.draft?.id == savedDraftID)
+
+    // 2. R25 P2 #1: Secondary photo download times out AFTER another session check ALREADY expired
+    // the account (so matches(owner, token) is already false!) -> MUST throw CancellationError.
+    let photoGate = DeferredFetchGate()
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload,
+      detailData: markerData, photoGate: photoGate)
+    store.select(privateMarker)
+    for _ in 0..<50 where store.detailState != .loaded {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let secondaryURL = origin.appendingPathComponent("uploads/markers/p2.jpg")
+    let photoTask = Task { try await store.placePhoto(secondaryURL) }
+    await photoGate.waitUntilEntered()
+
+    // Expire account BEFORE the photo request finishes timing out.
+    for cookie in liveStorage.cookies(for: origin) ?? [] {
+      liveStorage.deleteCookie(cookie)
+    }
+    #expect(!store.revalidateActiveSession())
+    #expect(store.user == nil)
+
+    await photoGate.resume(with: .failure(URLError(.timedOut)))
+    await #expect(throws: CancellationError.self) {
+      _ = try await photoTask.value
+    }
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()

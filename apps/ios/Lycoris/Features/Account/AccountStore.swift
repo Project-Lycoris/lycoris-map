@@ -268,6 +268,7 @@ final class AccountStore {
     if hadOfflineView {
       onOfflineFavoritesInvalidated?()
     }
+    onPrivateDataInvalidated?()
   }
 
   /// Evaluates in one atomic check whether signed-in `owner` may read offline private cache.
@@ -1117,13 +1118,14 @@ final class AccountStore {
       else { throw CancellationError() }
       return bytes
     } catch {
-      if matches(owner, token) {
-        if (error as? AccountFailure)?.status == 401 {
-          handle(error, owner: owner)
-          throw CancellationError()
-        } else if !revalidateActiveSession() {
-          throw CancellationError()
-        }
+      guard matches(owner, token), generation == detailGeneration else {
+        throw CancellationError()
+      }
+      if (error as? AccountFailure)?.status == 401 {
+        handle(error, owner: owner)
+        throw CancellationError()
+      } else if !revalidateActiveSession() {
+        throw CancellationError()
       }
       throw error
     }

@@ -487,6 +487,8 @@ struct MapScreen: View {
                 do {
                   try contribution.openDraft(id)
                   modal = .contribution(editID: nil)
+                } catch is CancellationError {
+                  return
                 } catch {
                   contributionError = String(appLocalized: "Could not read the saved contribution.")
                 }
@@ -608,6 +610,12 @@ struct MapScreen: View {
       }
       .onChange(of: account.privateViewGeneration) { _, _ in
         invalidatePrivatePresentations()
+        selectingLocation = false
+        locationDraftID = nil
+        pickedLocation = nil
+        chooseLocationAfterDismiss = false
+        queuedContribution = nil
+        if case .contribution = modal { dismissModalForTransition() }
         if let pending = queuedLink, pending.ownerPublicId != nil {
           queuedLink = nil
         }
