@@ -3049,6 +3049,54 @@ struct Release120Tests {
     try contribution.openDraft(savedDraftID)
     #expect(contribution.draft?.id == savedDraftID)
 
+    // R27 P2 #1: addPhoto() mid-operation suspension MUST preserve the committed JPEG on disk!
+    let journal = ContributionJournal(directory: journalDir)
+    failAfterReads.withLock { $0 = 1 }  // Entry check passes; checkpoint()'s check fails!
+    #expect(throws: CancellationError.self) {
+      try contribution.addPhoto(Data([0xFF, 0xD8, 0x03, 0xFF, 0xD9]))
+    }
+    failAfterReads.withLock { $0 = nil }
+    contribution.refreshDrafts()
+    try contribution.openDraft(savedDraftID)
+    let queuedID = try #require(contribution.draft?.queuedPhotos?.first?.id)
+    #expect(FileManager.default.fileExists(atPath: journal.photoURL(queuedID).path))
+
+    // R27 P2 #2: removeQueuedPhoto() on a non-primary photo under mid-operation suspension MUST
+    // delete the unreferenced JPEG right after committing the updated draft (zero orphaned bytes)!
+    failAfterReads.withLock { $0 = 1 }  // Entry check passes; checkpoint()'s check fails!
+    #expect(throws: CancellationError.self) {
+      try contribution.removeQueuedPhoto(queuedID)
+    }
+    #expect(!FileManager.default.fileExists(atPath: journal.photoURL(queuedID).path))
+    failAfterReads.withLock { $0 = nil }
+
+    // R27 P2 #3: Confirmed PATCH receipt whose post-save checkpoint hits Keychain outage MUST NOT
+    // let invalidate()->stop() overwrite `.uploading` on disk with `.uncertainEdit`!
+    contribution.refreshDrafts()
+    try contribution.openDraft(savedDraftID)
+    var editedFields = try #require(contribution.draft?.fields)
+    editedFields.title = "Updated Private R27 Title"
+    contribution.update(editedFields)
+    let updatedMarker = makeMarker(
+      id: 1038, title: "Updated Private R27 Title", isPublic: false, reviewStatus: "PENDING")
+    let updatedMarkerData = try JSONEncoder().encode(updatedMarker)
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload, detailData: updatedMarkerData,
+      onPatchSuccess: {
+        // Let contributionRequest's post-send revalidate pass (read #1), then fail checkpoint()'s
+        // revalidate (read #2) right after `.uploading` is written to disk!
+        failAfterReads.withLock { $0 = 1 }
+      })
+    contribution.submit()
+    for _ in 0..<200 where contribution.isWorking || contribution.draft != nil {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    failAfterReads.withLock { $0 = nil }
+    let diskDrafts = try journal.list(owner: "owner-A", origin: origin.absoluteString)
+    let persistedAfterPatch = try #require(diskDrafts.first(where: { $0.id == savedDraftID }))
+    #expect(persistedAfterPatch.phase == .uploading)
+    #expect(persistedAfterPatch.markerID == 1038)
+
     // 2. R25 P2 #1: Secondary photo download times out AFTER another session check ALREADY expired
     // the account (so matches(owner, token) is already false!) -> MUST throw CancellationError.
     let photoGate = DeferredFetchGate()
@@ -3364,6 +3412,7 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     let detailGate: DeferredFetchGate?
     let photoGate: DeferredFetchGate?
     let delete409Gate: DeferredFetchGate?
+    let onPatchSuccess: (@Sendable () -> Void)?
   }
   private static let configs = Mutex<[String: Config]>([:])
 
@@ -3376,13 +3425,14 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     detailData: Data? = nil,
     detailGate: DeferredFetchGate? = nil,
     photoGate: DeferredFetchGate? = nil,
-    delete409Gate: DeferredFetchGate? = nil
+    delete409Gate: DeferredFetchGate? = nil,
+    onPatchSuccess: (@Sendable () -> Void)? = nil
   ) {
     configs.withLock {
       $0[host] = Config(
         mode: mode, favoritesData: favoritesData, favoriteGate: favoriteGate,
         marker404Gate: marker404Gate, detailData: detailData, detailGate: detailGate,
-        photoGate: photoGate, delete409Gate: delete409Gate)
+        photoGate: photoGate, delete409Gate: delete409Gate, onPatchSuccess: onPatchSuccess)
     }
   }
 
@@ -3471,6 +3521,9 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     }
 
     if url.path.contains("api/markers/1038"), let payload = config?.detailData {
+      if request.httpMethod == "PATCH" {
+        config?.onPatchSuccess?()
+      }
       let response = HTTPURLResponse(
         url: url, statusCode: 200, httpVersion: "HTTP/1.1",
         headerFields: ["Content-Type": "application/json"])!

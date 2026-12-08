@@ -263,7 +263,13 @@ final class ContributionStore {
       (value.queuedPhotos ?? []) + [
         QueuedContributionPhoto(id: id, hash: saved.hash, size: saved.size)
       ]
-    do { try checkpoint(value) } catch {
+    do {
+      try checkpoint(value)
+    } catch is CancellationError {
+      // `checkpoint` already committed the draft referencing `id` to disk before suspension;
+      // keep the JPEG on disk so the recovered draft can upload it cleanly.
+      throw CancellationError()
+    } catch {
       journal.removePhoto(id)
       throw error
     }
@@ -279,23 +285,16 @@ final class ContributionStore {
         value.photoHash = next.hash
         value.photoSize = next.size
         value.upload = nil
-        do {
-          try checkpoint(value)
-          journal.removePhoto(id)
-          if ensureAuthorizedDraftAccess(), draft?.id == value.id {
-            photoPreview = try? journal.photo(value)
-          }
-        } catch is CancellationError {
-          journal.removePhoto(id)
-          throw CancellationError()
+        try checkpoint(value, removingPhotoID: id)
+        if ensureAuthorizedDraftAccess(), draft?.id == value.id {
+          photoPreview = try? journal.photo(value)
         }
       } else {
         try removePhoto()
       }
     } else {
       value.queuedPhotos?.removeAll { $0.id == id }
-      try checkpoint(value)
-      journal.removePhoto(id)
+      try checkpoint(value, removingPhotoID: id)
     }
   }
 
@@ -560,8 +559,20 @@ final class ContributionStore {
     else { throw CancellationError() }
   }
 
-  private func checkpoint(_ value: ContributionDraft) throws {
+  private func checkpoint(
+    _ value: ContributionDraft,
+    removingPhotoID oldPhotoID: UUID? = nil
+  ) throws {
     try journal.save(value)
+    if let oldPhotoID {
+      journal.removePhoto(oldPhotoID)
+    }
+    // Clear any stale in-memory `.editing` draft BEFORE authorization checks may trigger
+    // `invalidate()` -> `stop()`, so `stop()` can never overwrite this confirmed receipt
+    // on disk with `.uncertainEdit`.
+    if draft?.id == value.id && draft?.phase == .editing && value.phase != .editing {
+      draft = nil
+    }
     guard ensureAuthorizedDraftAccess() else {
       throw CancellationError()
     }
@@ -662,8 +673,7 @@ final class ContributionStore {
         value.photoSize = next.size
         value.upload = nil
         value.uploadedPhotoCount = (value.uploadedPhotoCount ?? 0) + 1
-        try checkpoint(value)
-        journal.removePhoto(completedID)
+        try checkpoint(value, removingPhotoID: completedID)
       } else {
         value.phase = .complete
         try checkpoint(value)
