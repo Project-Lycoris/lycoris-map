@@ -2953,6 +2953,7 @@ struct Release120Tests {
     UserDefaults.standard.set(true, forKey: sentinel)
     let failReads = Mutex<Bool>(false)
     let failAfterReads = Mutex<Int?>(nil)
+    let keychainFailureCount = Mutex<Int>(0)
     let vault = SessionCookieVault(
       origin: origin, service: service, installSentinelKey: sentinel,
       readKeychain: { query in
@@ -2964,7 +2965,10 @@ struct Release120Tests {
           }
           return false
         }
-        if shouldFail || failReads.withLock({ $0 }) { return (errSecInteractionNotAllowed, nil) }
+        if shouldFail || failReads.withLock({ $0 }) {
+          keychainFailureCount.withLock { $0 += 1 }
+          return (errSecInteractionNotAllowed, nil)
+        }
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         return (status, item as? Data)
@@ -3083,21 +3087,28 @@ struct Release120Tests {
       id: 1038, title: "Updated Private R27 Title", isPublic: false, reviewStatus: "PENDING")
     let updatedMarkerData = try JSONEncoder().encode(updatedMarker)
     for allowedBeforeSendReads in [1, 2] {
+      let meCount = Mutex<Int>(0)
       let patchAttempts = Mutex<Int>(0)
+      keychainFailureCount.withLock { $0 = 0 }
       R17SwitchAndTransientProtocol.configure(
         host: host, mode: .validMeA, favoritesData: favPayload, detailData: updatedMarkerData,
         onMeSuccess: {
+          meCount.withLock { $0 += 1 }
           failAfterReads.withLock { $0 = allowedBeforeSendReads }
         },
         onPatchAttempt: {
           patchAttempts.withLock { $0 += 1 }
         })
       contribution.submit()
-      for _ in 0..<200 where contribution.isWorking || contribution.draft != nil {
+      for _ in 0..<200 where meCount.withLock({ $0 }) == 0 || contribution.isWorking || contribution.draft != nil {
         try await Task.sleep(for: .milliseconds(5))
       }
-      failAfterReads.withLock { $0 = nil }
+      #expect(meCount.withLock { $0 } == 1)
+      #expect(keychainFailureCount.withLock { $0 } >= 1)
+      #expect(contribution.draft == nil)
+      #expect(!contribution.isWorking)
       #expect(patchAttempts.withLock { $0 } == 0)
+      failAfterReads.withLock { $0 = nil }
       let afterCancelDrafts = try journal.list(owner: "owner-A", origin: origin.absoluteString)
       let rolledBack = try #require(afterCancelDrafts.first(where: { $0.id == savedDraftID }))
       #expect(rolledBack.phase == .draft)
@@ -3109,6 +3120,49 @@ struct Release120Tests {
       try contribution.openDraft(savedDraftID)
       #expect(contribution.draft?.phase == .draft)
     }
+
+    // R29 P2 #1: Cancelling `resendEdit()` at the FIRST `beforeSend` guard (0 allowed reads after
+    // `/api/me`) MUST send 0 PATCH requests AND leave `.draft` on disk with `requestBody == nil`!
+    var uncertainDraft = try #require(contribution.draft)
+    uncertainDraft.phase = .uncertainEdit
+    uncertainDraft.requestBody = try uncertainDraft.encodedRequest()
+    try journal.save(uncertainDraft)
+    contribution.refreshDrafts()
+    try contribution.openDraft(savedDraftID)
+    #expect(contribution.draft?.phase == .uncertainEdit)
+    let resendMeCount = Mutex<Int>(0)
+    let resendPatchAttempts = Mutex<Int>(0)
+    keychainFailureCount.withLock { $0 = 0 }
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload, detailData: updatedMarkerData,
+      onMeSuccess: {
+        resendMeCount.withLock { $0 += 1 }
+        failAfterReads.withLock { $0 = 0 }
+      },
+      onPatchAttempt: {
+        resendPatchAttempts.withLock { $0 += 1 }
+      })
+    try contribution.resendEdit()
+    for _ in 0..<200
+      where resendMeCount.withLock({ $0 }) == 0 || contribution.isWorking || contribution.draft != nil
+    {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(resendMeCount.withLock { $0 } == 1)
+    #expect(keychainFailureCount.withLock { $0 } >= 1)
+    #expect(contribution.draft == nil)
+    #expect(!contribution.isWorking)
+    #expect(resendPatchAttempts.withLock { $0 } == 0)
+    failAfterReads.withLock { $0 = nil }
+    let afterResendCancel = try journal.list(owner: "owner-A", origin: origin.absoluteString)
+    let resentRolledBack = try #require(afterResendCancel.first(where: { $0.id == savedDraftID }))
+    #expect(resentRolledBack.phase == .draft)
+    #expect(resentRolledBack.requestBody == nil)
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload, detailData: updatedMarkerData)
+    contribution.refreshDrafts()
+    try contribution.openDraft(savedDraftID)
+    #expect(contribution.draft?.phase == .draft)
 
     // R27 P2 #3: Confirmed PATCH receipt whose post-save checkpoint hits Keychain outage MUST NOT
     // let invalidate()->stop() overwrite `.uploading` on disk with `.uncertainEdit`!
@@ -3139,6 +3193,7 @@ struct Release120Tests {
         uploadId: UUID().uuidString, markerId: 1038, totalBytes: finalPhotoSize,
         receivedBytes: finalPhotoSize, chunkSize: 262_144, status: "COMPLETED"))
     let uploadInitCount = Mutex<Int>(0)
+    keychainFailureCount.withLock { $0 = 0 }
     R17SwitchAndTransientProtocol.configure(
       host: host, mode: .validMeA, favoritesData: favPayload, detailData: updatedMarkerData,
       uploadInitData: completedReceipt,
@@ -3153,14 +3208,64 @@ struct Release120Tests {
     for _ in 0..<200 where uploadInitCount.withLock({ $0 }) == 0 || contribution.isWorking || contribution.draft != nil {
       try await Task.sleep(for: .milliseconds(5))
     }
-    failAfterReads.withLock { $0 = nil }
     #expect(uploadInitCount.withLock { $0 } == 1)
+    #expect(keychainFailureCount.withLock { $0 } >= 1)
     #expect(contribution.draft == nil)
+    #expect(!contribution.isWorking)
+    failAfterReads.withLock { $0 = nil }
     #expect(try journal.list(owner: "owner-A", origin: origin.absoluteString).isEmpty)
     #expect(!FileManager.default.fileExists(atPath: journal.photoURL(finalPhotoID).path))
     let remainingJournalFiles = try FileManager.default.contentsOfDirectory(
       at: journalDir, includingPropertiesForKeys: nil)
     #expect(remainingJournalFiles.isEmpty)
+
+    // R29 P2 #3: Upgrade recovery cleans up any validated `.complete` record and its referenced
+    // JPEG stranded by an earlier version for the signed-in owner, while leaving other owners alone.
+    let strandedPhotoA = UUID()
+    let strandedInfoA = try journal.savePhoto(Data([0xFF, 0xD8, 0x0A, 0xFF, 0xD9]), id: strandedPhotoA)
+    var strandedDraftA = ContributionDraft(
+      owner: "owner-A", origin: origin.absoluteString,
+      point: try #require(privateMarker.point), language: "zh", marker: privateMarker)
+    strandedDraftA.phase = .complete
+    strandedDraftA.photoID = strandedPhotoA
+    strandedDraftA.photoHash = strandedInfoA.hash
+    strandedDraftA.photoSize = strandedInfoA.size
+    strandedDraftA.upload = UploadReceipt(
+      uploadId: UUID().uuidString, markerId: 1038, totalBytes: strandedInfoA.size,
+      receivedBytes: strandedInfoA.size, chunkSize: 262_144, status: "COMPLETED")
+    try journal.save(strandedDraftA)
+
+    let strandedPhotoB = UUID()
+    let strandedInfoB = try journal.savePhoto(Data([0xFF, 0xD8, 0x0B, 0xFF, 0xD9]), id: strandedPhotoB)
+    var strandedDraftB = ContributionDraft(
+      owner: "owner-B", origin: origin.absoluteString,
+      point: try #require(privateMarker.point), language: "zh", marker: privateMarker)
+    strandedDraftB.phase = .complete
+    strandedDraftB.photoID = strandedPhotoB
+    strandedDraftB.photoHash = strandedInfoB.hash
+    strandedDraftB.photoSize = strandedInfoB.size
+    strandedDraftB.upload = UploadReceipt(
+      uploadId: UUID().uuidString, markerId: 1038, totalBytes: strandedInfoB.size,
+      receivedBytes: strandedInfoB.size, chunkSize: 262_144, status: "COMPLETED")
+    try journal.save(strandedDraftB)
+
+    let strandedDraftAURL = journalDir.appendingPathComponent("draft-\(strandedDraftA.id.uuidString).json")
+    let strandedDraftBURL = journalDir.appendingPathComponent("draft-\(strandedDraftB.id.uuidString).json")
+    #expect(FileManager.default.fileExists(atPath: strandedDraftAURL.path))
+    #expect(FileManager.default.fileExists(atPath: journal.photoURL(strandedPhotoA).path))
+    #expect(FileManager.default.fileExists(atPath: strandedDraftBURL.path))
+    #expect(FileManager.default.fileExists(atPath: journal.photoURL(strandedPhotoB).path))
+
+    // Opening My Places / refreshDrafts() as owner-A cleans up owner-A's stranded files only.
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload, detailData: updatedMarkerData)
+    contribution.refreshDrafts()
+    #expect(contribution.drafts.isEmpty)
+    #expect(!contribution.hasUnreadableDrafts)
+    #expect(!FileManager.default.fileExists(atPath: strandedDraftAURL.path))
+    #expect(!FileManager.default.fileExists(atPath: journal.photoURL(strandedPhotoA).path))
+    #expect(FileManager.default.fileExists(atPath: strandedDraftBURL.path))
+    #expect(FileManager.default.fileExists(atPath: journal.photoURL(strandedPhotoB).path))
 
     // 2. R25 P2 #1: Secondary photo download times out AFTER another session check ALREADY expired
     // the account (so matches(owner, token) is already false!) -> MUST throw CancellationError.

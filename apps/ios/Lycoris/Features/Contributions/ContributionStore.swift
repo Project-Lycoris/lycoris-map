@@ -434,6 +434,7 @@ final class ContributionStore {
     guard var value = draft, value.phase == .uncertainEdit else { return }
     let prior = value
     value.phase = .draft
+    value.requestBody = nil
     do {
       try checkpoint(value)
     } catch is CancellationError {

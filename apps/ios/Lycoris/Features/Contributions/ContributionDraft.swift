@@ -336,7 +336,13 @@ struct ContributionJournal {
         guard value.validCheckpoint, url == draftURL(value.id) else {
           throw ContributionFailure.storage
         }
-        if value.phase != .complete { library.drafts.append(value) }
+        if value.phase == .complete {
+          // Clean up any validated `.complete` record and its referenced photos stranded by
+          // an interrupted completion from an earlier version.
+          try? remove(value)
+        } else {
+          library.drafts.append(value)
+        }
       } catch {
         // Leave the original checkpoint and photo bytes available for recovery.
         // One unreadable entry must not prevent loading unrelated healthy work.
