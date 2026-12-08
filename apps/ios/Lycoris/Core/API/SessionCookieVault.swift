@@ -113,17 +113,23 @@ struct SessionCookieVault: Sendable {
       let hadLegacyCookies = !matchingCookies(in: HTTPCookieStorage.shared).isEmpty
       purgeLegacySharedCookies()
       if !UserDefaults.standard.bool(forKey: installSentinelKey) {
-        UserDefaults.standard.set(true, forKey: installSentinelKey)
         if !hadLegacyCookies {
           // Keychain items survive app uninstall on iOS; wipe stale sessions on fresh install.
+          // Only mark the sentinel complete once deletion actually succeeds so a transient
+          // Keychain error retries the wipe on the next launch instead of restoring old data.
           let serviceQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
           ]
-          SecItemDelete(serviceQuery as CFDictionary)
+          let status = deleteKeychain(serviceQuery)
           for cookie in matchingCookies(in: storage) { storage.deleteCookie(cookie) }
+          if status == errSecSuccess || status == errSecItemNotFound {
+            UserDefaults.standard.set(true, forKey: installSentinelKey)
+            UserDefaults.standard.removeObject(forKey: pendingWipeKey)
+          }
           return
         }
+        UserDefaults.standard.set(true, forKey: installSentinelKey)
       }
       restoreSnapshot(into: storage, now: now)
     }
@@ -171,6 +177,13 @@ struct SessionCookieVault: Sendable {
     _ = flushPendingWipe()
   }
 
+  private func deleteOwnerOrScheduleWipe() {
+    let status = deleteKeychain(ownerKey)
+    if status != errSecSuccess && status != errSecItemNotFound {
+      schedulePendingWipe()
+    }
+  }
+
   private func restoreSnapshot(into storage: HTTPCookieStorage, now: Date = Date()) {
     // Honor any durable revocation wipe that could not complete while Keychain I/O was unavailable.
     if UserDefaults.standard.bool(forKey: pendingWipeKey) {
@@ -198,7 +211,7 @@ struct SessionCookieVault: Sendable {
         if !Self.hasValidSessionCookie(
           in: cookies, sessionCookieName: Self.defaultSessionCookieName, now: now)
         {
-          SecItemDelete(ownerKey as CFDictionary)
+          deleteOwnerOrScheduleWipe()
         }
       } else {
         let liveHttpOnlyNames = Set(
@@ -206,7 +219,7 @@ struct SessionCookieVault: Sendable {
             $0.isHTTPOnly && !$0.isSessionOnly && ($0.expiresDate ?? .distantPast) > now
           }.map(\.name))
         migrated = .liveOnly(liveHttpOnlyNames)
-        SecItemDelete(ownerKey as CFDictionary)
+        deleteOwnerOrScheduleWipe()
       }
       if let encoded = try? JSONEncoder().encode(
         StoredVaultPayload(cookies: payload.cookies, identification: StoredIdentification(migrated)))
@@ -237,8 +250,9 @@ struct SessionCookieVault: Sendable {
 
   /// Atomically installs cookies from a validated accepted response into `storage`
   /// and persists the updated jar to Keychain under `vaultLock`. If the Keychain write
-  /// fails, restores `storage` to its exact pre-call cookies so live storage and Keychain
-  /// never diverge across accounts.
+  /// fails, restores `storage` to its pre-call cookies EXCEPT any cookies explicitly
+  /// revoked by `incoming` (scheduling a durable pending wipe so a revocation is never
+  /// rolled back across live storage or relaunch).
   func applyAcceptedCookies(
     _ incoming: [HTTPCookie],
     into storage: HTTPCookieStorage,
@@ -247,6 +261,9 @@ struct SessionCookieVault: Sendable {
   ) throws {
     try Self.vaultLock.withLock { _ in
       let priorCookies = matchingCookies(in: storage)
+      let revoked = incoming.filter {
+        !$0.isSessionOnly && ($0.expiresDate ?? .distantFuture) <= now
+      }
       for cookie in incoming {
         storage.setCookie(cookie)
       }
@@ -256,8 +273,16 @@ struct SessionCookieVault: Sendable {
         for cookie in matchingCookies(in: storage) {
           storage.deleteCookie(cookie)
         }
+        var revokedAnyPrior = false
         for cookie in priorCookies {
-          storage.setCookie(cookie)
+          if revoked.contains(where: { Self.matchesCookieIdentity(cookie, $0) }) {
+            revokedAnyPrior = true
+          } else {
+            storage.setCookie(cookie)
+          }
+        }
+        if revokedAnyPrior || !revoked.isEmpty {
+          schedulePendingWipe()
         }
         throw error
       }
@@ -330,10 +355,10 @@ struct SessionCookieVault: Sendable {
         if !Self.hasValidSessionCookie(
           in: remaining, sessionCookieName: expectedName, now: now)
         {
-          _ = deleteKeychain(ownerKey)
+          deleteOwnerOrScheduleWipe()
         }
       case .liveOnly:
-        _ = deleteKeychain(ownerKey)
+        deleteOwnerOrScheduleWipe()
       }
     }
   }
@@ -391,10 +416,10 @@ struct SessionCookieVault: Sendable {
     switch activeIdentification() {
     case .known(let expectedName):
       if !Self.hasValidSessionCookie(in: cookies, sessionCookieName: expectedName, now: now) {
-        _ = deleteKeychain(ownerKey)
+        deleteOwnerOrScheduleWipe()
       }
     case .liveOnly:
-      _ = deleteKeychain(ownerKey)
+      deleteOwnerOrScheduleWipe()
     }
   }
 

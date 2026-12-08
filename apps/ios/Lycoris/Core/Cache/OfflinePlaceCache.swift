@@ -46,8 +46,11 @@ actor OfflinePlaceCache {
   private let writeData: (@Sendable (Data, URL, Data.WritingOptions) throws -> Void)?
   private let removeFile: (@Sendable (URL) throws -> Void)?
 
+  static let defaultEvictionDefaultsKey = "com.lycoris.maps.offline-cache.evictions-v2"
+
   init(
     directory: URL? = nil,
+    evictionDefaultsKey: String? = nil,
     maxPublicMarkers: Int = 500,
     beforePublicReadHook: (@Sendable () async -> Void)? = nil,
     beforeFavoritesReadHook: (@Sendable () async -> Void)? = nil,
@@ -61,8 +64,13 @@ actor OfflinePlaceCache {
       .appendingPathComponent("LycorisOfflineCache", isDirectory: true)
     self.directory = resolvedDirectory
     self.maxPublicMarkers = max(1, maxPublicMarkers)
+    // Production uses a fixed container-path-independent UserDefaults key so eviction maps
+    // survive iOS app-update container UUID relocations; custom test directories remain isolated.
     let defaultsKey =
-      "com.lycoris.maps.offline-cache.evictions-v2.\(Self.hashKey(resolvedDirectory.standardizedFileURL.path))"
+      evictionDefaultsKey
+      ?? (directory == nil
+        ? Self.defaultEvictionDefaultsKey
+        : "\(Self.defaultEvictionDefaultsKey).\(Self.hashKey(resolvedDirectory.standardizedFileURL.path))")
     self.evictionDefaultsKey = defaultsKey
     self.evictionState = Self.loadPersistedEvictionState(forKey: defaultsKey)
     self.beforePublicReadHook = beforePublicReadHook

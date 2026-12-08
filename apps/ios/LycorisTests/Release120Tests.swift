@@ -1727,6 +1727,147 @@ struct Release120Tests {
     await cache2.clearPrivateData()
   }
 
+  // MARK: - R15 P2s: Owner-Delete Retry, Container Relocation, Accepted Revocation Rollback, & Reinstall Wipe Retry
+
+  @Test func ownerDeleteFailureAcceptedRevocationFailureReinstallRetryAndContainerRelocation()
+    async throws
+  {
+    let host = "r15-hardening-\(UUID().uuidString).example.invalid"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    let failWrites = Mutex<Bool>(false)
+    let failDeletes = Mutex<Bool>(false)
+
+    let vault = SessionCookieVault(
+      origin: origin, service: service, installSentinelKey: sentinel,
+      writeKeychain: { query, attributes in
+        if failWrites.withLock({ $0 }) { return errSecIO }
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+          var item = query
+          item.merge(attributes) { _, new in new }
+          return SecItemAdd(item as CFDictionary, nil)
+        }
+        return status
+      },
+      deleteKeychain: { query in
+        if failDeletes.withLock({ $0 }) { return errSecIO }
+        return SecItemDelete(query as CFDictionary)
+      })
+    defer {
+      failWrites.withLock { $0 = false }
+      failDeletes.withLock { $0 = false }
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+    }
+
+    let sessionCookie = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "tok-1", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    let revokeCookie = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(-10),
+      ]))
+
+    // 1. R15 P2 #4: Failed reinstall wipe MUST NOT mark installSentinelKey complete; next launch retries.
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let seedStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    try vault.applyAcceptedCookies(
+      [sessionCookie], into: seedStorage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("prev-install-owner", matching: seedStorage, now: now)
+
+    UserDefaults.standard.removeObject(forKey: sentinel)
+    failDeletes.withLock { $0 = true }
+    let firstLaunchJar = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: firstLaunchJar, now: now)
+    #expect((firstLaunchJar.cookies(for: origin) ?? []).isEmpty)
+    #expect(!UserDefaults.standard.bool(forKey: sentinel))
+
+    // Next launch when Keychain recovers completes the wipe and does NOT restore prev-install-owner!
+    failDeletes.withLock { $0 = false }
+    let secondLaunchJar = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: secondLaunchJar, now: now)
+    #expect(UserDefaults.standard.bool(forKey: sentinel))
+    #expect((secondLaunchJar.cookies(for: origin) ?? []).isEmpty)
+    #expect(vault.loadOwner(matching: secondLaunchJar, now: now) == nil)
+
+    // 2. R15 P2 #1: Revocation where jar write succeeds but owner delete fails MUST schedule pending wipe.
+    try vault.applyAcceptedCookies(
+      [sessionCookie], into: secondLaunchJar,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-rev", matching: secondLaunchJar, now: now)
+    failDeletes.withLock { $0 = true }
+    vault.applyRevocationsOnly(from: [revokeCookie], into: secondLaunchJar, now: now)
+    failDeletes.withLock { $0 = false }
+    let afterOwnerDeleteRetry = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: afterOwnerDeleteRetry, now: now)
+    #expect(vault.loadOwner(matching: afterOwnerDeleteRetry, now: now) == nil)
+
+    // 3. R15 P2 #3: Accepted 2xx revocation whose Keychain write fails MUST NOT roll back the revoked cookie.
+    try vault.applyAcceptedCookies(
+      [sessionCookie], into: afterOwnerDeleteRetry,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-2xx-rev", matching: afterOwnerDeleteRetry, now: now)
+    failWrites.withLock { $0 = true }
+    failDeletes.withLock { $0 = true }
+    #expect(throws: SessionStorageFailure(status: errSecIO)) {
+      try vault.applyAcceptedCookies([revokeCookie], into: afterOwnerDeleteRetry, now: now)
+    }
+    // Live jar MUST NOT have reinstalled tok-1, and relaunch after recovery MUST wipe old jar!
+    #expect((afterOwnerDeleteRetry.cookies(for: origin) ?? []).isEmpty)
+    #expect(vault.loadOwner(matching: afterOwnerDeleteRetry, now: now) == nil)
+    failWrites.withLock { $0 = false }
+    failDeletes.withLock { $0 = false }
+    let relaunchedAfter2xxRev = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: relaunchedAfter2xxRev, now: now)
+    #expect((relaunchedAfter2xxRev.cookies(for: origin) ?? []).isEmpty)
+    #expect(vault.loadOwner(matching: relaunchedAfter2xxRev, now: now) == nil)
+
+    // 4. R15 P2 #2: Container relocation (cache directory moved to a new UUID path) preserves both
+    //    private and public eviction maps when using a fixed path-independent defaults key.
+    let container1 = tempDir("r15-container-old")
+    let container2 = tempDir("r15-container-new")
+    let cacheDir1 = container1.appendingPathComponent("LycorisOfflineCache", isDirectory: true)
+    let cacheDir2 = container2.appendingPathComponent("LycorisOfflineCache", isDirectory: true)
+    let fixedKey = "com.lycoris.maps.test.fixed-eviction.\(UUID().uuidString)"
+    defer {
+      try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: container1.path)
+      try? FileManager.default.removeItem(at: container1)
+      try? FileManager.default.removeItem(at: container2)
+      UserDefaults.standard.removeObject(forKey: fixedKey)
+    }
+    let fav = makeMarker(id: 1011, title: "Relocated Private", isPublic: false, reviewStatus: "PENDING")
+    let pub = makeMarker(id: 1012, title: "Relocated Public", isPublic: true, reviewStatus: "APPROVED")
+    let oldCache = OfflinePlaceCache(directory: cacheDir1, evictionDefaultsKey: fixedKey)
+    let gen = await oldCache.currentPrivateGeneration()
+    await oldCache.saveFavorites([fav], origin: origin, owner: "owner-1", language: "en", generation: gen)
+    await oldCache.savePublicMarkers([pub], origin: origin, language: "en")
+
+    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: container1.path)
+    await oldCache.removeFavorite(id: 1011, origin: origin, owner: "owner-1")
+    await oldCache.removePublicMarker(id: 1012, origin: origin)
+
+    // Simulate iOS app update relocating the container directory to a brand-new path.
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: container1.path)
+    try FileManager.default.createDirectory(at: container2, withIntermediateDirectories: true)
+    try FileManager.default.moveItem(at: cacheDir1, to: cacheDir2)
+
+    let relocatedCache = OfflinePlaceCache(directory: cacheDir2, evictionDefaultsKey: fixedKey)
+    let loadedFav = await relocatedCache.loadFavorites(origin: origin, owner: "owner-1", language: "en")
+    let loadedPub = await relocatedCache.loadPublicMarker(id: 1012, origin: origin, language: "en")
+    #expect(loadedFav?.isEmpty == true)
+    #expect(loadedPub == nil)
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()
