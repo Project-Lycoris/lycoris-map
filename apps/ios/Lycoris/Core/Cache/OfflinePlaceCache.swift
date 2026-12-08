@@ -21,6 +21,11 @@ actor OfflinePlaceCache {
     }
   }
 
+  private struct ScopedPrivateClear: Codable, Equatable {
+    let clearSeq: UInt64
+    let preservedOwnerKey: String?
+  }
+
   private struct PersistedEvictionState: Codable {
     var nextSeq: UInt64 = 0
     /// Per `(origin, owner)` map of `markerID -> evictionSeq`.
@@ -30,6 +35,14 @@ actor OfflinePlaceCache {
     var privateEvictions: [String: [Int64: UInt64]] = [:]
     /// Per `origin` map of `markerID -> evictionSeq` for confirmed public 404s.
     var publicEvictions: [String: [Int64: UInt64]] = [:]
+    /// Monotonic watermark persisted BEFORE deleting private snapshots in `clearPrivateData()`.
+    /// Any private snapshot with `(savedSeq ?? 0) <= privateClearSeq` is suppressed and retried
+    /// for deletion on read until cleanup succeeds, even across relaunches or re-login.
+    var privateClearSeq: UInt64? = nil
+    /// Scoped watermarks persisted BEFORE deleting other owners' snapshots in
+    /// `clearPrivateData(exceptOwner:origin:)`. Any snapshot whose `ownerKey != preservedOwnerKey`
+    /// and `(savedSeq ?? 0) <= clearSeq` stays suppressed until deletion succeeds.
+    var scopedPrivateClears: [ScopedPrivateClear]? = nil
   }
 
   private let directory: URL
@@ -242,10 +255,15 @@ actor OfflinePlaceCache {
     if let isAuthorized, !isAuthorized() { return nil }
     let file = favoritesFileURL(origin: origin, owner: owner, language: language)
     guard let snapshot = decodeSnapshot(at: file) else { return nil }
-    let evictedMap =
-      evictionState.privateEvictions[privateOwnerKey(origin: origin, owner: owner)] ?? [:]
-    guard !evictedMap.isEmpty else { return snapshot.markers }
+    let ownerKey = privateOwnerKey(origin: origin, owner: owner)
     let snapshotSeq = snapshot.savedSeq ?? 0
+    if isPrivateSnapshotCleared(ownerKey: ownerKey, snapshotSeq: snapshotSeq) {
+      // Pre-expiry/pre-switch snapshot whose earlier deletion failed: suppress and clean up.
+      _ = deleteSnapshot(at: file)
+      return nil
+    }
+    let evictedMap = evictionState.privateEvictions[ownerKey] ?? [:]
+    guard !evictedMap.isEmpty else { return snapshot.markers }
     return snapshot.markers.filter { marker in
       guard let evictedAt = evictedMap[marker.id] else { return true }
       return snapshotSeq > evictedAt
@@ -314,10 +332,16 @@ actor OfflinePlaceCache {
     }
   }
 
-  /// Immediately invalidates any in-flight private writes and removes every private cache file.
-  /// Retains persisted eviction tombstones unless absence is confirmed or every file deletes.
+  /// Immediately invalidates any in-flight private writes, persists a durable wipe watermark
+  /// BEFORE touching the filesystem, and removes every private cache file.
+  /// Retains persisted wipe watermarks and eviction tombstones unless absence is confirmed or
+  /// every file deletes cleanly, so failed expiry wipes can never leave pre-expiry snapshots readable.
   func clearPrivateData() {
     privateGeneration = UUID()
+    let clearSeq = nextSequenceNumber()
+    evictionState.privateClearSeq = clearSeq
+    evictionState.scopedPrivateClears = nil
+    persistEvictionState()
     let files: [URL]
     do {
       files = try FileManager.default.contentsOfDirectory(
@@ -325,6 +349,8 @@ actor OfflinePlaceCache {
     } catch {
       if Self.isConfirmedMissingDirectory(error) {
         evictionState.privateEvictions.removeAll()
+        evictionState.privateClearSeq = nil
+        evictionState.scopedPrivateClears = nil
         persistEvictionState()
       }
       return
@@ -337,13 +363,16 @@ actor OfflinePlaceCache {
     }
     if allRemoved {
       evictionState.privateEvictions.removeAll()
+      evictionState.privateClearSeq = nil
+      evictionState.scopedPrivateClears = nil
       persistEvictionState()
     }
   }
 
   /// Prunes private cache files belonging to any other owner or origin while preserving
   /// `owner`'s cached favorites on cold-start session restoration.
-  /// Retains non-preserved eviction tombstones unless absence is confirmed or every target file deletes.
+  /// Persists a scoped invalidation watermark BEFORE filesystem work and retains it until
+  /// absence is confirmed or every target file deletes cleanly.
   func clearPrivateData(exceptOwner owner: String, origin: URL?) {
     privateGeneration = UUID()
     let keepOwnerKey: String? = origin.flatMap {
@@ -354,20 +383,19 @@ actor OfflinePlaceCache {
       guard !owner.isEmpty else { return nil }
       return "favorites_\(Self.hashKey($0.absoluteString))_\(Self.hashKey(owner))_"
     }
+    let clearSeq = nextSequenceNumber()
+    var scoped = evictionState.scopedPrivateClears ?? []
+    scoped.removeAll { $0.preservedOwnerKey == keepOwnerKey }
+    scoped.append(ScopedPrivateClear(clearSeq: clearSeq, preservedOwnerKey: keepOwnerKey))
+    evictionState.scopedPrivateClears = scoped
+    persistEvictionState()
     let files: [URL]
     do {
       files = try FileManager.default.contentsOfDirectory(
         at: directory, includingPropertiesForKeys: nil)
     } catch {
       if Self.isConfirmedMissingDirectory(error) {
-        if let keepOwnerKey {
-          evictionState.privateEvictions = evictionState.privateEvictions.filter {
-            $0.key == keepOwnerKey
-          }
-        } else {
-          evictionState.privateEvictions.removeAll()
-        }
-        persistEvictionState()
+        pruneScopedPrivateState(keepOwnerKey: keepOwnerKey)
       }
       return
     }
@@ -379,15 +407,36 @@ actor OfflinePlaceCache {
       }
     }
     if allRemoved {
-      if let keepOwnerKey {
-        evictionState.privateEvictions = evictionState.privateEvictions.filter {
-          $0.key == keepOwnerKey
-        }
-      } else {
-        evictionState.privateEvictions.removeAll()
-      }
-      persistEvictionState()
+      pruneScopedPrivateState(keepOwnerKey: keepOwnerKey)
     }
+  }
+
+  private func isPrivateSnapshotCleared(ownerKey: String, snapshotSeq: UInt64) -> Bool {
+    if let globalClear = evictionState.privateClearSeq, snapshotSeq <= globalClear {
+      return true
+    }
+    if let scoped = evictionState.scopedPrivateClears {
+      for entry in scoped where entry.preservedOwnerKey != ownerKey && snapshotSeq <= entry.clearSeq
+      {
+        return true
+      }
+    }
+    return false
+  }
+
+  private func pruneScopedPrivateState(keepOwnerKey: String?) {
+    if let keepOwnerKey {
+      evictionState.privateEvictions = evictionState.privateEvictions.filter {
+        $0.key == keepOwnerKey
+      }
+    } else {
+      evictionState.privateEvictions.removeAll()
+    }
+    if var scoped = evictionState.scopedPrivateClears {
+      scoped.removeAll { $0.preservedOwnerKey == keepOwnerKey }
+      evictionState.scopedPrivateClears = scoped.isEmpty ? nil : scoped
+    }
+    persistEvictionState()
   }
 
   // MARK: - Storage Helpers
@@ -440,7 +489,10 @@ actor OfflinePlaceCache {
   }
 
   private func persistEvictionState() {
-    if evictionState.privateEvictions.isEmpty && evictionState.publicEvictions.isEmpty
+    if evictionState.privateEvictions.isEmpty
+      && evictionState.publicEvictions.isEmpty
+      && evictionState.privateClearSeq == nil
+      && (evictionState.scopedPrivateClears?.isEmpty ?? true)
       && evictionState.nextSeq == 0
     {
       UserDefaults.standard.removeObject(forKey: evictionDefaultsKey)

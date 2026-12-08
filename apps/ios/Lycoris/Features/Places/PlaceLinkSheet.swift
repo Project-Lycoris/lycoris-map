@@ -101,6 +101,7 @@ enum PlaceLinkResolver {
       let token = account.epoch
       let requestLanguage = account.language
       let startAccountEviction = account.markerEvictionVersion(for: link.id)
+      let startSuspension = account.currentPrivateViewGeneration
       do {
         let data = try await account.contributionRequest(
           AccountRequest(path: "api/markers/\(link.id)", query: ["lang": requestLanguage]),
@@ -110,7 +111,9 @@ enum PlaceLinkResolver {
         guard marker.id == link.id, marker.point != nil else {
           return .failed(.invalidResponse)
         }
-        guard account.epoch == token, account.user?.publicId == owner else {
+        guard account.epoch == token, account.user?.publicId == owner,
+          account.currentPrivateViewGeneration == startSuspension
+        else {
           return .cancelled
         }
         guard account.markerEvictionVersion(for: link.id) == startAccountEviction else {
@@ -128,8 +131,10 @@ enum PlaceLinkResolver {
         let failure = mapFailure(error)
         if failure == .unavailable {
           // Confirmed authenticated 404: evict from this owner's in-memory library and
-          // per-language favorite snapshots so it can never be reopened offline.
-          await account.removeUnavailableMarker(link.id, owner: owner, token: token)
+          // per-language favorite snapshots so it can never be reopened offline, while
+          // carrying the pre-request suspension generation so a suspended view never reloads.
+          await account.removeUnavailableMarker(
+            link.id, owner: owner, token: token, expectedPrivateViewGeneration: startSuspension)
         }
         return .failed(failure)
       }

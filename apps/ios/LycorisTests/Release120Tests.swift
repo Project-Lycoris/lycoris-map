@@ -1372,12 +1372,16 @@ struct Release120Tests {
 
     blockIO.withLock { $0 = true }
     await cache2.removeFavorite(id: 995, origin: origin, owner: "owner-1")
+    // Before a full wipe, per-marker eviction filter suppresses 995 while keeping 996.
+    let loadedBeforeClear = await cache2.loadFavorites(origin: origin, owner: "owner-1", language: "en")
+    #expect(loadedBeforeClear?.map(\.id) == [996])
+    // A failed full/other-owner wipe persists a durable wipe watermark, suppressing the entire
+    // pre-expiry snapshot (both 995 AND 996) even though removeFile threw!
     await cache2.clearPrivateData()
     await cache2.clearPrivateData(exceptOwner: "other-owner", origin: origin)
-
-    // File still exists on disk because removeFile threw, yet 995 remains suppressed!
-    let loaded = await cache2.loadFavorites(origin: origin, owner: "owner-1", language: "en")
-    #expect(loaded?.map(\.id) == [996])
+    let loadedAfterFailedClear = await cache2.loadFavorites(
+      origin: origin, owner: "owner-1", language: "en")
+    #expect(loadedAfterFailedClear == nil)
 
     // Once IO succeeds, clearPrivateData removes the file and clears the filter cleanly.
     blockIO.withLock { $0 = false }
@@ -1420,20 +1424,31 @@ struct Release120Tests {
     await cache.removeFavorite(id: 998, origin: origin, owner: "owner-1")
     // Deny traversal on parent directory so fileExists(atPath: cacheDir.path) returns false!
     try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: parentDir.path)
+    // First test preserving owner-1 during traversal-denied prune: 998 stays suppressed, 999 stays readable.
+    await cache.clearPrivateData(exceptOwner: "owner-1", origin: origin)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir.path)
+    let loadedPreserved = await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en")
+    #expect(loadedPreserved?.map(\.id) == [999])
+    let relaunchedPreserved = OfflinePlaceCache(directory: cacheDir)
+    let loadedPreservedAfterRelaunch = await relaunchedPreserved.loadFavorites(
+      origin: origin, owner: "owner-1", language: "en")
+    #expect(loadedPreservedAfterRelaunch?.map(\.id) == [999])
+
+    // Now test full clearPrivateData() under traversal denial: persists wipe watermark so the
+    // ENTIRE surviving pre-expiry snapshot is suppressed both immediately AND across relaunch!
+    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: parentDir.path)
     await cache.clearPrivateData()
     await cache.clearPrivateData(exceptOwner: "other-owner", origin: origin)
-    // Restore traversal permission -> surviving file MUST STILL suppress revoked marker 998!
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir.path)
-    let loaded = await cache.loadFavorites(origin: origin, owner: "owner-1", language: "en")
-    #expect(loaded?.map(\.id) == [999])
-    // R13 P2 #3: Even across relaunch (brand-new OfflinePlaceCache instance on the same directory!),
-    // the persisted eviction tombstone STILL suppresses revoked marker 998!
-    let relaunchedCache = OfflinePlaceCache(directory: cacheDir)
-    let loadedAfterRelaunch = await relaunchedCache.loadFavorites(
+    let loadedAfterFailedClear = await cache.loadFavorites(
       origin: origin, owner: "owner-1", language: "en")
-    #expect(loadedAfterRelaunch?.map(\.id) == [999])
-    // Clean up persisted tombstone after test.
-    await relaunchedCache.clearPrivateData()
+    #expect(loadedAfterFailedClear == nil)
+    let relaunchedAfterFailedClear = OfflinePlaceCache(directory: cacheDir)
+    let loadedAfterRelaunch = await relaunchedAfterFailedClear.loadFavorites(
+      origin: origin, owner: "owner-1", language: "en")
+    #expect(loadedAfterRelaunch == nil)
+    // Clean up persisted state after test.
+    await relaunchedAfterFailedClear.clearPrivateData()
 
     // 2. Transition from .known("auth_token") to .liveOnly(["auth_token", "analytics_session"])
     //    writes jar + identification in a SINGLE Keychain item (never split-brain).
@@ -2364,6 +2379,167 @@ struct Release120Tests {
     #expect(wipedAfterExpiry == nil)
   }
 
+  // MARK: - R21 P2 #1–#3: Late 404 Reload Guard, First-Read Suspension Switch, & Durable Wipe Watermark
+
+  @Test func late404DoesNotReloadSuspendedLibraryFirstReadSuspensionWipesOnSwitchAndFailedClearSuppressesStaleDisk()
+    async throws
+  {
+    let dir = tempDir("r21-three-p2s")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let host = "r21-p2-\(UUID().uuidString.lowercased()).example.test"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    let evictionKey = "com.lycoris.maps.offline-cache.evictions.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let failReads = Mutex<Bool>(false)
+    let failOnFirstFavoritesRead = Mutex<Bool>(false)
+    let vault = SessionCookieVault(
+      origin: origin, service: service, installSentinelKey: sentinel,
+      readKeychain: { query in
+        if failReads.withLock({ $0 }) { return (errSecInteractionNotAllowed, nil) }
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item as? Data)
+      })
+    defer {
+      failReads.withLock { $0 = false }
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+      UserDefaults.standard.removeObject(forKey: evictionKey)
+      R17SwitchAndTransientProtocol.clear(host: host)
+    }
+
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [R17SwitchAndTransientProtocol.self]
+    let storage = try #require(config.httpCookieStorage)
+    let cookieA = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "tok-A", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    try vault.applyAcceptedCookies(
+      [cookieA], into: storage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-A", matching: storage, now: now)
+
+    let favA = makeMarker(id: 1034, title: "Private Fav A", isPublic: false, reviewStatus: "PENDING")
+    let favPayload = try JSONEncoder().encode([favA])
+    let marker404Gate = DeferredFetchGate()
+    let cache = OfflinePlaceCache(
+      directory: dir,
+      evictionDefaultsKey: evictionKey,
+      beforeFavoritesReadHook: {
+        let shouldFail = failOnFirstFavoritesRead.withLock { flag -> Bool in
+          let current = flag
+          flag = false
+          return current
+        }
+        if shouldFail { failReads.withLock { $0 = true } }
+      })
+    let api = AccountAPI(baseURL: origin, session: URLSession(configuration: config), cookieVault: vault)
+    let liveStorage = try #require(api.session.configuration.httpCookieStorage)
+
+    // 1. R21 P2 #1: Authenticated place-link lookup gets suspended mid-flight, then returns 404.
+    // Late 404 MUST evict marker 1035 WITHOUT calling reloadLibrary() to repopulate withheld rows.
+    let store1 = AccountStore(api: api, offlineCache: cache, initialLanguage: "en")
+    R17SwitchAndTransientProtocol.configure(
+      host: host, mode: .validMeA, favoritesData: favPayload, marker404Gate: marker404Gate)
+    await store1.restore()
+    await store1.loadLibrary()
+    #expect(store1.user?.publicId == "owner-A")
+    #expect(store1.bookmarks.map(\.id) == [1034])
+
+    let public404API = StubMarkerService(baseURL: origin, outcome: .failure(PlaceFailure.unavailable))
+    let link = try #require(PlaceLink(url: URL(string: "https://lycoris-map.com/maps?markerId=1035")!))
+    let linkTask = Task {
+      await PlaceLinkResolver.resolve(
+        link: link, account: store1, markerAPI: public404API, offlineCache: cache)
+    }
+    await marker404Gate.waitUntilEntered()
+
+    failReads.withLock { $0 = true }
+    #expect(!store1.revalidateActiveSession())
+    #expect(store1.bookmarks.isEmpty)
+
+    await marker404Gate.resume(with: .success(Data()))
+    let resolution = await linkTask.value
+    #expect(resolution == .failed(.unavailable))
+    try await Task.sleep(for: .milliseconds(40))
+    #expect(store1.bookmarks.isEmpty)
+
+    // 2. R21 P2 #2: Suspension during FIRST cold-start offline loadOfflineFavorites preserves
+    // owner A even before offlineCachedOwner is assigned; subsequent switch to B wipes A on disk.
+    failReads.withLock { $0 = false }
+    let genA = await cache.currentPrivateGeneration()
+    await cache.saveFavorites(
+      [favA], origin: origin, owner: "owner-A", language: "en", generation: genA,
+      isAuthorized: { true })
+    let offlineStore = AccountStore(api: api, offlineCache: cache, initialLanguage: "en")
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .offline)
+    failOnFirstFavoritesRead.withLock { $0 = true }
+    await offlineStore.restore()
+    #expect(offlineStore.offlineCachedOwner == nil)
+    #expect(offlineStore.bookmarks.isEmpty)
+
+    // Keychain recovers under owner B -> owner-switch check MUST detect A != B and wipe A's snapshot!
+    failReads.withLock { $0 = false }
+    let cookieB = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "tok-B", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    try vault.applyAcceptedCookies(
+      [cookieB], into: liveStorage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName),
+      replacingSession: true, now: now)
+    vault.saveOwner("owner-B", matching: liveStorage, now: now)
+    #expect(offlineStore.revalidateOfflineOwner() == nil)
+    await offlineStore.flushPendingCacheOperations()
+    let wipedAOnSwitch = await cache.loadFavorites(
+      origin: origin, owner: "owner-A", language: "en", isAuthorized: { true })
+    #expect(wipedAOnSwitch == nil)
+
+    // 3. R21 P2 #3: Failed clearPrivateData() deletion persists durable wipe watermark BEFORE I/O,
+    // suppressing pre-expiry snapshots even after filesystem recovery, relaunch, and same-owner re-login.
+    let failingClearDir = tempDir("r21-failed-clear")
+    defer { try? FileManager.default.removeItem(at: failingClearDir) }
+    let failingClearKey = "com.lycoris.maps.offline-cache.evictions.test.failclear.\(id)"
+    defer { UserDefaults.standard.removeObject(forKey: failingClearKey) }
+    let failingCache = OfflinePlaceCache(
+      directory: failingClearDir,
+      evictionDefaultsKey: failingClearKey,
+      removeFile: { _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES)) })
+    let preExpiryGen = await failingCache.currentPrivateGeneration()
+    await failingCache.saveFavorites(
+      [favA], origin: origin, owner: "owner-A", language: "en", generation: preExpiryGen,
+      isAuthorized: { true })
+    // Expiry triggers clearPrivateData(), but file deletion fails with EACCES.
+    await failingCache.clearPrivateData()
+
+    // Simulate relaunch + recovered filesystem + new valid session for the SAME owner-A.
+    let recoveredCache = OfflinePlaceCache(
+      directory: failingClearDir, evictionDefaultsKey: failingClearKey)
+    let staleAfterRelogin = await recoveredCache.loadFavorites(
+      origin: origin, owner: "owner-A", language: "en", isAuthorized: { true })
+    #expect(staleAfterRelogin == nil)
+
+    // A fresh post-relogin snapshot receives a strictly higher savedSeq and loads normally.
+    let freshFav = makeMarker(
+      id: 1036, title: "Fresh Post-Relogin Fav", isPublic: false, reviewStatus: "PENDING")
+    let postReloginGen = await recoveredCache.currentPrivateGeneration()
+    await recoveredCache.saveFavorites(
+      [freshFav], origin: origin, owner: "owner-A", language: "en", generation: postReloginGen,
+      isAuthorized: { true })
+    let loadedFresh = await recoveredCache.loadFavorites(
+      origin: origin, owner: "owner-A", language: "en", isAuthorized: { true })
+    #expect(loadedFresh?.map(\.id) == [1036])
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()
@@ -2647,6 +2823,7 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     let mode: Mode
     let favoritesData: Data?
     let favoriteGate: DeferredFetchGate?
+    let marker404Gate: DeferredFetchGate?
   }
   private static let configs = Mutex<[String: Config]>([:])
 
@@ -2654,10 +2831,13 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
     host: String,
     mode: Mode,
     favoritesData: Data? = nil,
-    favoriteGate: DeferredFetchGate? = nil
+    favoriteGate: DeferredFetchGate? = nil,
+    marker404Gate: DeferredFetchGate? = nil
   ) {
     configs.withLock {
-      $0[host] = Config(mode: mode, favoritesData: favoritesData, favoriteGate: favoriteGate)
+      $0[host] = Config(
+        mode: mode, favoritesData: favoritesData, favoriteGate: favoriteGate,
+        marker404Gate: marker404Gate)
     }
   }
 
@@ -2693,6 +2873,20 @@ private final class R17SwitchAndTransientProtocol: URLProtocol, @unchecked Senda
         } catch {
           proto.client?.urlProtocol(proto, didFailWithError: error)
         }
+      }
+      return
+    }
+
+    if url.path.contains("api/markers/1035"), let gate = config?.marker404Gate {
+      nonisolated(unsafe) let proto = self
+      Task {
+        _ = try? await gate.enter()
+        let response = HTTPURLResponse(
+          url: url, statusCode: 404, httpVersion: "HTTP/1.1",
+          headerFields: ["Content-Type": "application/json"])!
+        proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+        proto.client?.urlProtocol(proto, didLoad: Data(#"{"code":404}"#.utf8))
+        proto.client?.urlProtocolDidFinishLoading(proto)
       }
       return
     }

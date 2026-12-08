@@ -41,6 +41,7 @@ final class AccountStore {
   @ObservationIgnored private var suspendedOfflineOwner: String?
   @ObservationIgnored private var hasSuspendedOfflineSession = false
   @ObservationIgnored private var privateViewGeneration: UInt64 = 0
+  var currentPrivateViewGeneration: UInt64 { privateViewGeneration }
   private var libraryGeneration = UUID()
   private var detailGeneration = UUID()
   private var identityGeneration = UUID()
@@ -230,8 +231,8 @@ final class AccountStore {
   /// updates, and closes any open private detail during a transient Keychain read outage WITHOUT
   /// wiping credentials, live cookies, or on-device private disk caches. Remembers any offline
   /// owner so a subsequent confirmed `.expired` or owner switch still wipes private disk data.
-  private func suspendPrivateView() {
-    let activeOfflineOwner = offlineCachedOwner ?? selectedOfflineOwner
+  private func suspendPrivateView(offlineOwner: String? = nil) {
+    let activeOfflineOwner = offlineCachedOwner ?? selectedOfflineOwner ?? offlineOwner
     if let activeOfflineOwner {
       suspendedOfflineOwner = activeOfflineOwner
     }
@@ -353,6 +354,11 @@ final class AccountStore {
     errorMessage: String? = nil
   ) async {
     guard let cache = offlineCache, let origin = api.baseURL else { return }
+    // Remember the validated owner immediately before any suspension point so a transient
+    // Keychain outage or concurrent cancellation mid-read never loses the owner on later switch/expiry.
+    if offlineCachedOwner == nil {
+      suspendedOfflineOwner = owner
+    }
     await flushPendingCacheOperations()
     let ownerCheck = persistedOwnerAuthorizer(for: owner)
     var target = targetLanguage
@@ -372,7 +378,7 @@ final class AccountStore {
         hasVerifiedIdentity = verifiedBefore
         return
       case .temporarilyUnavailable:
-        suspendPrivateView()
+        suspendPrivateView(offlineOwner: owner)
         return
       }
       let cached = await cache.loadFavorites(
@@ -405,7 +411,7 @@ final class AccountStore {
         hasVerifiedIdentity = verifiedBefore
         return
       case .temporarilyUnavailable:
-        suspendPrivateView()
+        suspendPrivateView(offlineOwner: owner)
         return
       }
     }
@@ -957,9 +963,16 @@ final class AccountStore {
 
   /// Evicts a marker denied with an authenticated 404 from this owner's in-memory library
   /// and all-language offline favorite snapshots so it cannot be reopened offline later.
-  func removeUnavailableMarker(_ id: Int64, owner: String, token: UUID) async {
+  /// Pass the pre-request `expectedPrivateViewGeneration` so a late 404 arriving after
+  /// `suspendPrivateView()` evicts the marker without reloading rows into a suspended view.
+  func removeUnavailableMarker(
+    _ id: Int64,
+    owner: String,
+    token: UUID,
+    expectedPrivateViewGeneration: UInt64? = nil
+  ) async {
     guard matches(owner, token) else { return }
-    let startSuspension = privateViewGeneration
+    let startSuspension = expectedPrivateViewGeneration ?? privateViewGeneration
     recordMarkerEviction(id)
     libraryTask?.cancel()
     libraryGeneration = UUID()
