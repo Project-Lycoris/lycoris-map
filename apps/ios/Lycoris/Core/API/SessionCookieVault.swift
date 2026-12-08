@@ -46,12 +46,22 @@ struct SessionCookieVault: Sendable {
   typealias KeychainReader = @Sendable ([String: Any]) -> (OSStatus, Data?)
   typealias KeychainDeleter = @Sendable ([String: Any]) -> OSStatus
 
+  enum RestoreResult: Equatable, Sendable {
+    case completed
+    case temporarilyUnavailable(OSStatus)
+  }
+
+  private final class RestoreTracker: Sendable {
+    let pending = Mutex<Bool>(false)
+  }
+
   let origin: URL
   let service: String
   let installSentinelKey: String
   private let writeKeychain: KeychainWriter
   private let readKeychain: KeychainReader
   private let deleteKeychain: KeychainDeleter
+  private let restoreTracker = RestoreTracker()
   static let defaultSessionCookieName = "LYCORIS_SESSION"
   static let defaultService = "com.lycoris.maps.session-cookies"
   static let defaultInstallSentinelKey = "com.lycoris.maps.session-cookies.installed"
@@ -129,34 +139,50 @@ struct SessionCookieVault: Sendable {
     ]
   }
 
-  func restore(into storage: HTTPCookieStorage, now: Date = Date()) {
+  @discardableResult
+  func restore(into storage: HTTPCookieStorage, now: Date = Date()) -> RestoreResult {
     Self.vaultLock.withLock { _ in
-      // Legacy shared cookies live inside the app container and vanish on uninstall, so
-      // their presence when the sentinel is absent proves an in-place upgrade rather than
-      // a fresh reinstall.
-      let hadLegacyCookies = !matchingCookies(in: HTTPCookieStorage.shared).isEmpty
-      purgeLegacySharedCookies()
-      if !UserDefaults.standard.bool(forKey: installSentinelKey) {
-        if !hadLegacyCookies {
-          // Keychain items survive app uninstall on iOS; wipe stale sessions on fresh install.
-          // Only mark the sentinel complete once deletion actually succeeds so a transient
-          // Keychain error retries the wipe on the next launch instead of restoring old data.
-          let serviceQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-          ]
-          let status = deleteKeychain(serviceQuery)
-          for cookie in matchingCookies(in: storage) { storage.deleteCookie(cookie) }
-          if status == errSecSuccess || status == errSecItemNotFound {
-            UserDefaults.standard.set(true, forKey: installSentinelKey)
-            UserDefaults.standard.removeObject(forKey: pendingWipeKey)
-          }
-          return
-        }
-        UserDefaults.standard.set(true, forKey: installSentinelKey)
-      }
-      restoreSnapshot(into: storage, now: now)
+      restoreUnlocked(into: storage, now: now)
     }
+  }
+
+  private func restoreUnlocked(into storage: HTTPCookieStorage, now: Date = Date()) -> RestoreResult
+  {
+    // Legacy shared cookies live inside the app container and vanish on uninstall, so
+    // their presence when the sentinel is absent proves an in-place upgrade rather than
+    // a fresh reinstall.
+    let hadLegacyCookies = !matchingCookies(in: HTTPCookieStorage.shared).isEmpty
+    purgeLegacySharedCookies()
+    if !UserDefaults.standard.bool(forKey: installSentinelKey) {
+      if !hadLegacyCookies {
+        // Keychain items survive app uninstall on iOS; wipe stale sessions on fresh install.
+        // Only mark the sentinel complete once deletion actually succeeds so a transient
+        // Keychain error retries the wipe on the next launch instead of restoring old data.
+        let serviceQuery: [String: Any] = [
+          kSecClass as String: kSecClassGenericPassword,
+          kSecAttrService as String: service,
+        ]
+        let status = deleteKeychain(serviceQuery)
+        for cookie in matchingCookies(in: storage) { storage.deleteCookie(cookie) }
+        if status == errSecSuccess || status == errSecItemNotFound {
+          UserDefaults.standard.set(true, forKey: installSentinelKey)
+          UserDefaults.standard.removeObject(forKey: pendingWipeKey)
+          restoreTracker.pending.withLock { $0 = false }
+          return .completed
+        }
+        restoreTracker.pending.withLock { $0 = true }
+        return .temporarilyUnavailable(status)
+      }
+      UserDefaults.standard.set(true, forKey: installSentinelKey)
+    }
+    return restoreSnapshotUnlocked(into: storage, now: now)
+  }
+
+  private func ensureRestoredUnlocked(
+    into storage: HTTPCookieStorage, now: Date = Date()
+  ) -> RestoreResult {
+    guard restoreTracker.pending.withLock({ $0 }) else { return .completed }
+    return restoreUnlocked(into: storage, now: now)
   }
 
   private func matchingCookies(in storage: HTTPCookieStorage) -> [HTTPCookie] {
@@ -198,14 +224,29 @@ struct SessionCookieVault: Sendable {
     _ = flushPendingWipe()
   }
 
-  private func restoreSnapshot(into storage: HTTPCookieStorage, now: Date = Date()) {
+  private func restoreSnapshotUnlocked(
+    into storage: HTTPCookieStorage, now: Date = Date()
+  ) -> RestoreResult {
     // Honor any durable revocation wipe that could not complete while Keychain I/O was unavailable.
     if UserDefaults.standard.bool(forKey: pendingWipeKey) {
       for cookie in matchingCookies(in: storage) { storage.deleteCookie(cookie) }
       _ = flushPendingWipe()
-      return
+      restoreTracker.pending.withLock { $0 = false }
+      return .completed
     }
-    guard let payload = loadStoredPayload() else { return }
+    let payload: StoredVaultPayload
+    switch readStoredPayload() {
+    case .found(let found):
+      payload = found
+    case .notFound:
+      restoreTracker.pending.withLock { $0 = false }
+      return .completed
+    case .unreadable(let status):
+      // Keep restore pending so the next request or revalidation retries once Keychain recovers
+      // instead of sending a cookieless /api/me that triggers a bogus 401 expiry.
+      restoreTracker.pending.withLock { $0 = true }
+      return .temporarilyUnavailable(status)
+    }
     let cookies = Self.cookies(from: payload.cookies, now: now)
     // The snapshot also records an empty jar after logout, overriding any stale cookies.
     for cookie in matchingCookies(in: storage) { storage.deleteCookie(cookie) }
@@ -242,11 +283,33 @@ struct SessionCookieVault: Sendable {
         _ = writeKeychain(key, attributes)
       }
     }
+    restoreTracker.pending.withLock { $0 = false }
+    return .completed
   }
 
   func cookies(from storage: HTTPCookieStorage, for url: URL) -> [HTTPCookie] {
     Self.vaultLock.withLock { _ in
       storage.cookies(for: url) ?? []
+    }
+  }
+
+  /// Retries any incomplete cold-start cookie restoration under `vaultLock` before reading
+  /// outbound cookies for `url`. When `requireRestored` is `true` and Keychain is still
+  /// transiently unreadable, throws `SessionStorageFailure` so session-reading requests like
+  /// `/api/me` never go out cookieless and trigger a bogus 401 wipe of valid persisted credentials.
+  func outboundCookies(
+    from storage: HTTPCookieStorage,
+    for url: URL,
+    requireRestored: Bool = true,
+    now: Date = Date()
+  ) throws -> [HTTPCookie] {
+    try Self.vaultLock.withLock { _ in
+      if case .temporarilyUnavailable(let status) = ensureRestoredUnlocked(into: storage, now: now),
+        requireRestored
+      {
+        throw SessionStorageFailure(status: status)
+      }
+      return storage.cookies(for: url) ?? []
     }
   }
 
@@ -275,6 +338,11 @@ struct SessionCookieVault: Sendable {
     now: Date = Date()
   ) throws {
     try Self.vaultLock.withLock { _ in
+      if !replacingSession,
+        case .temporarilyUnavailable(let status) = ensureRestoredUnlocked(into: storage, now: now)
+      {
+        throw SessionStorageFailure(status: status)
+      }
       let priorCookies = matchingCookies(in: storage)
       let revoked = incoming.filter {
         !$0.isSessionOnly && ($0.expiresDate ?? .distantFuture) <= now
@@ -448,9 +516,10 @@ struct SessionCookieVault: Sendable {
     ]
     let status = writeKeychain(key, attributes)
     guard status == errSecSuccess else { throw SessionStorageFailure(status: status) }
-    // A fresh accepted login/register cleanly replaces any prior revoked jar.
+    // A fresh accepted login/register cleanly replaces any prior revoked jar or pending cold-start restore.
     if sessionCookie != nil {
       UserDefaults.standard.removeObject(forKey: pendingWipeKey)
+      restoreTracker.pending.withLock { $0 = false }
     }
   }
 
@@ -478,6 +547,7 @@ struct SessionCookieVault: Sendable {
       // the single atomic vault payload so cookie, identification, and owner never diverge.
       guard !UserDefaults.standard.bool(forKey: pendingWipeKey),
         let storage,
+        case .completed = ensureRestoredUnlocked(into: storage, now: now),
         case .found(let prior) = readStoredPayload()
       else { return }
       let resolvedId = Self.resolvedIdentification(from: prior)
@@ -517,6 +587,9 @@ struct SessionCookieVault: Sendable {
       guard !UserDefaults.standard.bool(forKey: pendingWipeKey), let storage else {
         return .expired
       }
+      if case .temporarilyUnavailable = ensureRestoredUnlocked(into: storage, now: now) {
+        return .temporarilyUnavailable
+      }
       let payload: StoredVaultPayload
       switch readStoredPayload() {
       case .found(let found):
@@ -554,6 +627,9 @@ struct SessionCookieVault: Sendable {
     Self.vaultLock.withLock { _ in
       guard !UserDefaults.standard.bool(forKey: pendingWipeKey), let storage else {
         return .expired
+      }
+      if case .temporarilyUnavailable = ensureRestoredUnlocked(into: storage, now: now) {
+        return .temporarilyUnavailable
       }
       let payload: StoredVaultPayload
       switch readStoredPayload() {
@@ -665,6 +741,7 @@ struct SessionCookieVault: Sendable {
       } else {
         UserDefaults.standard.set(true, forKey: pendingWipeKey)
       }
+      restoreTracker.pending.withLock { $0 = false }
     }
   }
 

@@ -2077,15 +2077,20 @@ struct Release120Tests {
     #expect(store.selectedOfflineOwner == "owner-A")
 
     // Transient Keychain read outage in offline mode: foreground revalidation AND offline restore
-    // retry MUST close open detail & deny access WITHOUT calling expire() or wiping credentials.
+    // retry MUST close open detail, withhold in-memory offline rows, & deny access WITHOUT calling
+    // expire() or wiping credentials/disk cache.
     failReads.withLock { $0 = true }
     #expect(!store.revalidateActiveSession())
     #expect(store.selectedMarker == nil)
     #expect(store.selectedOfflineOwner == nil)
+    #expect(store.bookmarks.isEmpty)
+    #expect(store.offlineCachedOwner == nil)
     #expect(!(liveStorage.cookies(for: origin) ?? []).isEmpty)
 
     await store.restore()
     #expect(store.selectedMarker == nil)
+    #expect(store.bookmarks.isEmpty)
+    #expect(store.offlineCachedOwner == nil)
     #expect(!(liveStorage.cookies(for: origin) ?? []).isEmpty)
 
     // Keychain recovers: session + disk cache are completely intact and reload cleanly offline.
@@ -2106,6 +2111,7 @@ struct Release120Tests {
     failReads.withLock { $0 = true }
     await store.loadLibrary()
     #expect(store.selectedMarker == nil)
+    #expect(store.bookmarks.isEmpty)
     #expect(store.user?.publicId == "owner-A")
     #expect(!(liveStorage.cookies(for: origin) ?? []).isEmpty)
 
@@ -2139,6 +2145,110 @@ struct Release120Tests {
     await freshMidStore.loadLibrary()
     #expect(freshMidStore.user?.publicId == "owner-A")
     #expect(freshMidStore.bookmarks.map(\.id) == [1030])
+  }
+
+  // MARK: - R19 P2 #2: Cold-Start Transient Keychain Outage Retries Restore Without Bogus 401 Wipe
+
+  @Test func coldStartTransientKeychainFailureRetriesRestoreBeforeMeAndPreservesSession()
+    async throws
+  {
+    let dir = tempDir("r19-cold-start-keychain")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let host = "r19-cold-start-\(UUID().uuidString.lowercased()).example.test"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+
+    // Seed a valid persisted Keychain session + cached offline favorite from an earlier launch.
+    let failReads = Mutex<Bool>(false)
+    let makeVault: () -> SessionCookieVault = {
+      SessionCookieVault(
+        origin: origin, service: service, installSentinelKey: sentinel,
+        readKeychain: { query in
+          if failReads.withLock({ $0 }) {
+            return (errSecInteractionNotAllowed, nil)
+          }
+          var item: CFTypeRef?
+          let status = SecItemCopyMatching(query as CFDictionary, &item)
+          return (status, item as? Data)
+        })
+    }
+    let seedVault = makeVault()
+    defer {
+      failReads.withLock { $0 = false }
+      seedVault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+      R17SwitchAndTransientProtocol.clear(host: host)
+    }
+
+    let seedStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    let cookieA = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "tok-A", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    try seedVault.applyAcceptedCookies(
+      [cookieA], into: seedStorage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    seedVault.saveOwner("owner-A", matching: seedStorage, now: now)
+
+    let favMarker = makeMarker(
+      id: 1031, title: "Cold Start Private Fav", isPublic: false, reviewStatus: "PENDING")
+    let cache = OfflinePlaceCache(directory: dir)
+    let gen = await cache.currentPrivateGeneration()
+    await cache.saveFavorites(
+      [favMarker], origin: origin, owner: "owner-A", language: "en", generation: gen,
+      isAuthorized: { true })
+
+    // Simulate cold start #1 (online recovery): Keychain is transiently unreadable at init AND
+    // during the first restore() attempt. The empty ephemeral jar MUST NOT trigger a cookieless
+    // /api/me -> 401 -> expire() wipe of the valid persisted session.
+    failReads.withLock { $0 = true }
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .validMeA)
+    let coldConfig1 = URLSessionConfiguration.ephemeral
+    coldConfig1.protocolClasses = [R17SwitchAndTransientProtocol.self]
+    let coldVault1 = makeVault()
+    let coldAPI1 = AccountAPI(
+      baseURL: origin, session: URLSession(configuration: coldConfig1), cookieVault: coldVault1,
+      restoreFromVault: true)
+    let coldStore1 = AccountStore(api: coldAPI1, offlineCache: cache, initialLanguage: "en")
+
+    await coldStore1.restore()
+    #expect(coldStore1.user == nil)
+    #expect(coldStore1.bookmarks.isEmpty)
+
+    // Keychain recovers -> next restore() retries cookie restoration BEFORE sending /api/me,
+    // attaches LYCORIS_SESSION=tok-A, and signs owner-A in seamlessly.
+    failReads.withLock { $0 = false }
+    await coldStore1.restore()
+    #expect(coldStore1.user?.publicId == "owner-A")
+
+    // Simulate cold start #2 (offline recovery): Keychain unreadable at init, then recovers offline.
+    failReads.withLock { $0 = true }
+    R17SwitchAndTransientProtocol.configure(host: host, mode: .offline)
+    let coldConfig2 = URLSessionConfiguration.ephemeral
+    coldConfig2.protocolClasses = [R17SwitchAndTransientProtocol.self]
+    let coldVault2 = makeVault()
+    let coldAPI2 = AccountAPI(
+      baseURL: origin, session: URLSession(configuration: coldConfig2), cookieVault: coldVault2,
+      restoreFromVault: true)
+    let coldStore2 = AccountStore(api: coldAPI2, offlineCache: cache, initialLanguage: "en")
+
+    await coldStore2.restore()
+    #expect(coldStore2.user == nil)
+    #expect(coldStore2.bookmarks.isEmpty)
+
+    // Keychain recovers while device stays offline -> lazy restore populates cookies and serves
+    // the preserved offline favorites snapshot cleanly.
+    failReads.withLock { $0 = false }
+    #expect(coldStore2.revalidateOfflineOwner() == "owner-A")
+    await coldStore2.restore()
+    #expect(coldStore2.offlineCachedOwner == "owner-A")
+    #expect(coldStore2.bookmarks.map(\.id) == [1031])
   }
 
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry

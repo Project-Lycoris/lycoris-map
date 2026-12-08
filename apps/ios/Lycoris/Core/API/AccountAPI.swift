@@ -110,7 +110,8 @@ struct AccountAPI: AccountServing {
   init(
     baseURL: URL? = (try? AppConfiguration.bundled())?.apiBaseURL,
     session: URLSession? = nil,
-    cookieVault injectedVault: SessionCookieVault? = nil
+    cookieVault injectedVault: SessionCookieVault? = nil,
+    restoreFromVault: Bool? = nil
   ) {
     self.baseURL = baseURL
     cookieVault = injectedVault ?? (session == nil ? baseURL.map { SessionCookieVault(origin: $0) } : nil)
@@ -126,8 +127,11 @@ struct AccountAPI: AccountServing {
     // so an offline login cannot hold its nondismissable sheet through two waits.
     configuration.waitsForConnectivity = false
     configuration.timeoutIntervalForResource = 60
-    if session == nil, let ephemeralStorage { cookieVault?.restore(into: ephemeralStorage) }
-    self.cookieStorage = session == nil ? ephemeralStorage : session?.configuration.httpCookieStorage
+    let targetStorage = session == nil ? ephemeralStorage : session?.configuration.httpCookieStorage
+    if restoreFromVault ?? (session == nil), let targetStorage {
+      _ = cookieVault?.restore(into: targetStorage)
+    }
+    self.cookieStorage = targetStorage
     self.session = session ?? URLSession(configuration: configuration)
   }
 
@@ -191,9 +195,17 @@ struct AccountAPI: AccountServing {
     // Disable automatic URLSession cookie mutation so unvalidated in-flight Set-Cookie headers
     // can never pollute live storage or concurrent Keychain snapshots before envelope validation.
     request.httpShouldHandleCookies = false
+    let requiresRestoredSession = ![
+      "api/login", "api/register", "api/auth/email-code", "api/auth/reset-password",
+    ].contains(input.path)
     if let requestURL = request.url, let storage = cookieStorage {
-      let outbound =
-        cookieVault?.cookies(from: storage, for: requestURL) ?? (storage.cookies(for: requestURL) ?? [])
+      let outbound: [HTTPCookie]
+      if let cookieVault {
+        outbound = try cookieVault.outboundCookies(
+          from: storage, for: requestURL, requireRestored: requiresRestoredSession)
+      } else {
+        outbound = storage.cookies(for: requestURL) ?? []
+      }
       for (header, value) in HTTPCookie.requestHeaderFields(with: outbound) {
         request.setValue(value, forHTTPHeaderField: header)
       }

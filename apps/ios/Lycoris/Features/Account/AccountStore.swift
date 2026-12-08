@@ -183,11 +183,15 @@ final class AccountStore {
               hasVerifiedIdentity = false
             }
           case .temporarilyUnavailable:
-            // Transient Keychain read failure: close any open private detail and cancel offline
-            // cache loads without wiping credentials or disk cache so retry recovers cleanly.
+            // Transient Keychain read failure: withhold in-memory private rows, close open detail,
+            // and cancel offline cache loads without wiping credentials or disk cache so retry recovers.
             libraryTask?.cancel()
             libraryGeneration = UUID()
-            closeDetail()
+            suspendPrivateView()
+          }
+        } else {
+          if revalidateActiveSession(), !libraryLoading, !hasLoadedBookmarks, bookmarks.isEmpty {
+            reloadLibrary()
           }
         }
       }
@@ -215,9 +219,27 @@ final class AccountStore {
     return revalidateOfflineOwner() != nil
   }
 
+  /// Temporarily withholds in-memory private rows and closes any open private detail during
+  /// a transient Keychain read outage WITHOUT wiping credentials, live cookies, or on-device
+  /// private disk caches, so subsequent recovery reloads cleanly once Keychain becomes readable.
+  private func suspendPrivateView() {
+    let hadOfflineView = offlineCachedOwner != nil || selectedOfflineOwner != nil
+    closeDetail()
+    bookmarks = []
+    created = []
+    submissions = []
+    avatar = nil
+    bookmarkOverrides.removeAll()
+    hasLoadedBookmarks = false
+    offlineCachedOwner = nil
+    if hadOfflineView {
+      onOfflineFavoritesInvalidated?()
+    }
+  }
+
   /// Evaluates in one atomic check whether signed-in `owner` may read offline private cache.
-  /// On genuine local expiry, expires the session; on transient Keychain unavailability, closes
-  /// any open private detail without wiping credentials so recovery succeeds on retry.
+  /// On genuine local expiry, expires the session; on transient Keychain unavailability,
+  /// withholds in-memory private rows and closes open detail without wiping credentials.
   private func authorizeLibraryOfflineFallback(for owner: String) -> Bool {
     switch api.localSessionState(for: owner) {
     case .valid(let offlinePrivateAllowed):
@@ -226,15 +248,15 @@ final class AccountStore {
       expire()
       return false
     case .temporarilyUnavailable:
-      closeDetail()
+      suspendPrivateView()
       return false
     }
   }
 
   /// Revalidates that an unexpired local session cookie backs either the live signed-in user
   /// or the read-only offline cache. Immediately expires and wipes private state if genuinely
-  /// expired; on transient Keychain unavailability, denies private access and closes any open
-  /// private detail without wiping credentials so recovery succeeds on retry.
+  /// expired; on transient Keychain unavailability, withholds in-memory private rows and closes
+  /// open detail without wiping credentials so recovery succeeds on retry.
   @discardableResult
   func revalidateActiveSession() -> Bool {
     if let owner = user?.publicId {
@@ -245,7 +267,7 @@ final class AccountStore {
         expire()
         return false
       case .temporarilyUnavailable:
-        closeDetail()
+        suspendPrivateView()
         return false
       }
     }
@@ -255,7 +277,7 @@ final class AccountStore {
   /// Revalidates that an unexpired persisted session cookie still backs the offline cache.
   /// If the local cookie has genuinely expired or belongs to another owner, immediately wipes
   /// read-only favorites, offline selections, and private disk snapshots. On transient Keychain
-  /// unavailability, closes any open private detail and denies access without wiping credentials.
+  /// unavailability, withholds in-memory offline rows and closes open detail without wiping credentials.
   @discardableResult
   func revalidateOfflineOwner() -> String? {
     guard user == nil else { return nil }
@@ -276,7 +298,7 @@ final class AccountStore {
       }
       return nil
     case .temporarilyUnavailable:
-      closeDetail()
+      suspendPrivateView()
       return nil
     }
   }
@@ -326,7 +348,7 @@ final class AccountStore {
         hasVerifiedIdentity = verifiedBefore
         return
       case .temporarilyUnavailable:
-        closeDetail()
+        suspendPrivateView()
         return
       }
       let cached = await cache.loadFavorites(
@@ -339,7 +361,7 @@ final class AccountStore {
       else { return }
       // Re-verify cookie proof right after async cache I/O AND before any language-switch retry
       // so an expiry during the read immediately clears state without starting a second read,
-      // while a transient Keychain outage closes open detail without wiping credentials.
+      // while a transient Keychain outage withholds in-memory rows without wiping credentials.
       switch api.persistedSessionOwnerState() {
       case .valid(let validOwner) where validOwner == owner:
         if target != language {
@@ -357,7 +379,7 @@ final class AccountStore {
         hasVerifiedIdentity = verifiedBefore
         return
       case .temporarilyUnavailable:
-        closeDetail()
+        suspendPrivateView()
         return
       }
     }
