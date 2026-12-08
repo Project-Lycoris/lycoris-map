@@ -11,7 +11,25 @@ actor OfflinePlaceCache {
 
   private struct CachedSnapshot: Codable {
     let savedAt: Date
+    let savedSeq: UInt64?
     let markers: [Marker]
+
+    init(savedAt: Date, savedSeq: UInt64? = nil, markers: [Marker]) {
+      self.savedAt = savedAt
+      self.savedSeq = savedSeq
+      self.markers = markers
+    }
+  }
+
+  private struct PersistedEvictionState: Codable {
+    var nextSeq: UInt64 = 0
+    /// Per `(origin, owner)` map of `markerID -> evictionSeq`.
+    /// Any snapshot with `(savedSeq ?? 0) <= evictionSeq` suppresses `markerID`,
+    /// while a fresher authoritative snapshot written at `savedSeq > evictionSeq` restores it
+    /// ONLY for that refreshed language without un-suppressing stale sibling language snapshots.
+    var privateEvictions: [String: [Int64: UInt64]] = [:]
+    /// Per `origin` map of `markerID -> evictionSeq` for confirmed public 404s.
+    var publicEvictions: [String: [Int64: UInt64]] = [:]
   }
 
   private let directory: URL
@@ -20,9 +38,8 @@ actor OfflinePlaceCache {
   private var publicGeneration = UUID()
   private var publicEvictionClock: UInt64 = 0
   private var publicEvictions: [String: UInt64] = [:]
-  private var publicEvictedIDs: [String: Set<Int64>] = [:]
   private var privateGeneration = UUID()
-  private var privateEvictedIDs: [String: Set<Int64>] = [:]
+  private var evictionState: PersistedEvictionState
   private var beforePublicReadHook: (@Sendable () async -> Void)?
   private var beforeFavoritesReadHook: (@Sendable () async -> Void)?
   private var beforeRemoveFavoriteHook: (@Sendable () async -> Void)?
@@ -45,9 +62,9 @@ actor OfflinePlaceCache {
     self.directory = resolvedDirectory
     self.maxPublicMarkers = max(1, maxPublicMarkers)
     let defaultsKey =
-      "com.lycoris.maps.offline-cache.private-evictions.\(Self.hashKey(resolvedDirectory.standardizedFileURL.path))"
+      "com.lycoris.maps.offline-cache.evictions-v2.\(Self.hashKey(resolvedDirectory.standardizedFileURL.path))"
     self.evictionDefaultsKey = defaultsKey
-    self.privateEvictedIDs = Self.loadPersistedPrivateEvictions(forKey: defaultsKey)
+    self.evictionState = Self.loadPersistedEvictionState(forKey: defaultsKey)
     self.beforePublicReadHook = beforePublicReadHook
     self.beforeFavoritesReadHook = beforeFavoritesReadHook
     self.beforeRemoveFavoriteHook = beforeRemoveFavoriteHook
@@ -81,29 +98,39 @@ actor OfflinePlaceCache {
     guard !publicOnly.isEmpty else { return }
     let file = publicFileURL(origin: origin, language: language)
     let originKey = Self.hashKey(origin.absoluteString)
-    let evicted = publicEvictedIDs[originKey] ?? []
+    let evictedMap = evictionState.publicEvictions[originKey] ?? [:]
     var merged: [Marker] = publicOnly
     var seen = Set(publicOnly.map(\.id))
-    if let existing = decodeSnapshot(at: file)?.markers {
-      for marker in existing where !evicted.contains(marker.id) && seen.insert(marker.id).inserted {
-        merged.append(marker)
+    if let existingSnapshot = decodeSnapshot(at: file) {
+      let existingSeq = existingSnapshot.savedSeq ?? 0
+      for marker in existingSnapshot.markers {
+        if let evictedAt = evictedMap[marker.id], existingSeq <= evictedAt { continue }
+        if seen.insert(marker.id).inserted {
+          merged.append(marker)
+        }
       }
     }
     if merged.count > maxPublicMarkers {
       merged = Array(merged.prefix(maxPublicMarkers))
     }
-    if writeSnapshot(CachedSnapshot(savedAt: Date(), markers: merged), to: file, isPrivate: false) {
-      for marker in publicOnly {
-        publicEvictedIDs[originKey]?.remove(marker.id)
-      }
-    }
+    let writeSeq = nextSequenceNumber()
+    _ = writeSnapshot(
+      CachedSnapshot(savedAt: Date(), savedSeq: writeSeq, markers: merged),
+      to: file, isPrivate: false)
   }
 
   func loadPublicMarkers(in bounds: [MarkerBounds], origin: URL, language: String) -> [Marker] {
     let file = publicFileURL(origin: origin, language: language)
     guard let snapshot = decodeSnapshot(at: file) else { return [] }
-    let evicted = publicEvictedIDs[Self.hashKey(origin.absoluteString)] ?? []
-    let visible = evicted.isEmpty ? snapshot.markers : snapshot.markers.filter { !evicted.contains($0.id) }
+    let evictedMap = evictionState.publicEvictions[Self.hashKey(origin.absoluteString)] ?? [:]
+    let snapshotSeq = snapshot.savedSeq ?? 0
+    let visible =
+      evictedMap.isEmpty
+      ? snapshot.markers
+      : snapshot.markers.filter { marker in
+        guard let evictedAt = evictedMap[marker.id] else { return true }
+        return snapshotSeq > evictedAt
+      }
     guard !bounds.isEmpty else { return visible }
     return visible.filter { marker in
       bounds.contains { b in
@@ -117,10 +144,15 @@ actor OfflinePlaceCache {
     if let beforePublicReadHook {
       await beforePublicReadHook()
     }
-    let evicted = publicEvictedIDs[Self.hashKey(origin.absoluteString)] ?? []
-    guard !evicted.contains(id) else { return nil }
     let file = publicFileURL(origin: origin, language: language)
-    return decodeSnapshot(at: file)?.markers.first { $0.id == id }
+    guard let snapshot = decodeSnapshot(at: file) else { return nil }
+    let snapshotSeq = snapshot.savedSeq ?? 0
+    if let evictedAt = evictionState.publicEvictions[Self.hashKey(origin.absoluteString)]?[id],
+      snapshotSeq <= evictedAt
+    {
+      return nil
+    }
+    return snapshot.markers.first { $0.id == id }
   }
 
   func removePublicMarker(id: Int64, origin: URL) {
@@ -128,31 +160,48 @@ actor OfflinePlaceCache {
     publicEvictionClock &+= 1
     publicEvictions[evictionKey(id: id, origin: origin)] = publicEvictionClock
     let originKey = Self.hashKey(origin.absoluteString)
-    publicEvictedIDs[originKey, default: []].insert(id)
+    // Persist the tombstone outside the cache directory BEFORE filesystem work so a relaunch
+    // after traversal denial or failed deletion can never reopen a revoked public marker.
+    let evictSeq = nextSequenceNumber()
+    evictionState.publicEvictions[originKey, default: [:]][id] = evictSeq
+    persistEvictionState()
     if publicEvictions.count > 1024 {
       let cutoff = publicEvictionClock > 512 ? publicEvictionClock - 512 : 0
       publicEvictions = publicEvictions.filter { $0.value > cutoff }
     }
     let prefix = "public_viewport_\(originKey)_"
-    guard let files = try? FileManager.default.contentsOfDirectory(
-      at: directory, includingPropertiesForKeys: nil)
-    else { return }
+    let files: [URL]
+    do {
+      files = try FileManager.default.contentsOfDirectory(
+        at: directory, includingPropertiesForKeys: nil)
+    } catch {
+      if Self.isConfirmedMissingDirectory(error) {
+        prunePublicTombstone(id: id, originKey: originKey, expectedSeq: evictSeq)
+      }
+      return
+    }
+    var allCleaned = true
     for file in files where file.lastPathComponent.hasPrefix(prefix) && file.pathExtension == "json" {
       guard let snapshot = decodeSnapshot(at: file) else {
         // Delete unreadable/corrupt snapshots rather than skipping and letting a revoked marker
         // reappear if the file becomes readable after relaunch.
-        _ = deleteSnapshot(at: file)
+        if !deleteSnapshot(at: file) { allCleaned = false }
         continue
       }
       let filtered = snapshot.markers.filter { $0.id != id }
       if filtered.count != snapshot.markers.count {
         if filtered.isEmpty
           || !writeSnapshot(
-            CachedSnapshot(savedAt: snapshot.savedAt, markers: filtered), to: file, isPrivate: false)
+            CachedSnapshot(
+              savedAt: snapshot.savedAt, savedSeq: snapshot.savedSeq, markers: filtered),
+            to: file, isPrivate: false)
         {
-          _ = deleteSnapshot(at: file)
+          if !deleteSnapshot(at: file) { allCleaned = false }
         }
       }
+    }
+    if allCleaned {
+      prunePublicTombstone(id: id, originKey: originKey, expectedSeq: evictSeq)
     }
   }
 
@@ -167,19 +216,13 @@ actor OfflinePlaceCache {
     guard generation == privateGeneration, !owner.isEmpty else { return }
     if let isAuthorized, !isAuthorized() { return }
     let file = favoritesFileURL(origin: origin, owner: owner, language: language)
-    if writeSnapshot(CachedSnapshot(savedAt: Date(), markers: markers), to: file, isPrivate: true) {
-      let ownerKey = privateOwnerKey(origin: origin, owner: owner)
-      var changed = false
-      for marker in markers {
-        if privateEvictedIDs[ownerKey]?.remove(marker.id) != nil {
-          changed = true
-        }
-      }
-      if privateEvictedIDs[ownerKey]?.isEmpty == true {
-        privateEvictedIDs.removeValue(forKey: ownerKey)
-      }
-      if changed { persistPrivateEvictions() }
-    }
+    let writeSeq = nextSequenceNumber()
+    // Writing a fresher language snapshot gets a strictly higher `savedSeq` so THIS language
+    // immediately shows restored markers while any older uncleaned sibling language snapshot
+    // (with `savedSeq <= evictedSeq`) stays suppressed, including across relaunches.
+    _ = writeSnapshot(
+      CachedSnapshot(savedAt: Date(), savedSeq: writeSeq, markers: markers),
+      to: file, isPrivate: true)
   }
 
   func loadFavorites(
@@ -190,10 +233,15 @@ actor OfflinePlaceCache {
     guard !owner.isEmpty else { return nil }
     if let isAuthorized, !isAuthorized() { return nil }
     let file = favoritesFileURL(origin: origin, owner: owner, language: language)
-    guard let markers = decodeSnapshot(at: file)?.markers else { return nil }
-    let evicted = privateEvictedIDs[privateOwnerKey(origin: origin, owner: owner)] ?? []
-    guard !evicted.isEmpty else { return markers }
-    return markers.filter { !evicted.contains($0.id) }
+    guard let snapshot = decodeSnapshot(at: file) else { return nil }
+    let evictedMap =
+      evictionState.privateEvictions[privateOwnerKey(origin: origin, owner: owner)] ?? [:]
+    guard !evictedMap.isEmpty else { return snapshot.markers }
+    let snapshotSeq = snapshot.savedSeq ?? 0
+    return snapshot.markers.filter { marker in
+      guard let evictedAt = evictedMap[marker.id] else { return true }
+      return snapshotSeq > evictedAt
+    }
   }
 
   func removeFavorite(
@@ -206,8 +254,9 @@ actor OfflinePlaceCache {
     let ownerKey = privateOwnerKey(origin: origin, owner: owner)
     // Persist the tombstone outside the cache directory BEFORE filesystem work so a relaunch
     // after traversal denial or failed deletion can never resurrect the revoked marker.
-    privateEvictedIDs[ownerKey, default: []].insert(id)
-    persistPrivateEvictions()
+    let evictSeq = nextSequenceNumber()
+    evictionState.privateEvictions[ownerKey, default: [:]][id] = evictSeq
+    persistEvictionState()
     let prefix =
       "favorites_\(Self.hashKey(origin.absoluteString))_\(Self.hashKey(owner))_"
     let files: [URL]
@@ -216,11 +265,7 @@ actor OfflinePlaceCache {
         at: directory, includingPropertiesForKeys: nil)
     } catch {
       if Self.isConfirmedMissingDirectory(error) {
-        privateEvictedIDs[ownerKey]?.remove(id)
-        if privateEvictedIDs[ownerKey]?.isEmpty == true {
-          privateEvictedIDs.removeValue(forKey: ownerKey)
-        }
-        persistPrivateEvictions()
+        prunePrivateTombstone(id: id, ownerKey: ownerKey, expectedSeq: evictSeq)
       }
       return
     }
@@ -246,7 +291,9 @@ actor OfflinePlaceCache {
         }
         if filtered.isEmpty
           || !writeSnapshot(
-            CachedSnapshot(savedAt: snapshot.savedAt, markers: filtered), to: file, isPrivate: true)
+            CachedSnapshot(
+              savedAt: snapshot.savedAt, savedSeq: snapshot.savedSeq, markers: filtered),
+            to: file, isPrivate: true)
         {
           // If atomic rewrite fails (e.g. disk full) or becomes empty, remove the snapshot file
           // rather than leaving the revoked private marker readable on disk.
@@ -255,11 +302,7 @@ actor OfflinePlaceCache {
       }
     }
     if allCleaned {
-      privateEvictedIDs[ownerKey]?.remove(id)
-      if privateEvictedIDs[ownerKey]?.isEmpty == true {
-        privateEvictedIDs.removeValue(forKey: ownerKey)
-      }
-      persistPrivateEvictions()
+      prunePrivateTombstone(id: id, ownerKey: ownerKey, expectedSeq: evictSeq)
     }
   }
 
@@ -273,8 +316,8 @@ actor OfflinePlaceCache {
         at: directory, includingPropertiesForKeys: nil)
     } catch {
       if Self.isConfirmedMissingDirectory(error) {
-        privateEvictedIDs.removeAll()
-        persistPrivateEvictions()
+        evictionState.privateEvictions.removeAll()
+        persistEvictionState()
       }
       return
     }
@@ -285,8 +328,8 @@ actor OfflinePlaceCache {
       }
     }
     if allRemoved {
-      privateEvictedIDs.removeAll()
-      persistPrivateEvictions()
+      evictionState.privateEvictions.removeAll()
+      persistEvictionState()
     }
   }
 
@@ -310,11 +353,13 @@ actor OfflinePlaceCache {
     } catch {
       if Self.isConfirmedMissingDirectory(error) {
         if let keepOwnerKey {
-          privateEvictedIDs = privateEvictedIDs.filter { $0.key == keepOwnerKey }
+          evictionState.privateEvictions = evictionState.privateEvictions.filter {
+            $0.key == keepOwnerKey
+          }
         } else {
-          privateEvictedIDs.removeAll()
+          evictionState.privateEvictions.removeAll()
         }
-        persistPrivateEvictions()
+        persistEvictionState()
       }
       return
     }
@@ -327,11 +372,13 @@ actor OfflinePlaceCache {
     }
     if allRemoved {
       if let keepOwnerKey {
-        privateEvictedIDs = privateEvictedIDs.filter { $0.key == keepOwnerKey }
+        evictionState.privateEvictions = evictionState.privateEvictions.filter {
+          $0.key == keepOwnerKey
+        }
       } else {
-        privateEvictedIDs.removeAll()
+        evictionState.privateEvictions.removeAll()
       }
-      persistPrivateEvictions()
+      persistEvictionState()
     }
   }
 
@@ -357,20 +404,48 @@ actor OfflinePlaceCache {
       "favorites_\(Self.hashKey(origin.absoluteString))_\(Self.hashKey(owner))_\(lang).json")
   }
 
-  private func persistPrivateEvictions() {
-    let serialized = privateEvictedIDs.mapValues { Array($0).sorted() }
-    if serialized.isEmpty {
+  private func nextSequenceNumber() -> UInt64 {
+    evictionState.nextSeq &+= 1
+    if evictionState.nextSeq == 0 { evictionState.nextSeq = 1 }
+    persistEvictionState()
+    return evictionState.nextSeq
+  }
+
+  private func prunePrivateTombstone(id: Int64, ownerKey: String, expectedSeq: UInt64) {
+    if evictionState.privateEvictions[ownerKey]?[id] == expectedSeq {
+      evictionState.privateEvictions[ownerKey]?.removeValue(forKey: id)
+      if evictionState.privateEvictions[ownerKey]?.isEmpty == true {
+        evictionState.privateEvictions.removeValue(forKey: ownerKey)
+      }
+      persistEvictionState()
+    }
+  }
+
+  private func prunePublicTombstone(id: Int64, originKey: String, expectedSeq: UInt64) {
+    if evictionState.publicEvictions[originKey]?[id] == expectedSeq {
+      evictionState.publicEvictions[originKey]?.removeValue(forKey: id)
+      if evictionState.publicEvictions[originKey]?.isEmpty == true {
+        evictionState.publicEvictions.removeValue(forKey: originKey)
+      }
+      persistEvictionState()
+    }
+  }
+
+  private func persistEvictionState() {
+    if evictionState.privateEvictions.isEmpty && evictionState.publicEvictions.isEmpty
+      && evictionState.nextSeq == 0
+    {
       UserDefaults.standard.removeObject(forKey: evictionDefaultsKey)
-    } else if let data = try? JSONEncoder().encode(serialized) {
+    } else if let data = try? JSONEncoder().encode(evictionState) {
       UserDefaults.standard.set(data, forKey: evictionDefaultsKey)
     }
   }
 
-  private static func loadPersistedPrivateEvictions(forKey key: String) -> [String: Set<Int64>] {
+  private static func loadPersistedEvictionState(forKey key: String) -> PersistedEvictionState {
     guard let data = UserDefaults.standard.data(forKey: key),
-      let decoded = try? JSONDecoder().decode([String: [Int64]].self, from: data)
-    else { return [:] }
-    return decoded.mapValues(Set.init)
+      let decoded = try? JSONDecoder().decode(PersistedEvictionState.self, from: data)
+    else { return PersistedEvictionState() }
+    return decoded
   }
 
   private static func isConfirmedMissingDirectory(_ error: any Error) -> Bool {

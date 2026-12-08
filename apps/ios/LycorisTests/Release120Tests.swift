@@ -1611,6 +1611,122 @@ struct Release120Tests {
     #expect(vault.loadOwner(matching: relaunched, now: now) == nil)
   }
 
+  // MARK: - R14 P2s: Durable Revocation Across Keychain Outage, Cross-Language Tombstones, & Public 404 Relaunch
+
+  @Test func revocationSurvivesTotalKeychainOutageAndEmptyLiveJarAndCrossLanguagePublicPrivateTombstonesPersist()
+    async throws
+  {
+    // 1. R14 P2 #1: Revocation arrives while live storage is empty AND both Keychain write + delete
+    //    fail -> durable pending wipe MUST erase the revoked cookie on relaunch when Keychain recovers!
+    let host = "r14-total-outage-\(UUID().uuidString).example.invalid"
+    let origin = URL(string: "https://\(host)")!
+    let now = Date()
+    let id = UUID().uuidString
+    let service = "com.lycoris.maps.session-cookies.test.\(id)"
+    let sentinel = "com.lycoris.maps.session-cookies.installed.test.\(id)"
+    UserDefaults.standard.set(true, forKey: sentinel)
+    let blockKeychain = Mutex<Bool>(false)
+    let vault = SessionCookieVault(
+      origin: origin, service: service, installSentinelKey: sentinel,
+      writeKeychain: { query, attributes in
+        if blockKeychain.withLock({ $0 }) { return errSecIO }
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+          var item = query
+          item.merge(attributes) { _, new in new }
+          return SecItemAdd(item as CFDictionary, nil)
+        }
+        return status
+      },
+      readKeychain: { query in
+        if blockKeychain.withLock({ $0 }) { return (errSecInteractionNotAllowed, nil) }
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &value)
+        return (status, value as? Data)
+      },
+      deleteKeychain: { query in
+        if blockKeychain.withLock({ $0 }) { return errSecIO }
+        return SecItemDelete(query as CFDictionary)
+      })
+    defer {
+      blockKeychain.withLock { $0 = false }
+      vault.clear()
+      UserDefaults.standard.removeObject(forKey: sentinel)
+    }
+
+    let seedStorage = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    let sessionCookie = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "live-tok", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(3600),
+      ]))
+    let revokeCookie = try #require(
+      HTTPCookie(properties: [
+        .name: SessionCookieVault.defaultSessionCookieName, .value: "", .domain: host,
+        .path: "/", .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+        .expires: now.addingTimeInterval(-10),
+      ]))
+    try vault.applyAcceptedCookies(
+      [sessionCookie], into: seedStorage,
+      sessionCookie: .known(SessionCookieVault.defaultSessionCookieName), now: now)
+    vault.saveOwner("owner-outage", matching: seedStorage, now: now)
+
+    // Total Keychain outage AND empty live jar (as if startup couldn't read Keychain).
+    blockKeychain.withLock { $0 = true }
+    let emptyLiveJar = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.applyRevocationsOnly(from: [revokeCookie], into: emptyLiveJar, now: now)
+
+    // Keychain recovers on next launch -> restore MUST execute pending wipe and NOT reinstall live-tok!
+    blockKeychain.withLock { $0 = false }
+    let relaunchedJar = try #require(URLSessionConfiguration.ephemeral.httpCookieStorage)
+    vault.restore(into: relaunchedJar, now: now)
+    #expect((relaunchedJar.cookies(for: origin) ?? []).isEmpty)
+    #expect(vault.loadOwner(matching: relaunchedJar, now: now) == nil)
+
+    // 2. R14 P2 #2 & #3: Single-language private refresh MUST NOT un-suppress stale sibling language
+    //    snapshot, AND public 404 eviction under traversal denial MUST persist across relaunch!
+    let parentDir = tempDir("r14-tombstones")
+    let cacheDir = parentDir.appendingPathComponent("cache", isDirectory: true)
+    defer {
+      try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir.path)
+      try? FileManager.default.removeItem(at: parentDir)
+    }
+    let favEnOld = makeMarker(id: 1001, title: "Old EN Private", isPublic: false, reviewStatus: "PENDING")
+    let favZhOld = makeMarker(id: 1001, title: "Old ZH Private", isPublic: false, reviewStatus: "PENDING")
+    let favEnNew = makeMarker(id: 1001, title: "Restored EN", isPublic: false, reviewStatus: "PENDING")
+    let pubMarker = makeMarker(id: 1002, title: "Soon Private", isPublic: true, reviewStatus: "APPROVED")
+
+    let cache1 = OfflinePlaceCache(directory: cacheDir)
+    let gen1 = await cache1.currentPrivateGeneration()
+    await cache1.saveFavorites([favEnOld], origin: origin, owner: "owner-1", language: "en", generation: gen1)
+    await cache1.saveFavorites([favZhOld], origin: origin, owner: "owner-1", language: "zh", generation: gen1)
+    await cache1.savePublicMarkers([pubMarker], origin: origin, language: "en")
+
+    // Deny traversal on parent -> BOTH private 404 eviction and public 404 eviction cannot touch disk!
+    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: parentDir.path)
+    await cache1.removeFavorite(id: 1001, origin: origin, owner: "owner-1")
+    await cache1.removePublicMarker(id: 1002, origin: origin)
+
+    // Restore traversal & refresh ONLY "en" with restored marker 1001.
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir.path)
+    let gen2 = await cache1.currentPrivateGeneration()
+    await cache1.saveFavorites([favEnNew], origin: origin, owner: "owner-1", language: "en", generation: gen2)
+
+    // Relaunch fresh cache instance on the same directory:
+    // - Fresh "en" snapshot (savedSeq > evictedSeq) IS readable with Restored EN.
+    // - Stale "zh" snapshot (savedSeq <= evictedSeq) STILL suppresses Old ZH Private!
+    // - Public marker 1002 (savedSeq <= evictedSeq) STILL suppressed across relaunch!
+    let cache2 = OfflinePlaceCache(directory: cacheDir)
+    let enLoaded = await cache2.loadFavorites(origin: origin, owner: "owner-1", language: "en")
+    let zhLoaded = await cache2.loadFavorites(origin: origin, owner: "owner-1", language: "zh")
+    let pubLoaded = await cache2.loadPublicMarker(id: 1002, origin: origin, language: "en")
+    #expect(enLoaded?.map(\.title) == ["Restored EN"])
+    #expect(zhLoaded?.isEmpty == true)
+    #expect(pubLoaded == nil)
+    await cache2.clearPrivateData()
+  }
+
   // MARK: - R3 P1-1: Already-Open Private Detail Revoked Before Action on Continuous Local Expiry
 
   @Test func activeSessionRevalidationClosesOpenPrivateDetailWhenCookieExpiresContinuously()
