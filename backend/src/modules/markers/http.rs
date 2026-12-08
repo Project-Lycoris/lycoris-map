@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 
+use crate::analytics::{self, TrafficMetric};
 use crate::app::AppState;
 use crate::auth::{CurrentUser, OptionalUser};
 use crate::error::{ApiError, ErrorShape};
@@ -85,7 +86,10 @@ async fn list_public(
 ) -> Response {
     let lang = localization::for_read(params.lang.as_deref(), &headers);
     match state.markers.list_public(lang).await {
-        Ok(markers) => json_markers(&markers),
+        Ok(markers) => {
+            analytics::record_traffic(state.db.clone(), TrafficMetric::MapViews);
+            json_markers(&markers)
+        }
         Err(error) => error_response(error),
     }
 }
@@ -101,7 +105,12 @@ async fn search(
         return error_response(ApiError::BadRequest("缺少 q 参数".to_string()));
     };
     match state.markers.search(Some(&query), lang).await {
-        Ok(markers) => json_markers(&markers),
+        Ok(markers) => {
+            if !query.trim().is_empty() {
+                analytics::record_traffic(state.db.clone(), TrafficMetric::Searches);
+            }
+            json_markers(&markers)
+        }
         Err(error) => error_response(error),
     }
 }
@@ -121,7 +130,10 @@ async fn nearby(
         .as_deref()
         .unwrap_or(DEFAULT_NEARBY_CATEGORY);
     match state.markers.nearby(lat, lng, radius, category, lang).await {
-        Ok(markers) => json_markers(&markers),
+        Ok(markers) => {
+            analytics::record_traffic(state.db.clone(), TrafficMetric::NearbyQueries);
+            json_markers(&markers)
+        }
         Err(error) => error_response(error),
     }
 }
@@ -193,6 +205,7 @@ async fn viewport(
         .await
     {
         Ok(markers) => {
+            analytics::record_traffic(state.db.clone(), TrafficMetric::MapViews);
             let mut response = json_markers(&markers);
             response.headers_mut().insert(
                 header::CACHE_CONTROL,
@@ -226,7 +239,10 @@ async fn detail(
     });
     let lang = localization::for_read(params.lang.as_deref(), &headers);
     match state.markers.detail(id, viewer.as_ref(), lang).await {
-        Ok(Some(marker)) => json_marker(&marker),
+        Ok(Some(marker)) => {
+            analytics::record_traffic(state.db.clone(), TrafficMetric::PlaceViews);
+            json_marker(&marker)
+        }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => error_response(error),
     }

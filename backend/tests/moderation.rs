@@ -1573,3 +1573,116 @@ async fn pending_lists_include_proposer_submission_stats_and_public_dtos_hide_re
     assert!(created_item.get("reviewNote").is_none());
     let _ = (rejected_marker, image);
 }
+
+#[tokio::test]
+async fn admin_stats_enforces_auth_and_aggregates_markers_moderation_and_traffic() {
+    use lycoris_backend::analytics::{TrafficMetric, increment_traffic};
+
+    let env = Env::new().await;
+    let (_admin_id, _, admin) = env.user("stats-admin", "ADMIN").await;
+    let (_user_id, owner_public_id, user_cookie) = env.user("stats-owner", "USER").await;
+
+    let anon = env
+        .call(Method::GET, "/api/admin/stats?days=14", None, None)
+        .await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+
+    let forbidden = env
+        .call(
+            Method::GET,
+            "/api/admin/stats?days=14",
+            Some(&user_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+
+    let approved_id = seed_marker(
+        &env.pool,
+        "approved place",
+        "PENDING",
+        &owner_public_id,
+        "stats-owner",
+        "accessible_toilet",
+        false,
+    )
+    .await;
+    let pending_id = seed_marker(
+        &env.pool,
+        "pending place",
+        "PENDING",
+        &owner_public_id,
+        "stats-owner",
+        "baby_room",
+        false,
+    )
+    .await;
+    let _ = pending_id;
+
+    let approve_resp = env
+        .call(
+            Method::POST,
+            &format!("/api/admin/markers/{approved_id}/approve"),
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(approve_resp.status, StatusCode::OK);
+
+    increment_traffic(&env.pool, TrafficMetric::MapViews)
+        .await
+        .expect("record map view");
+    increment_traffic(&env.pool, TrafficMetric::MapViews)
+        .await
+        .expect("record second map view");
+    increment_traffic(&env.pool, TrafficMetric::PlaceViews)
+        .await
+        .expect("record place view");
+    increment_traffic(&env.pool, TrafficMetric::Searches)
+        .await
+        .expect("record search");
+    increment_traffic(&env.pool, TrafficMetric::NearbyQueries)
+        .await
+        .expect("record nearby query");
+    increment_traffic(&env.pool, TrafficMetric::Submissions)
+        .await
+        .expect("record submission");
+
+    let stats_resp = env
+        .call(Method::GET, "/api/admin/stats?days=7", Some(&admin), None)
+        .await;
+    assert_eq!(stats_resp.status, StatusCode::OK);
+    let body = stats_resp.json();
+    assert_eq!(body["days"], 7);
+    assert_eq!(body["summary"]["totalMarkers"], 2);
+    assert_eq!(body["summary"]["approvedMarkers"], 1);
+    assert_eq!(body["summary"]["pendingMarkers"], 1);
+    assert_eq!(body["summary"]["totalPending"], 1);
+    assert_eq!(body["summary"]["activeUsers"], 2);
+    assert_eq!(body["summary"]["todayViews"], 5);
+    assert_eq!(body["summary"]["last7DaysViews"], 5);
+    assert_eq!(body["summary"]["last30DaysViews"], 5);
+    assert_eq!(body["categoryBreakdown"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        body["categoryBreakdown"][0]["category"],
+        "accessible_toilet"
+    );
+    assert_eq!(body["categoryBreakdown"][0]["count"], 1);
+
+    let daily_traffic = body["dailyTraffic"].as_array().unwrap();
+    assert_eq!(daily_traffic.len(), 7);
+    let today_traffic = daily_traffic.last().unwrap();
+    assert_eq!(today_traffic["mapViews"], 2);
+    assert_eq!(today_traffic["placeViews"], 1);
+    assert_eq!(today_traffic["searches"], 1);
+    assert_eq!(today_traffic["nearbyQueries"], 1);
+    assert_eq!(today_traffic["submissions"], 1);
+    assert_eq!(today_traffic["total"], 5);
+
+    let daily_activity = body["dailyActivity"].as_array().unwrap();
+    assert_eq!(daily_activity.len(), 7);
+    let today_activity = daily_activity.last().unwrap();
+    assert_eq!(today_activity["newMarkers"], 2);
+    assert_eq!(today_activity["approved"], 1);
+    assert_eq!(today_activity["rejected"], 0);
+}

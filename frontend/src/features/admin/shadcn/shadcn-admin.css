@@ -1,0 +1,220 @@
+/*
+ * Authentic satnaing/shadcn-admin OKLCH token palette & surface bridge,
+ * scoped cleanly under `.shadcn-admin` so the public map shell stays untouched.
+ */
+.shadcn-admin {
+    --sa-radius: 0.625rem;
+    --sa-background: oklch(1 0 0);
+    --sa-foreground: oklch(0.129 0.042 264.695);
+    --sa-card: oklch(1 0 0);
+    --sa-card-foreground: oklch(0.129 0.042 264.695);
+    --sa-popover: oklch(1 0 0);
+    --sa-popover-foreground: oklch(0.129 0.042 264.695);
+    --sa-primary: oklch(0.208 0.042 265.755);
+    --sa-primary-foreground: oklch(0.984 0.003 247.858);
+    --sa-secondary: oklch(0.968 0.007 247.896);
+    --sa-secondary-foreground: oklch(0.208 0.042 265.755);
+    --sa-muted: oklch(0.968 0.007 247.896);
+    --sa-muted-foreground: oklch(0.554 0.046 257.417);
+    --sa-accent: oklch(0.968 0.007 247.896);
+    --sa-accent-foreground: oklch(0.208 0.042 265.755);
+    --sa-destructive: oklch(0.577 0.245 27.325);
+    --sa-destructive-foreground: oklch(0.985 0 0);
+    --sa-border: oklch(0.929 0.013 255.508);
+    --sa-input: oklch(0.929 0.013 255.508);
+    --sa-ring: oklch(0.704 0.04 256.788);
+    --sa-sidebar: oklch(0.985 0.002 247.839);
+    --sa-sidebar-foreground: oklch(0.129 0.042 264.695);
+    --sa-sidebar-accent: oklch(0.946 0.011 255.508);
+    --sa-sidebar-accent-foreground: oklch(0.208 0.042 265.755);
+    --sa-sidebar-border: oklch(0.929 0.013 255.508);
+    --sa-chart-1: #2563eb;
+    --sa-chart-2: #10b981;
+    --sa-chart-3: #f59e0b;
+    --sa-chart-4: #8b5cf6;
+    --sa-chart-5: #ef4444;
+
+    background-color: var(--sa-background);
+    color: var(--sa-foreground);
+    font-family:
+        Inter,
+        -apple-system,
+        BlinkMacSystemFont,
+        'Segoe UI',
+        var(--ui-font-body),
+        sans-serif;
+    min-height: 100dvh;
+}
+
+.shadcn-admin.dark {
+    --sa-background: oklch(0.129 0.042 264.695);
+    --sa-foreground: oklch(0.984 0.003 247.858);
+    --sa-card: oklch(0.16 0.038 259.21);
+    --sa-card-foreground: oklch(0.984 0.003 247.858);
+    --sa-popover: oklch(0.18 0.04 260);
+    --sa-popover-foreground: oklch(0.984 0.003 247.858);
+    --sa-primary: oklch(0.929 0.013 255.508);
+    --sa-primary-foreground: oklch(0.208 0.042 265.755);
+    --sa-secondary: oklch(0.24 0.036 260.031);
+    --sa-secondary-foreground: oklch(0.984 0.003 247.858);
+    --sa-muted: oklch(0.24 0.036 260.031);
+    --sa-muted-foreground: oklch(0.704 0.04 256.788);
+    --sa-accent: oklch(0.24 0.036 260.031);
+    --sa-accent-foreground: oklch(0.984 0.003 247.858);
+    --sa-destructive: oklch(0.65 0.21 25);
+    --sa-destructive-foreground: oklch(0.985 0 0);
+    --sa-border: oklch(1 0 0 / 12%);
+    --sa-input: oklch(1 0 0 / 16%);
+    --sa-ring: oklch(0.551 0.027 264.364);
+    --sa-sidebar: oklch(0.15 0.04 262);
+    --sa-sidebar-foreground: oklch(0.96 0.005 247);
+    --sa-sidebar-accent: oklch(0.24 0.036 260.031);
+    --sa-sidebar-accent-foreground: oklch(0.984 0.003 247.858);
+    --sa-sidebar-border: oklch(1 0 0 / 10%);
+    --sa-chart-1: #60a5fa;
+    --sa-chart-2: #34d399;
+    --sa-chart-3: #fbbf24;
+    --sa-chart-4: #a78bfa;
+    --sa-chart-5: #f87171;
+    color-scheme: dark;
+}
+
+/* Bridge legacy admin feature surfaces inside .shadcn-admin to crisp shadcn/ui aesthetics */
+.shadcn-admin .admin-content,
+.shadcn-admin .admin-confirm,
+.shadcn-admin .admin-message {
+    max-width: 100%;
+    margin-inline: 0;
+}
+
+.shadcn-admin .admin-card,
+.shadcn-admin .admin-confirm,
+.shadcn-admin .review-detail,
+.shadcn-admin .review-row,
+.shadcn-admin .review-toolbar,
+.shadcn-admin .review-bulk,
+.shadcn-admin .all-places-panel,
+.shadcn-admin .audit-table-wrap {
+    background: var(--sa-card);
+    color: var(--sa-card-foreground);
+    border: 1px solid var(--sa-border);
+    border-radius: var(--sa-radius);
+    box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.04);
+}
+
+.shadcn-admin .review-row[aria-current='true'],
+.shadcn-admin .review-row.is-selected {
+    background: var(--sa-accent);
+    border-color: var(--sa-ring);
+}
+
+.shadcn-admin .admin-meta,
+.shadcn-admin .review-row-meta,
+.shadcn-admin .audit-meta {
+    color: var(--sa-muted-foreground);
+}
+
+.shadcn-admin :where(.design-button) {
+    min-height: 36px;
+    border-radius: calc(var(--sa-radius) - 2px);
+    padding: 7px 14px;
+    font-size: 0.875rem;
+    font-weight: 500;
+    background: var(--sa-secondary);
+    color: var(--sa-secondary-foreground);
+    border: 1px solid var(--sa-border);
+    transition:
+        background-color 140ms ease,
+        border-color 140ms ease,
+        color 140ms ease;
+}
+
+.shadcn-admin :where(.design-button):hover:not(:disabled) {
+    background: var(--sa-accent);
+}
+
+.shadcn-admin .admin-tabs [aria-pressed='true'],
+.shadcn-admin .admin-actions .design-button:first-child {
+    background: var(--sa-primary);
+    color: var(--sa-primary-foreground);
+    border-color: var(--sa-primary);
+}
+
+.shadcn-admin .admin-field input,
+.shadcn-admin .admin-field textarea,
+.shadcn-admin .admin-field select,
+.shadcn-admin .review-toolbar input,
+.shadcn-admin .review-toolbar select,
+.shadcn-admin .all-places-filters input,
+.shadcn-admin .all-places-filters select {
+    background: var(--sa-background);
+    color: var(--sa-foreground);
+    border: 1px solid var(--sa-input);
+    border-radius: calc(var(--sa-radius) - 2px);
+    padding: 8px 12px;
+    font-size: 0.875rem;
+}
+
+.shadcn-admin .admin-message {
+    background: var(--sa-secondary);
+    color: var(--sa-secondary-foreground);
+    border: 1px solid var(--sa-border);
+    border-radius: var(--sa-radius);
+    padding: 10px 14px;
+    font-size: 0.875rem;
+}
+
+.shadcn-admin a {
+    color: var(--sa-foreground);
+}
+
+.shadcn-admin .review-shell {
+    max-width: 100%;
+    margin-inline: 0;
+}
+
+.shadcn-admin .admin-table th {
+    background: var(--sa-muted);
+    color: var(--sa-muted-foreground);
+    border-bottom: 1px solid var(--sa-border);
+    font-weight: 500;
+    font-size: 0.8125rem;
+}
+
+.shadcn-admin .admin-table td {
+    border-bottom: 1px solid var(--sa-border);
+}
+
+.shadcn-admin .admin-table tr:hover td {
+    background: var(--sa-muted);
+}
+
+.shadcn-admin.dark .status-approved {
+    background: oklch(0.28 0.08 155);
+    color: oklch(0.88 0.12 155);
+}
+
+.shadcn-admin.dark .status-pending {
+    background: oklch(0.32 0.08 80);
+    color: oklch(0.9 0.12 80);
+}
+
+.shadcn-admin.dark .status-rejected {
+    background: oklch(0.28 0.09 25);
+    color: oklch(0.88 0.12 25);
+}
+
+.shadcn-admin .site-filings-footer {
+    border-top: 1px solid var(--sa-border);
+    color: var(--sa-muted-foreground);
+    background: transparent;
+    padding: 12px 24px;
+}
+
+.shadcn-admin .site-filings-footer a {
+    color: var(--sa-muted-foreground);
+}
+
+.shadcn-admin .site-filings-footer a:hover {
+    color: var(--sa-foreground);
+}

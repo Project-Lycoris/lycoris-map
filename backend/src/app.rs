@@ -223,11 +223,12 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::post(routes::auth::change_password),
         )
         .route("/api/logout", axum::routing::post(routes::auth::logout))
-        // Admin verification and account management.
+        // Admin verification, analytics, and account management.
         .route(
             "/api/admin/verify",
             axum::routing::post(routes::admin::verify),
         )
+        .route("/api/admin/stats", get(routes::admin::stats))
         .route("/api/admin/users", get(routes::admin::list_users))
         .route(
             "/api/admin/users/{id}/reset-password",

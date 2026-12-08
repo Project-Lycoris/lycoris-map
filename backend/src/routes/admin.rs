@@ -8,6 +8,7 @@ use axum::response::Response;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::analytics;
 use crate::app::AppState;
 use crate::auth::AdminUser;
 use crate::dto::admin_user_item;
@@ -19,6 +20,24 @@ use crate::web;
 /// state is required; the extractor still checks the current database role.
 pub async fn verify(_admin: AdminUser) -> Response {
     web::empty(StatusCode::OK)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminStatsQuery {
+    pub days: Option<i64>,
+}
+
+/// GET /api/admin/stats?days=30
+pub async fn stats(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Query(query): Query<AdminStatsQuery>,
+) -> Response {
+    let days = query.days.unwrap_or(30).clamp(7, 90);
+    match analytics::query_admin_stats(&state.db, days).await {
+        Ok(payload) => web::json(StatusCode::OK, web::to_json(&payload)),
+        Err(_) => web::unavailable(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
