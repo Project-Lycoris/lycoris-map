@@ -4,6 +4,18 @@ const ORIGIN = 'https://lycoris-map.cn'
 // Shanghai trusts X-Forwarded-For only with this secret. Cloudflare's egress
 // addresses are shared by every Worker, so the address alone proves nothing.
 const EDGE_SECRET_HEADER = 'X-Lycoris-Edge-Secret'
+const PUBLIC_VIEWPORT_CACHE_CONTROL = 'public, max-age=30, s-maxage=30, stale-while-revalidate=300'
+
+function isCacheablePublicViewport(request, incoming) {
+    // Only edge-cache when explicit `lang` is in the query string, since Cloudflare's
+    // default cache key ignores Accept-Language / X-App-Language headers.
+    const lang = incoming.searchParams.get('lang')
+    return (
+        request.method === 'GET' &&
+        incoming.pathname === '/api/markers/viewport' &&
+        (lang === 'zh' || lang === 'en')
+    )
+}
 
 function unavailable() {
     return new Response('Service temporarily unavailable', {
@@ -24,9 +36,15 @@ export default {
         const target = new URL(ORIGIN)
         target.pathname = incoming.pathname
         target.search = incoming.search
+        const cacheableViewport = isCacheablePublicViewport(request, incoming)
         const forwarded = new Request(target, request)
         forwarded.headers.delete('Host')
         forwarded.headers.delete('Forwarded')
+        if (cacheableViewport) {
+            // Public viewport is strictly anonymous; strip credentials before edge caching.
+            forwarded.headers.delete('Cookie')
+            forwarded.headers.delete('Authorization')
+        }
         forwarded.headers.set('X-Forwarded-Host', incoming.host)
         forwarded.headers.set('X-Forwarded-Proto', 'https')
         // Replace, rather than append to, a client-supplied address chain.
@@ -36,10 +54,20 @@ export default {
             const response = await fetch(forwarded, {
                 redirect: 'manual',
                 signal: AbortSignal.timeout(60000),
-                cf: { cacheTtl: 0, cacheEverything: false },
+                cf: cacheableViewport
+                    ? { cacheTtlByStatus: { '200-299': 30, '400-599': 0 }, cacheEverything: true }
+                    : { cacheTtl: 0, cacheEverything: false },
             })
             const outgoing = new Response(response.body, response)
-            outgoing.headers.set('Cache-Control', 'private, no-store')
+            const allowPublicCache =
+                cacheableViewport && response.status === 200 && !response.headers.has('Set-Cookie')
+            outgoing.headers.set(
+                'Cache-Control',
+                allowPublicCache ? PUBLIC_VIEWPORT_CACHE_CONTROL : 'private, no-store',
+            )
+            if (allowPublicCache && !outgoing.headers.has('Vary')) {
+                outgoing.headers.set('Vary', 'Accept-Language, X-App-Language')
+            }
             outgoing.headers.set('X-Lycoris-Gateway', 'shanghai-edge')
             return outgoing
         } catch {

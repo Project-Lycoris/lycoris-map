@@ -198,6 +198,50 @@ struct MarkerBounds: Equatable, Sendable {
   let west: Double
   let north: Double
   let east: Double
+
+  static let world = MarkerBounds(south: -90, west: -180, north: 90, east: 180)
+
+  func contains(latitude: Double, longitude: Double) -> Bool {
+    latitude >= south && latitude <= north && longitude >= west && longitude <= east
+  }
+
+  func contains(_ other: MarkerBounds) -> Bool {
+    other.south >= south && other.north <= north
+      && other.west >= west && other.east <= east
+  }
+
+  /// Expands bounds by `factor` on every edge (like Web's 55% viewport buffer) so
+  /// nearby pans and zoom-ins reuse the loaded window with zero extra network calls.
+  func expanded(by factor: Double = 0.55) -> [MarkerBounds] {
+    guard factor > 0 else { return [self] }
+    if south <= -90 && north >= 90 && west <= -180 && east >= 180 {
+      return [.world]
+    }
+    let latSpan = max(north - south, 0.01)
+    let lngSpan = max(east - west, 0.01)
+    let padLat = latSpan * factor
+    let padLng = lngSpan * factor
+    let newSouth = max(-90, south - padLat)
+    let newNorth = min(90, north + padLat)
+    if (east - west) + 2 * padLng >= 360 {
+      return [MarkerBounds(south: newSouth, west: -180, north: newNorth, east: 180)]
+    }
+    let newWest = west - padLng
+    let newEast = east + padLng
+    if newWest < -180 {
+      return [
+        MarkerBounds(south: newSouth, west: newWest + 360, north: newNorth, east: 180),
+        MarkerBounds(south: newSouth, west: -180, north: newNorth, east: min(180, newEast)),
+      ]
+    }
+    if newEast > 180 {
+      return [
+        MarkerBounds(south: newSouth, west: max(-180, newWest), north: newNorth, east: 180),
+        MarkerBounds(south: newSouth, west: -180, north: newNorth, east: newEast - 360),
+      ]
+    }
+    return [MarkerBounds(south: newSouth, west: newWest, north: newNorth, east: newEast)]
+  }
 }
 
 enum MarkerQuery: Equatable, Sendable {

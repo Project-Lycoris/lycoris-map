@@ -3484,6 +3484,160 @@ struct Release120Tests {
     #expect(!scope.matches(owner: "owner-2", epoch: epoch1))
   }
 
+  // MARK: - Map Pin Display, Buffered Viewport Caching & Background Preload
+
+  @Test func mapPinsDisableClusteringAndCollisionHidingForAllPins() throws {
+    let shanghai = try #require(GeoPoint(latitude: 31.2304, longitude: 121.4737))
+    let markerA = makeMarker(id: 901, title: "Place A", isPublic: true, reviewStatus: "APPROVED")
+    let markerB = makeMarker(id: 902, title: "Place B", isPublic: true, reviewStatus: "APPROVED")
+    let placeA = PlacePresentation(marker: markerA, origin: nil, located: false, baseURL: nil)
+    let placeB = PlacePresentation(marker: markerB, origin: nil, located: false, baseURL: nil)
+
+    let viewModel = NativeMapView(
+      topInset: 0, bottomInset: 0,
+      places: [placeA, placeB],
+      selectedPlaceID: placeB.id)
+    let coordinator = viewModel.makeCoordinator()
+
+    let unselectedView = MKAnnotationView(annotation: nil, reuseIdentifier: "place")
+    let unselectedPin = NativeMapView.PlaceAnnotation(place: placeA, coordinate: shanghai.coordinate)
+    coordinator.configure(unselectedView, for: unselectedPin)
+    #expect(unselectedView.clusteringIdentifier == nil)
+    #expect(unselectedView.displayPriority == .required)
+
+    let selectedView = MKAnnotationView(annotation: nil, reuseIdentifier: "place")
+    let selectedPin = NativeMapView.PlaceAnnotation(place: placeB, coordinate: shanghai.coordinate)
+    coordinator.configure(selectedView, for: selectedPin)
+    #expect(selectedView.clusteringIdentifier == nil)
+    #expect(selectedView.displayPriority == .required)
+  }
+
+  @Test func bufferedViewportReusesCoveredWindowsMergesAcrossCitiesAndPreloadsFromCache()
+    async throws
+  {
+    let dir = tempDir("ios-map-perf-viewport")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = OfflinePlaceCache(directory: dir)
+    let origin = URL(string: "https://map-perf.example.test")!
+
+    let shanghaiMarker = Marker(
+      id: 101, version: 1, lat: 31.2304, lng: 121.4737, category: .toilet,
+      title: "Shanghai Station", description: nil, openTimeStart: "08:00", openTimeEnd: "22:00",
+      markImage: nil, contentLanguage: "zh", isPublic: true, reviewStatus: "APPROVED")
+    let beijingMarkerA = Marker(
+      id: 201, version: 1, lat: 39.9042, lng: 116.4074, category: .nursing,
+      title: "Beijing Station A", description: nil, openTimeStart: "08:00", openTimeEnd: "22:00",
+      markImage: nil, contentLanguage: "zh", isPublic: true, reviewStatus: "APPROVED")
+    let beijingMarkerB = Marker(
+      id: 202, version: 1, lat: 39.9142, lng: 116.4174, category: .medical,
+      title: "Beijing Station B", description: nil, openTimeStart: "08:00", openTimeEnd: "22:00",
+      markImage: nil, contentLanguage: "zh", isPublic: true, reviewStatus: "APPROVED")
+
+    func makeViewport(lat: Double, lng: Double, spanMeters: Double) throws -> MapViewport {
+      let region = MKCoordinateRegion(
+        center: CLLocationCoordinate2D(latitude: lat, longitude: lng),
+        latitudinalMeters: spanMeters, longitudinalMeters: spanMeters)
+      let topLeft = MKMapPoint(
+        CLLocationCoordinate2D(
+          latitude: region.center.latitude + region.span.latitudeDelta / 2,
+          longitude: region.center.longitude - region.span.longitudeDelta / 2))
+      let bottomRight = MKMapPoint(
+        CLLocationCoordinate2D(
+          latitude: region.center.latitude - region.span.latitudeDelta / 2,
+          longitude: region.center.longitude + region.span.longitudeDelta / 2))
+      let rect = MKMapRect(
+        x: min(topLeft.x, bottomRight.x), y: min(topLeft.y, bottomRight.y),
+        width: abs(bottomRight.x - topLeft.x), height: abs(bottomRight.y - topLeft.y))
+      return try #require(MapViewport(rect: rect, center: region.center, space: .wgs84))
+    }
+
+    let shanghaiVP = try makeViewport(lat: 31.2304, lng: 121.4737, spanMeters: 10_000)
+    let shanghaiNearbyVP = try makeViewport(lat: 31.2500, lng: 121.4900, spanMeters: 6_000)
+    let beijingVP = try makeViewport(lat: 39.9042, lng: 116.4074, spanMeters: 10_000)
+
+    // 1. Buffered viewport request + covered window skip + incremental cross-city merge.
+    let api = OriginDeferredMarkers(baseURL: origin)
+    let store = PlaceStore(api: api, language: "zh", offlineCache: cache)
+    defer { store.stop() }
+
+    store.viewportChanged(shanghaiVP, debounce: false)
+    for _ in 0..<200 where await api.count() < 1 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let firstQuery = await api.queries.first
+    #expect(firstQuery == .viewport(shanghaiVP.bufferedBounds()[0]))
+    await api.finish(0, .success([shanghaiMarker]))
+    for _ in 0..<200 where store.viewportState != .loaded {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(store.viewportMarkers.map(\.id) == [101])
+
+    // Pan/zoom inside the 55% Shanghai buffer -> ZERO network requests!
+    store.viewportChanged(shanghaiNearbyVP, debounce: true)
+    try await Task.sleep(for: .milliseconds(220))
+    #expect(await api.count() == 1)
+    #expect(store.viewportState == .loaded)
+    #expect(store.viewportMarkers.map(\.id) == [101])
+
+    // Pan to Beijing -> fetches Beijing and INCREMENTALLY keeps Shanghai #101 + Beijing #201!
+    store.viewportChanged(beijingVP, debounce: false)
+    for _ in 0..<200 where await api.count() < 2 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    await api.finish(1, .success([beijingMarkerA]))
+    for _ in 0..<200 where store.viewportState != .loaded {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(store.viewportMarkers.map(\.id) == [101, 201])
+
+    // Panning back to Shanghai hits the cached window with ZERO network calls!
+    store.viewportChanged(shanghaiVP, debounce: true)
+    try await Task.sleep(for: .milliseconds(220))
+    #expect(await api.count() == 2)
+
+    // Forced refresh of Beijing where #201 was removed and #202 added -> removes #201, preserves Shanghai #101!
+    store.viewportChanged(beijingVP, debounce: false)
+    for _ in 0..<200 where await api.count() < 3 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    await api.finish(2, .success([beijingMarkerB]))
+    for _ in 0..<200 where store.viewportState != .loaded {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(store.viewportMarkers.map(\.id) == [101, 202])
+
+    // 2. Cold-launch preload hydrates disk cache immediately BEFORE network returns, then covers world.
+    let api2 = OriginDeferredMarkers(baseURL: origin)
+    let coldStore = PlaceStore(api: api2, language: "zh", offlineCache: cache)
+    defer { coldStore.stop() }
+    coldStore.preloadPublicMarkersIfNeeded()
+    for _ in 0..<200 {
+      let apiCount = await api2.count()
+      if coldStore.viewportMarkers.count >= 2 && apiCount >= 1 { break }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    // Disk cache hydrated BOTH Shanghai #101 and Beijing #202 BEFORE network even returned!
+    #expect(coldStore.viewportMarkers.map(\.id) == [101, 202])
+    #expect(await api2.queries.first == .viewport(.world))
+
+    await api2.finish(0, .success([shanghaiMarker, beijingMarkerA, beijingMarkerB]))
+    for _ in 0..<200 where coldStore.viewportMarkers.count < 3 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(coldStore.viewportMarkers.map(\.id) == [101, 201, 202])
+
+    // After world preload, panning to Beijing or Shanghai triggers ZERO additional network requests!
+    coldStore.viewportChanged(beijingVP, debounce: true)
+    coldStore.viewportChanged(shanghaiVP, debounce: true)
+    try await Task.sleep(for: .milliseconds(220))
+    #expect(await api2.count() == 1)
+    #expect(coldStore.viewportState == .loaded)
+
+    // 404 eviction removes marker immediately and clears covered windows without resurrecting it.
+    coldStore.removeUnavailable(201)
+    #expect(!coldStore.viewportMarkers.contains(where: { $0.id == 201 }))
+  }
+
   // MARK: - Localization
 
   @Test func mapSourceFooterHasChineseLocalization() {
@@ -3906,12 +4060,14 @@ private struct StubMarkerService: MarkerServing {
 private actor OriginDeferredMarkers: MarkerServing {
   nonisolated let baseURL: URL?
   private var requests: [Int] = []
+  private(set) var queries: [MarkerQuery] = []
   private var pending: [Int: CheckedContinuation<[Marker], any Error>] = [:]
 
   init(baseURL: URL) { self.baseURL = baseURL }
 
   func markers(_ query: MarkerQuery, language: String) async throws -> [Marker] {
-    try await enqueue()
+    queries.append(query)
+    return try await enqueue()
   }
   func detail(id: Int64, language: String) async throws -> Marker {
     try await enqueue()[0]

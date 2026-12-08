@@ -64,7 +64,7 @@ actor OfflinePlaceCache {
   init(
     directory: URL? = nil,
     evictionDefaultsKey: String? = nil,
-    maxPublicMarkers: Int = 500,
+    maxPublicMarkers: Int = 2_000,
     beforePublicReadHook: (@Sendable () async -> Void)? = nil,
     beforeFavoritesReadHook: (@Sendable () async -> Void)? = nil,
     beforeRemoveFavoriteHook: (@Sendable () async -> Void)? = nil,
@@ -107,7 +107,8 @@ actor OfflinePlaceCache {
   }
 
   func savePublicMarkers(
-    _ markers: [Marker], origin: URL, language: String, generation: UUID? = nil
+    _ markers: [Marker], replacingBounds: [MarkerBounds] = [],
+    origin: URL, language: String, generation: UUID? = nil
   ) {
     if let generation, generation != publicGeneration { return }
     let publicOnly = markers.filter { marker in
@@ -116,7 +117,7 @@ actor OfflinePlaceCache {
       if let status = marker.reviewStatus, status != "APPROVED" { return false }
       return true
     }
-    guard !publicOnly.isEmpty else { return }
+    guard !publicOnly.isEmpty || !replacingBounds.isEmpty else { return }
     let file = publicFileURL(origin: origin, language: language)
     let originKey = Self.hashKey(origin.absoluteString)
     let evictedMap = evictionState.publicEvictions[originKey] ?? [:]
@@ -126,6 +127,12 @@ actor OfflinePlaceCache {
       let existingSeq = existingSnapshot.savedSeq ?? 0
       for marker in existingSnapshot.markers {
         if let evictedAt = evictedMap[marker.id], existingSeq <= evictedAt { continue }
+        if !replacingBounds.isEmpty,
+          replacingBounds.contains(where: { $0.contains(latitude: marker.lat, longitude: marker.lng) })
+        {
+          // Authoritative refresh for `replacingBounds` already supplied all live markers inside it.
+          continue
+        }
         if seen.insert(marker.id).inserted {
           merged.append(marker)
         }
