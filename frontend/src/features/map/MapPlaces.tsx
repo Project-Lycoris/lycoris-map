@@ -4,7 +4,6 @@ import L from 'leaflet'
 import type { Marker } from '@/shared/api/markers'
 import positionPin from '@/assets/figma/map-position.svg'
 import mobilePositionPin from '@/assets/figma/mobile-position.svg'
-import { clusterPlaces } from './clusters'
 import { mapView, type MapFocus, type MapPadding, type MapView } from './viewport'
 import type { LatLng } from './coords'
 import { useDeviceHeading } from './useDeviceHeading'
@@ -59,7 +58,6 @@ export function MapPlaces({
     openNowOnly = false,
     onView,
     onSelect,
-    onCluster,
 }: MapPlacesProps) {
     const map = useMap()
     const ui = useUi()
@@ -89,7 +87,6 @@ export function MapPlaces({
             .subtract(L.point((p.left - p.right) / 2, (p.top - p.bottom) / 2))
         map.setView(map.unproject(center, zoom), zoom, { animate: false })
     }
-    const index = useMemo(() => clusterPlaces(markers), [markers])
     const markerLabels = useMemo(() => {
         const labels = new Map<number, string>()
         const build = (marker: Marker, isSelected: boolean) => {
@@ -163,14 +160,7 @@ export function MapPlaces({
                 map.getCenter(),
                 map.getZoom(),
             )
-            const features = view.bounds.flatMap((box) =>
-                index.getClusters(
-                    [box.minLng, box.minLat, box.maxLng, box.maxLat],
-                    Math.floor(view.zoom),
-                ),
-            )
             const desired = new Set<string>()
-            const byId = new Map(markers.map((marker) => [marker.id, marker]))
             const worldPoint = (point: LatLng): L.LatLngExpression => [
                 point.lat,
                 point.lng + 360 * Math.round((map.getCenter().lng - point.lng) / 360),
@@ -213,58 +203,29 @@ export function MapPlaces({
                 item.off('click')
                 if (action) item.on('click', action)
             }
-            for (const feature of features) {
-                const point = {
-                    lng: feature.geometry.coordinates[0]!,
-                    lat: feature.geometry.coordinates[1]!,
-                }
-                const props = feature.properties
-                if ('cluster' in props) {
-                    const key = `cluster-${props.cluster_id}`
-                    if (desired.has(key)) continue
-                    const count = document.createElement('span')
-                    count.textContent = String(props.point_count_abbreviated)
-                    const icon = L.divIcon({
-                        html: count,
-                        className: 'map-cluster-marker',
-                        iconSize: [40, 40],
-                        iconAnchor: [20, 20],
-                    })
-                    upsert(
-                        key,
-                        point,
-                        icon,
-                        ui.text('{count} places, activate to zoom in', {
-                            count: props.point_count,
-                        }),
-                        () => {
-                            const zoom = index.getClusterExpansionZoom(props.cluster_id)
-                            if (zoom > 18)
-                                onCluster?.(
-                                    index
-                                        .getLeaves(props.cluster_id, Infinity)
-                                        .map((p) => p.properties.markerId),
-                                )
-                            else centerTarget(point, zoom)
-                        },
-                        0,
-                    )
-                } else {
-                    const marker = byId.get(props.markerId)
-                    if (marker && marker.id !== selected?.id)
-                        upsert(
-                            `place-${marker.id}`,
-                            point,
-                            placeIcons[marker.category],
-                            marker.title,
-                            () => onSelect?.(marker, `map-place-${marker.id}`),
-                            // Legacy duplicates can share a coordinate but disagree
-                            // on category. Keep an explicitly classified place above
-                            // an "other" pin without changing either record's color.
-                            marker.category === 'self_definition' ? 0 : 10,
-                            markerLabels.get(marker.id) ?? marker.title,
-                        )
-                }
+            // Show every visible place pin individually without clustering/merging.
+            for (const marker of markers) {
+                if (marker.id === selected?.id) continue
+                const visible = view.bounds.some(
+                    (box) =>
+                        marker.lat >= box.minLat &&
+                        marker.lat <= box.maxLat &&
+                        marker.lng >= box.minLng &&
+                        marker.lng <= box.maxLng,
+                )
+                if (!visible) continue
+                upsert(
+                    `place-${marker.id}`,
+                    { lat: marker.lat, lng: marker.lng },
+                    placeIcons[marker.category],
+                    marker.title,
+                    () => onSelect?.(marker, `map-place-${marker.id}`),
+                    // Legacy duplicates can share a coordinate but disagree
+                    // on category. Keep an explicitly classified place above
+                    // an "other" pin without changing either record's color.
+                    marker.category === 'self_definition' ? 0 : 10,
+                    markerLabels.get(marker.id) ?? marker.title,
+                )
             }
             if (selected)
                 upsert(
@@ -318,18 +279,7 @@ export function MapPlaces({
         return () => {
             map.off('moveend zoomend', render)
         }
-    }, [
-        map,
-        markers,
-        index,
-        markerLabels,
-        selected,
-        position,
-        sharedTarget,
-        onSelect,
-        onCluster,
-        ui,
-    ])
+    }, [map, markers, markerLabels, selected, position, sharedTarget, onSelect, ui])
     useEffect(() => {
         const dot = registry.current.get('your-location')?.getElement()
         if (!dot) return

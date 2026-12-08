@@ -122,16 +122,17 @@ it('submits the phone map click coordinates and preserves them in the save recei
     await screen.findByRole('button', { name: 'View place' })
     expect(store.getSnapshot().saved).toMatchObject(selected)
 })
-it('keeps map selection active when tapping an overlapping marker cluster', async () => {
+it('renders overlapping places individually without clusters and picks a tapped place coordinate during contribution', async () => {
     const view = mount(12)
     await waitFor(() => expect(view.getStore().getSnapshot().owner).not.toBeNull())
-    const cluster = await screen.findByRole('button', { name: '12 places, activate to zoom in' })
+    await waitFor(() => expect(view.container.querySelector('#map-place-1')).not.toBeNull())
+    expect(view.container.querySelectorAll('.map-cluster-marker')).toHaveLength(0)
+    const pin = view.container.querySelector('#map-place-1')!
     view.phone()
     fireEvent.click(screen.getByRole('button', { name: 'Contribute' }))
-    fireEvent.click(cluster)
-    expect(screen.getByText('Click on the map to add points.')).toBeInTheDocument()
-    expect(screen.queryByRole('form', { name: 'Contribution draft' })).not.toBeInTheDocument()
-    expect(view.getStore().getSnapshot().point).toBeNull()
+    fireEvent.click(pin)
+    expect(screen.getByRole('form', { name: 'Contribution draft' })).toBeInTheDocument()
+    expect(view.getStore().getSnapshot().point).toMatchObject({ lat: 31.2304, lng: 121.4737 })
 })
 it('reopens the same submitting form from Contribute, without creating another request', async () => {
     const view = mount(),

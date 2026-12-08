@@ -110,31 +110,35 @@ it('preserves user zoom when layout padding changes, keeping selection in the un
     const point = map.latLngToContainerPoint(selected)
     expect(point.x).toBeCloseTo((800 + 576 - 80) / 2, 0)
 })
-it('expands a cluster into the visible area and exposes coincident points as a list', () => {
+it('renders all nearby and coincident places individually without clustering at any zoom', () => {
     const f = fixture(),
-        cluster = vi.fn()
-    const markers = Array.from({ length: 10 }, (_, i) =>
+        select = vi.fn()
+    const markers = Array.from({ length: 12 }, (_, i) =>
         syntheticPlace({ id: i + 1, lat: 31.2304 + i * 0.00006 }),
     )
     const view = render(
         f.tree({
             markers,
-            onCluster: cluster,
+            onSelect: select,
             padding: { left: 576, right: 80, top: 64, bottom: 40 },
         }),
     )
-    fireEvent.click(view.container.querySelector('.map-cluster-marker')!)
-    expect(f.map().latLngToContainerPoint(markers[0]!).x).toBeGreaterThan(576)
-    view.rerender(
-        f.tree({
-            markers: markers.map((p) => ({ ...p, lat: markers[0]!.lat })),
-            onCluster: cluster,
-        }),
-    )
-    fireEvent.click(view.container.querySelector('.map-cluster-marker')!)
-    expect(cluster.mock.calls[0]?.[0].sort((a: number, b: number) => a - b)).toEqual(
-        markers.map((p) => p.id),
-    )
+    for (const zoom of [4, 10, 15, 19]) {
+        act(() => f.map().setZoom(zoom, { animate: false }))
+        expect(view.container.querySelectorAll('.map-cluster-marker')).toHaveLength(0)
+        for (const marker of markers) {
+            expect(view.container.querySelector(`#map-place-${marker.id}`)).not.toBeNull()
+        }
+    }
+    // Even coincident markers render individually without merging into a cluster.
+    const coincident = markers.map((p) => ({ ...p, lat: markers[0]!.lat }))
+    view.rerender(f.tree({ markers: coincident, onSelect: select }))
+    expect(view.container.querySelectorAll('.map-cluster-marker')).toHaveLength(0)
+    for (const marker of coincident) {
+        expect(view.container.querySelector(`#map-place-${marker.id}`)).not.toBeNull()
+    }
+    fireEvent.click(view.container.querySelector('#map-place-1')!)
+    expect(select).toHaveBeenCalledWith(coincident[0], 'map-place-1')
 })
 it('renders an escaped target label for old coordinate links', () => {
     const f = fixture()

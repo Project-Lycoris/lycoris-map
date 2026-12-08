@@ -8,6 +8,7 @@ import * as reads from '@/shared/api/markerReads'
 import { syntheticPlace } from '@/features/dev/placeFixtures'
 import { mapView } from '@/features/map/viewport'
 import { usePlaceBrowse } from './usePlaceBrowse'
+import { readCachedPublicPlaces, saveCachedPublicPlaces } from '@/shared/cache/publicPlaceCache'
 vi.mock('@/shared/api/markerReads', async (importOriginal) => ({
     ...(await importOriginal<typeof reads>()),
     readViewport: vi.fn(),
@@ -33,6 +34,7 @@ beforeEach(() => {
 })
 afterEach(() => {
     cleanup()
+    localStorage.clear()
     vi.useRealTimers()
     clients.splice(0).forEach((client) => client.clear())
     vi.resetAllMocks()
@@ -541,4 +543,45 @@ it('loads shared signed marker IDs 0 and -7 for anonymous visitors', async () =>
     await waitFor(() => expect(result.current.detail?.title).toBe('Public place -7'))
     expect(result.current.detailState.error).toBeNull()
     expect(reads.readPublicPlace).toHaveBeenCalledWith('-7', 'en', expect.any(AbortSignal))
+})
+
+it('hydrates localStorage public places immediately on cold load and skips cross-city refetches after world preload', async () => {
+    const shanghai = syntheticPlace({ id: 101, lat: 31.23, lng: 121.47, title: 'Shanghai Cached' })
+    const beijing = syntheticPlace({ id: 201, lat: 39.9, lng: 116.4, title: 'Beijing Cached' })
+    const guangzhou = syntheticPlace({ id: 301, lat: 23.13, lng: 113.26, title: 'Guangzhou Fresh' })
+    saveCachedPublicPlaces('zh', [shanghai, beijing])
+
+    let resolveWorld!: (value: ReturnType<typeof syntheticPlace>[]) => void
+    vi.mocked(reads.readViewport).mockImplementation((filters) => {
+        if (filters.minLat === -90 && filters.maxLat === 90) {
+            return new Promise((resolve) => {
+                resolveWorld = resolve
+            })
+        }
+        return Promise.resolve([shanghai])
+    })
+
+    const { result } = renderHook(
+        () => usePlaceBrowse('zh', null, '', undefined, { preloadWorld: true }),
+        { wrapper: wrapper() },
+    )
+    // Cold-start instant hydration before any network response arrives.
+    expect(result.current.markers.map((m) => m.id)).toEqual([101, 201])
+    await waitFor(() => expect(resolveWorld).toBeDefined())
+
+    await act(async () => {
+        resolveWorld([shanghai, beijing, guangzhou])
+    })
+    await waitFor(() => expect(result.current.markers.map((m) => m.id)).toEqual([101, 201, 301]))
+    expect(readCachedPublicPlaces('zh').map((m) => m.id)).toEqual([101, 201, 301])
+
+    const callsAfterPreload = vi.mocked(reads.readViewport).mock.calls.length
+    // Panning from Shanghai to Beijing triggers ZERO extra viewport requests while world cache is warm.
+    act(() => result.current.onView(mapView(31, 32, 121, 122, { lat: 31.5, lng: 121.5 }, 14)))
+    act(() => result.current.onView(mapView(39.5, 40.3, 116, 117, { lat: 39.9, lng: 116.4 }, 14)))
+    await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+    })
+    expect(reads.readViewport).toHaveBeenCalledTimes(callsAfterPreload)
+    expect(result.current.markers.map((m) => m.id)).toEqual([101, 201, 301])
 })
