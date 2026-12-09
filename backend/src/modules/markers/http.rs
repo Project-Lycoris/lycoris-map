@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 
-use crate::analytics::{self, TrafficMetric};
+use crate::analytics::TrafficMetric;
 use crate::app::AppState;
 use crate::auth::{CurrentUser, OptionalUser};
 use crate::error::{ApiError, ErrorShape};
@@ -87,7 +87,7 @@ async fn list_public(
     let lang = localization::for_read(params.lang.as_deref(), &headers);
     match state.markers.list_public(lang).await {
         Ok(markers) => {
-            analytics::record_traffic(state.db.clone(), TrafficMetric::MapViews);
+            state.traffic.record(TrafficMetric::MapViews);
             json_markers(&markers)
         }
         Err(error) => error_response(error),
@@ -107,7 +107,7 @@ async fn search(
     match state.markers.search(Some(&query), lang).await {
         Ok(markers) => {
             if !query.trim().is_empty() {
-                analytics::record_traffic(state.db.clone(), TrafficMetric::Searches);
+                state.traffic.record(TrafficMetric::Searches);
             }
             json_markers(&markers)
         }
@@ -131,7 +131,7 @@ async fn nearby(
         .unwrap_or(DEFAULT_NEARBY_CATEGORY);
     match state.markers.nearby(lat, lng, radius, category, lang).await {
         Ok(markers) => {
-            analytics::record_traffic(state.db.clone(), TrafficMetric::NearbyQueries);
+            state.traffic.record(TrafficMetric::NearbyQueries);
             json_markers(&markers)
         }
         Err(error) => error_response(error),
@@ -205,7 +205,7 @@ async fn viewport(
         .await
     {
         Ok(markers) => {
-            analytics::record_traffic(state.db.clone(), TrafficMetric::MapViews);
+            state.traffic.record(TrafficMetric::MapViews);
             let mut response = json_markers(&markers);
             response.headers_mut().insert(
                 header::CACHE_CONTROL,
@@ -240,7 +240,7 @@ async fn detail(
     let lang = localization::for_read(params.lang.as_deref(), &headers);
     match state.markers.detail(id, viewer.as_ref(), lang).await {
         Ok(Some(marker)) => {
-            analytics::record_traffic(state.db.clone(), TrafficMetric::PlaceViews);
+            state.traffic.record(TrafficMetric::PlaceViews);
             json_marker(&marker)
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),

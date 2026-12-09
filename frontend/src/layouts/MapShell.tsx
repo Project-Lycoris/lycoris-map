@@ -430,8 +430,20 @@ export function MapShell({
         if (event.kind === 'clear' || !browse.hasActiveFilters) {
             setFilterAnnouncement(ui.text('Filters cleared'))
         } else {
+            const visibleCount =
+                browse.mode === 'map' && browse.view
+                    ? browse.markers.filter((marker) =>
+                          browse.view!.bounds.some(
+                              (box) =>
+                                  marker.lat >= box.minLat &&
+                                  marker.lat <= box.maxLat &&
+                                  marker.lng >= box.minLng &&
+                                  marker.lng <= box.maxLng,
+                          ),
+                      ).length
+                    : browse.markers.length
             setFilterAnnouncement(
-                ui.text('Showing {count} matching places', { count: browse.markers.length }),
+                ui.text('Showing {count} matching places', { count: visibleCount }),
             )
         }
     }, [
@@ -439,7 +451,9 @@ export function MapShell({
         browse?.state.pending,
         browse?.isPlaceholder,
         browse?.hasActiveFilters,
-        browse?.markers.length,
+        browse?.mode,
+        browse?.view,
+        browse?.markers,
         ui,
     ])
     const skipToSearch = (event: React.MouseEvent<HTMLAnchorElement>) => {

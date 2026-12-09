@@ -1576,7 +1576,9 @@ async fn pending_lists_include_proposer_submission_stats_and_public_dtos_hide_re
 
 #[tokio::test]
 async fn admin_stats_enforces_auth_and_aggregates_markers_moderation_and_traffic() {
-    use lycoris_backend::analytics::{TrafficMetric, increment_traffic};
+    use lycoris_backend::analytics::{
+        TrafficMetric, TrafficRecorder, query_admin_stats_for_day, shanghai_today,
+    };
 
     let env = Env::new().await;
     let (_admin_id, _, admin) = env.user("stats-admin", "ADMIN").await;
@@ -1599,7 +1601,7 @@ async fn admin_stats_enforces_auth_and_aggregates_markers_moderation_and_traffic
 
     let approved_id = seed_marker(
         &env.pool,
-        "approved place",
+        "approved public place",
         "PENDING",
         &owner_public_id,
         "stats-owner",
@@ -1607,7 +1609,22 @@ async fn admin_stats_enforces_auth_and_aggregates_markers_moderation_and_traffic
         false,
     )
     .await;
-    let pending_id = seed_marker(
+    let private_approved_id = seed_marker(
+        &env.pool,
+        "approved private place",
+        "APPROVED",
+        &owner_public_id,
+        "stats-owner",
+        "friendly_clinic",
+        false,
+    )
+    .await;
+    sqlx::query("UPDATE map_markers SET is_public = false WHERE id = $1")
+        .bind(private_approved_id)
+        .execute(&env.pool)
+        .await
+        .expect("mark private");
+    let _pending_id = seed_marker(
         &env.pool,
         "pending place",
         "PENDING",
@@ -1617,7 +1634,6 @@ async fn admin_stats_enforces_auth_and_aggregates_markers_moderation_and_traffic
         false,
     )
     .await;
-    let _ = pending_id;
 
     let approve_resp = env
         .call(
@@ -1629,60 +1645,68 @@ async fn admin_stats_enforces_auth_and_aggregates_markers_moderation_and_traffic
         .await;
     assert_eq!(approve_resp.status, StatusCode::OK);
 
-    increment_traffic(&env.pool, TrafficMetric::MapViews)
-        .await
-        .expect("record map view");
-    increment_traffic(&env.pool, TrafficMetric::MapViews)
-        .await
-        .expect("record second map view");
-    increment_traffic(&env.pool, TrafficMetric::PlaceViews)
-        .await
-        .expect("record place view");
-    increment_traffic(&env.pool, TrafficMetric::Searches)
-        .await
-        .expect("record search");
-    increment_traffic(&env.pool, TrafficMetric::NearbyQueries)
-        .await
-        .expect("record nearby query");
-    increment_traffic(&env.pool, TrafficMetric::Submissions)
-        .await
-        .expect("record submission");
+    // Public reads buffer in memory without writing a DB row per request.
+    let public_resp = env
+        .call(Method::GET, "/api/markers/public", None, None)
+        .await;
+    assert_eq!(public_resp.status, StatusCode::OK);
+    let persisted_before_flush: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM daily_traffic_stats")
+            .fetch_one(&env.pool)
+            .await
+            .expect("count daily_traffic_stats before flush");
+    assert_eq!(persisted_before_flush, 0);
 
-    let stats_resp = env
+    // Admin stats still reflects buffered live requests via the HTTP endpoint.
+    let http_stats = env
         .call(Method::GET, "/api/admin/stats?days=7", Some(&admin), None)
         .await;
-    assert_eq!(stats_resp.status, StatusCode::OK);
-    let body = stats_resp.json();
-    assert_eq!(body["days"], 7);
-    assert_eq!(body["summary"]["totalMarkers"], 2);
-    assert_eq!(body["summary"]["approvedMarkers"], 1);
-    assert_eq!(body["summary"]["pendingMarkers"], 1);
-    assert_eq!(body["summary"]["totalPending"], 1);
-    assert_eq!(body["summary"]["activeUsers"], 2);
-    assert_eq!(body["summary"]["todayViews"], 5);
-    assert_eq!(body["summary"]["last7DaysViews"], 5);
-    assert_eq!(body["summary"]["last30DaysViews"], 5);
-    assert_eq!(body["categoryBreakdown"].as_array().unwrap().len(), 1);
+    assert_eq!(http_stats.status, StatusCode::OK);
+    let http_body = http_stats.json();
+    assert_eq!(http_body["days"], 7);
+    assert_eq!(http_body["summary"]["totalMarkers"], 3);
+    assert_eq!(http_body["summary"]["approvedMarkers"], 1);
+    assert_eq!(http_body["summary"]["pendingMarkers"], 1);
+    assert_eq!(http_body["summary"]["totalPending"], 1);
+    assert_eq!(http_body["summary"]["activeUsers"], 2);
+    assert!(http_body["summary"]["last7DaysViews"].as_i64().unwrap() >= 1);
     assert_eq!(
-        body["categoryBreakdown"][0]["category"],
+        http_body["categoryBreakdown"].as_array().unwrap().len(),
+        1,
+        "private approved markers must not appear in public category breakdown"
+    );
+    assert_eq!(
+        http_body["categoryBreakdown"][0]["category"],
         "accessible_toilet"
     );
-    assert_eq!(body["categoryBreakdown"][0]["count"], 1);
 
-    let daily_traffic = body["dailyTraffic"].as_array().unwrap();
-    assert_eq!(daily_traffic.len(), 7);
-    let today_traffic = daily_traffic.last().unwrap();
-    assert_eq!(today_traffic["mapViews"], 2);
-    assert_eq!(today_traffic["placeViews"], 1);
-    assert_eq!(today_traffic["searches"], 1);
-    assert_eq!(today_traffic["nearbyQueries"], 1);
-    assert_eq!(today_traffic["submissions"], 1);
-    assert_eq!(today_traffic["total"], 5);
+    // Explicit day test verifies batched flush + sargable range aggregation without midnight flakiness.
+    let fixed_day = shanghai_today();
+    let recorder = TrafficRecorder::new();
+    recorder.record_on(fixed_day, TrafficMetric::MapViews);
+    recorder.record_on(fixed_day, TrafficMetric::MapViews);
+    recorder.record_on(fixed_day, TrafficMetric::PlaceViews);
+    recorder.record_on(fixed_day, TrafficMetric::Searches);
+    recorder.record_on(fixed_day, TrafficMetric::NearbyQueries);
+    let flushed = recorder.flush(&env.pool).await.expect("flush traffic");
+    assert_eq!(flushed, 4);
+    assert!(recorder.snapshot().is_empty());
 
-    let daily_activity = body["dailyActivity"].as_array().unwrap();
-    assert_eq!(daily_activity.len(), 7);
-    let today_activity = daily_activity.last().unwrap();
-    assert_eq!(today_activity["newMarkers"], 2);
-    assert_eq!(today_activity["approved"], 1);
-    assert_eq!(today_activity["rejected"], 0);
+    let stats = query_admin_stats_for_day(&env.pool, 7, fixed_day, &recorder.snapshot())
+        .await
+        .expect("query stats for fixed day");
+    assert_eq!(stats.summary.today_views, 5);
+    assert_eq!(stats.summary.last_7_days_views, 5);
+    assert_eq!(stats.summary.last_30_days_views, 5);
+    let today_traffic = stats.daily_traffic.last().unwrap();
+    assert_eq!(today_traffic.map_views, 2);
+    assert_eq!(today_traffic.place_views, 1);
+    assert_eq!(today_traffic.searches, 1);
+    assert_eq!(today_traffic.nearby_queries, 1);
+    assert_eq!(today_traffic.total, 5);
+
+    let total_new_markers: i64 = stats.daily_activity.iter().map(|d| d.new_markers).sum();
+    let total_approved: i64 = stats.daily_activity.iter().map(|d| d.approved).sum();
+    assert_eq!(total_new_markers, 3);
+    assert_eq!(total_approved, 1);
 }

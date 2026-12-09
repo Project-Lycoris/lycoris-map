@@ -77,6 +77,8 @@ pub struct AppState {
     pub images: ImageStore,
     /// 媒体业务编排（头像、受控 `/uploads` 读取、点位图片提案）。
     pub media: MediaService,
+    /// 内存中批量聚合的每日请求计数器，定期与停机时批量落库。
+    pub traffic: crate::analytics::TrafficRecorder,
 }
 
 impl AppState {
@@ -161,6 +163,7 @@ impl AppState {
         );
         let images = ImageStore::new(&config.upload_dir, config.media_max_concurrency)?;
         let media = MediaService::new(db.clone(), images.clone(), marker_cache);
+        let traffic = crate::analytics::TrafficRecorder::new();
         Ok(Self {
             email_codes,
             db,
@@ -179,6 +182,7 @@ impl AppState {
             marker_image_rate_limiter,
             images,
             media,
+            traffic,
         })
     }
 }

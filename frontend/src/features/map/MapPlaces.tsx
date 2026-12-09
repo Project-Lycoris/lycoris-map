@@ -181,6 +181,7 @@ export function MapPlaces({
                 action: ((event: L.LeafletMouseEvent) => void) | null,
                 zIndex: number,
                 ariaLabel: string = title,
+                focusable = !!action,
             ) => {
                 desired.add(key)
                 let item = registry.current.get(key)
@@ -204,8 +205,12 @@ export function MapPlaces({
                     element.id = `map-${key}`
                     element.title = title
                     element.setAttribute('aria-label', ariaLabel)
-                    if (!action && !(element instanceof HTMLImageElement))
+                    if (action) {
+                        element.setAttribute('role', 'button')
+                        element.tabIndex = focusable ? 0 : -1
+                    } else if (!(element instanceof HTMLImageElement)) {
                         element.setAttribute('role', 'img')
+                    }
                     if (element instanceof HTMLImageElement) element.alt = ariaLabel
                 }
                 item.off('click')
@@ -233,10 +238,11 @@ export function MapPlaces({
                 if (!visible) continue
                 const key = `place-${marker.id}`
                 const zOffset = placeCategoryZIndex[marker.category]
+                const markerPoint = worldPoint({ lat: marker.lat, lng: marker.lng })
                 visiblePlaces.push({
                     key,
                     marker,
-                    point: worldPoint({ lat: marker.lat, lng: marker.lng }),
+                    point: markerPoint,
                     zOffset,
                 })
                 const resolvePointerClick = (event: L.LeafletMouseEvent): Marker => {
@@ -248,6 +254,19 @@ export function MapPlaces({
                     // Leaflet sets `event.containerPoint` to the marker's own anchor for marker
                     // clicks, so compute the true pointer coordinates from `originalEvent`.
                     const click = map.mouseEventToContainerPoint(orig)
+                    // If the click hits the clicked marker's own painted shape, keep it so
+                    // screen readers activating a focused lower pin always open that exact place.
+                    const selfPos = map.latLngToContainerPoint(markerPoint)
+                    if (
+                        hitsPaintedMarkerShape(
+                            marker.category,
+                            compact,
+                            click.x - selfPos.x,
+                            click.y - selfPos.y,
+                        )
+                    ) {
+                        return marker
+                    }
                     let bestGlyph: {
                         marker: Marker
                         zScore: number
@@ -277,7 +296,7 @@ export function MapPlaces({
                         const dy = click.y - pos.y
                         const inBox = compact
                             ? Math.abs(dx) <= 12 && Math.abs(dy) <= 12
-                            : Math.abs(dx) <= 15 && dy >= -39 && dy <= 3
+                            : Math.abs(dx) <= 16 && dy >= -40 && dy <= 4
                         if (!inBox) continue
                         const distSq = dx * dx + dy * dy
                         // Match Leaflet's exact painted stacking order (`latLngToLayerPoint().round().y + zIndexOffset`),
@@ -322,6 +341,8 @@ export function MapPlaces({
                     },
                     zOffset,
                     markerLabels.get(marker.id) ?? marker.title,
+                    // Skip hundreds of overview dot tab stops at zoomed-out levels; keep city/street pins tabbable.
+                    !compact,
                 )
             }
             if (selected)

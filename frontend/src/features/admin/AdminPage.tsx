@@ -42,17 +42,14 @@ export default function AdminPage({ footer }: { footer?: ReactNode } = {}) {
         (onStoreChange) => client.getQueryCache().subscribe(onStoreChange),
         () => {
             if (state !== 'ready') return undefined
-            const cachedReview = client.getQueryData<{
-                markers?: unknown[]
-                edits?: unknown[]
-                images?: unknown[]
-            }>([...admin.prefix, 'review'])
-            if (cachedReview != null) {
-                return (
-                    (cachedReview.markers?.length ?? 0) +
-                    (cachedReview.edits?.length ?? 0) +
-                    (cachedReview.images?.length ?? 0)
-                )
+            // ReviewQueue stores a flat ReviewItem[] under [...prefix, 'review', language].
+            const reviewQueries = client.getQueriesData<unknown[]>({
+                queryKey: [...admin.prefix, 'review'],
+            })
+            for (const [, data] of reviewQueries) {
+                if (Array.isArray(data)) {
+                    return data.length
+                }
             }
             const statsQueries = client.getQueriesData<{
                 summary?: { totalPending?: number }

@@ -27,7 +27,7 @@ importers:
         specifier: 1.9.4
         version: 1.9.4
       lucide-react:
-        specifier: ^1.88.0
+        specifier: 1.88.0
         version: 1.88.0(@types/react@19.3.0)(react@19.3.0)
       radix-ui:
         specifier: 1.6.7
@@ -45,7 +45,7 @@ importers:
         specifier: 8.3.1
         version: 8.3.1(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       recharts:
-        specifier: ^3.11.3
+        specifier: 3.11.3
         version: 3.11.3(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react-is@17.0.2)(react@19.3.0)(redux@5.0.1)
       supercluster:
         specifier: 9.1.0

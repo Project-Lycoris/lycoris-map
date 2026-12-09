@@ -80,6 +80,12 @@
 }
 
 /* Bridge legacy admin feature surfaces inside .shadcn-admin to crisp shadcn/ui aesthetics */
+.shadcn-admin .admin-page {
+    background: transparent;
+    color: var(--sa-foreground);
+    min-height: 0;
+}
+
 .shadcn-admin .admin-content,
 .shadcn-admin .admin-confirm,
 .shadcn-admin .admin-message {
@@ -89,12 +95,13 @@
 
 .shadcn-admin .admin-card,
 .shadcn-admin .admin-confirm,
+.shadcn-admin .review-list-pane,
 .shadcn-admin .review-detail,
-.shadcn-admin .review-row,
 .shadcn-admin .review-toolbar,
 .shadcn-admin .review-bulk,
 .shadcn-admin .all-places-panel,
-.shadcn-admin .audit-table-wrap {
+.shadcn-admin .audit-table-wrap,
+.shadcn-admin .review-shortcuts {
     background: var(--sa-card);
     color: var(--sa-card-foreground);
     border: 1px solid var(--sa-border);
@@ -102,15 +109,99 @@
     box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.04);
 }
 
+.shadcn-admin .review-detail-actions {
+    background: var(--sa-card);
+    border-top-color: var(--sa-border);
+    color: var(--sa-card-foreground);
+}
+
+.shadcn-admin .review-detail-header,
+.shadcn-admin .moderation-timeline,
+.shadcn-admin .review-bulk-reject {
+    border-color: var(--sa-border);
+}
+
+.shadcn-admin .review-detail-empty,
+.shadcn-admin .review-reject,
+.shadcn-admin .review-editor,
+.shadcn-admin .review-inline-confirm,
+.shadcn-admin .review-compare thead th,
+.shadcn-admin .review-thumb-badge {
+    background: var(--sa-muted);
+    color: var(--sa-foreground);
+    border-color: var(--sa-border);
+}
+
+.shadcn-admin .review-tabs button {
+    background: var(--sa-secondary);
+    color: var(--sa-secondary-foreground);
+    border-color: var(--sa-border);
+}
+
+.shadcn-admin .review-tabs button[aria-pressed='true'] {
+    background: var(--sa-primary);
+    color: var(--sa-primary-foreground);
+    border-color: var(--sa-primary);
+}
+
+.shadcn-admin .review-list li[aria-current='true'],
+.shadcn-admin .review-row:hover,
 .shadcn-admin .review-row[aria-current='true'],
 .shadcn-admin .review-row.is-selected {
     background: var(--sa-accent);
+    color: var(--sa-accent-foreground);
     border-color: var(--sa-ring);
+}
+
+.shadcn-admin .review-list li[aria-current='true'] {
+    box-shadow: inset 3px 0 0 var(--sa-primary);
 }
 
 .shadcn-admin .admin-meta,
 .shadcn-admin .review-row-meta,
+.shadcn-admin .review-empty,
+.shadcn-admin .review-facts dt,
+.shadcn-admin .review-select-all,
+.shadcn-admin .review-stats,
+.shadcn-admin .review-kind,
+.shadcn-admin .review-unchanged summary,
+.shadcn-admin .review-compare tbody th,
+.shadcn-admin .all-places-pager p,
 .shadcn-admin .audit-meta {
+    color: var(--sa-muted-foreground);
+}
+
+.shadcn-admin .review-compare th,
+.shadcn-admin .review-compare td,
+.shadcn-admin .review-map,
+.shadcn-admin .admin-place-group,
+.shadcn-admin .admin-place-group .admin-card + .admin-card {
+    border-color: var(--sa-border);
+}
+
+.shadcn-admin.dark .review-compare .review-changed th {
+    background: oklch(0.32 0.08 80);
+    color: oklch(0.94 0.06 80);
+}
+
+.shadcn-admin.dark .review-old {
+    color: oklch(0.84 0.12 20);
+}
+
+.shadcn-admin.dark .review-new {
+    background: oklch(0.28 0.08 155);
+    color: oklch(0.92 0.08 155);
+}
+
+.shadcn-admin.dark .review-note {
+    background: oklch(0.26 0.08 20);
+    border-color: oklch(0.45 0.12 20);
+    color: oklch(0.92 0.06 20);
+}
+
+.shadcn-admin .review-detail-actions kbd,
+.shadcn-admin .review-shortcuts kbd {
+    border-color: var(--sa-border);
     color: var(--sa-muted-foreground);
 }
 

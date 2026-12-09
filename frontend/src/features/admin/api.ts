@@ -157,33 +157,13 @@ export async function moderate(
     const versionChecked = kind === 'markers' && payload.expectedVersion !== undefined
     if (versionChecked) body.expectedVersion = payload.expectedVersion
     const targetPath = moderationPath(kind, value, decision, { versionChecked })
-    try {
-        await request(targetPath, {
-            method: 'POST',
-            query: { lang: language },
-            signal,
-            cache: 'no-store',
-            ...(Object.keys(body).length ? { json: body } : {}),
-        })
-    } catch (error) {
-        if (
-            targetPath.startsWith('/api/admin/v2/') &&
-            error instanceof ApiError &&
-            error.status === 404
-        ) {
-            const legacyPath = targetPath.replace('/api/admin/v2/', '/api/admin/')
-            const { expectedVersion: _ignored, ...legacyBody } = body
-            await request(legacyPath, {
-                method: 'POST',
-                query: { lang: language },
-                signal,
-                cache: 'no-store',
-                ...(Object.keys(legacyBody).length ? { json: legacyBody } : {}),
-            })
-            return
-        }
-        throw error
-    }
+    await request(targetPath, {
+        method: 'POST',
+        query: { lang: language },
+        signal,
+        cache: 'no-store',
+        ...(Object.keys(body).length ? { json: body } : {}),
+    })
 }
 export const batchKindSchema = z.enum(['marker', 'edit', 'image'])
 export const batchDecisionSchema = z.enum(['approve', 'reject'])
@@ -221,33 +201,14 @@ export function batchModerationPath(
 }
 export async function batchModerate(items: BatchRequestItem[], signal: AbortSignal) {
     const targetPath = batchModerationPath(items)
-    try {
-        return batchResultSchema.parse(
-            await request(targetPath, {
-                method: 'POST',
-                json: { items },
-                signal,
-                cache: 'no-store',
-            }),
-        )
-    } catch (error) {
-        if (
-            targetPath.startsWith('/api/admin/v2/') &&
-            error instanceof ApiError &&
-            error.status === 404
-        ) {
-            const legacyItems = items.map(({ expectedVersion: _ignored, ...rest }) => rest)
-            return batchResultSchema.parse(
-                await request('/api/admin/moderation/batch', {
-                    method: 'POST',
-                    json: { items: legacyItems },
-                    signal,
-                    cache: 'no-store',
-                }),
-            )
-        }
-        throw error
-    }
+    return batchResultSchema.parse(
+        await request(targetPath, {
+            method: 'POST',
+            json: { items },
+            signal,
+            cache: 'no-store',
+        }),
+    )
 }
 
 export async function editMarker(

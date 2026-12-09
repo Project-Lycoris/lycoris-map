@@ -21,7 +21,7 @@ import {
     MAX_CACHED_PUBLIC_MARKERS,
     mergePublicMarkerPool,
     readCachedPublicPlaces,
-    saveCachedPublicPlaces,
+    writeCachedPublicPlaces,
 } from '@/shared/cache/publicPlaceCache'
 import { usePreferences } from '@/features/preferences/PreferencesProvider'
 import { useLocationFix } from '@/features/map/useLocationFix'
@@ -189,6 +189,13 @@ export function usePlaceBrowse(
     const sortedCategoryFilters = useMemo(() => [...categoryFilters].sort(), [categoryFilters])
     const worldQuery = useQuery<Marker[]>({
         ...mapReadOptions,
+        staleTime: 60_000,
+        refetchInterval: (query) =>
+            query.state.data && query.state.data.length >= MAX_CACHED_PUBLIC_MARKERS
+                ? false
+                : 60_000,
+        refetchOnWindowFocus: (query) =>
+            !(query.state.data && query.state.data.length >= MAX_CACHED_PUBLIC_MARKERS),
         queryKey: [...publicKeys.markers(), 'world', language],
         enabled: preloadWorld,
         queryFn: async ({ signal }) => {
@@ -242,25 +249,27 @@ export function usePlaceBrowse(
         language,
         markers: readCachedPublicPlaces(language),
     }))
+    const cachedPoolRef = useRef(cachedPool)
+    cachedPoolRef.current = cachedPool
     useEffect(() => {
-        setCachedPool((previous) =>
-            previous.language === language
-                ? previous
-                : { language, markers: readCachedPublicPlaces(language) },
-        )
+        if (cachedPoolRef.current.language === language) return
+        const next = { language, markers: readCachedPublicPlaces(language) }
+        cachedPoolRef.current = next
+        setCachedPool(next)
     }, [language])
     useEffect(() => {
         if (!preloadWorld || !worldQuery.isSuccess) return
-        const replacing = worldQuery.data.length < MAX_CACHED_PUBLIC_MARKERS ? [WORLD_BOUNDS] : []
-        saveCachedPublicPlaces(language, worldQuery.data, replacing)
-        setCachedPool((previous) => ({
-            language,
-            markers: mergePublicMarkerPool(
-                previous.language === language ? previous.markers : [],
-                worldQuery.data,
-                replacing,
-            ),
-        }))
+        // Once the global public catalog reaches the cap, stop overwriting the
+        // local pool with truncated worldwide lowest-ID pins and let viewport
+        // queries manage the user's active regions instead.
+        if (worldQuery.data.length >= MAX_CACHED_PUBLIC_MARKERS) return
+        const existing =
+            cachedPoolRef.current.language === language ? cachedPoolRef.current.markers : []
+        const merged = mergePublicMarkerPool(existing, worldQuery.data, [WORLD_BOUNDS])
+        const next = { language, markers: merged }
+        cachedPoolRef.current = next
+        setCachedPool(next)
+        writeCachedPublicPlaces(language, merged)
     }, [preloadWorld, worldQuery.isSuccess, worldQuery.dataUpdatedAt, worldQuery.data, language])
     useEffect(() => {
         // A placeholder is the previous window's data marked as success; it is
@@ -269,15 +278,13 @@ export function usePlaceBrowse(
         // to `mapQuery.data` and do not pollute the unfiltered public cache.
         if (!mapQuery.isSuccess || mapQuery.isPlaceholderData || categoryFilters.length > 0) return
         const replacingBounds = viewport?.bounds ?? []
-        saveCachedPublicPlaces(language, mapQuery.data, replacingBounds)
-        setCachedPool((previous) => ({
-            language,
-            markers: mergePublicMarkerPool(
-                previous.language === language ? previous.markers : [],
-                mapQuery.data,
-                replacingBounds,
-            ),
-        }))
+        const existing =
+            cachedPoolRef.current.language === language ? cachedPoolRef.current.markers : []
+        const merged = mergePublicMarkerPool(existing, mapQuery.data, replacingBounds)
+        const next = { language, markers: merged }
+        cachedPoolRef.current = next
+        setCachedPool(next)
+        writeCachedPublicPlaces(language, merged)
     }, [
         mapQuery.isSuccess,
         mapQuery.isPlaceholderData,

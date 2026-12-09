@@ -98,7 +98,7 @@ it.each(['baby_room', 'friendly_clinic'] as const)(
         expect(Number(other.style.zIndex)).toBeGreaterThan(Number(pin.style.zIndex))
     },
 )
-it('transitions at literal zoom boundary 11 -> 10 -> 11 while preserving focus, label, role, and full selected pins', () => {
+it('transitions at literal zoom boundary 11 -> 10 -> 11 while managing overview tab stops and full selected pins', () => {
     const f = fixture()
     const toilet = syntheticPlace({
         id: 1,
@@ -110,36 +110,40 @@ it('transitions at literal zoom boundary 11 -> 10 -> 11 while preserving focus, 
     const selectedPin = view.container.querySelector<HTMLImageElement>('#map-place-1')!
     const otherPin = view.container.querySelector<HTMLImageElement>('#map-place-2')!
 
-    // Literal zoom 11: full pictogram pins.
+    // Literal zoom 11: full pictogram pins, tabbable in keyboard order.
     act(() => f.map().setView(toilet, 11, { animate: false }))
     otherPin.focus()
     expect(document.activeElement).toBe(otherPin)
     expect(otherPin).toHaveClass('map-place-pin')
     expect(otherPin).not.toHaveClass('map-place-dot')
     expect(otherPin.src).toBe(placeIcons.baby_room.options.iconUrl)
+    expect(otherPin.tabIndex).toBe(0)
     expect(otherPin).toHaveAttribute('role', 'button')
     expect(otherPin).toHaveAttribute('aria-label', 'Nursing Suite, Nursing Rooms')
     expect(selectedPin).toHaveClass('map-place-pin', 'is-selected')
+    expect(selectedPin.tabIndex).toBe(0)
 
-    // Literal zoom 10: unselected switches to compact dot in place; focus/role/label stay intact; selected stays full pin.
+    // Literal zoom 10: unselected switches to compact dot in place and drops out of tab order
+    // so overview zoom does not flood keyboard navigation, while selected stays full & focusable.
     act(() => f.map().setView(toilet, 10, { animate: false }))
     expect(view.container.querySelector('#map-place-2')).toBe(otherPin)
-    expect(document.activeElement).toBe(otherPin)
     expect(otherPin).toHaveClass('map-place-dot')
     expect(otherPin).not.toHaveClass('map-place-pin')
     expect(otherPin.src).toBe(compactPlaceIcons.baby_room.options.iconUrl)
     expect(otherPin.style.width).toBe('24px')
     expect(otherPin.style.height).toBe('24px')
+    expect(otherPin.tabIndex).toBe(-1)
     expect(otherPin).toHaveAttribute('role', 'button')
     expect(otherPin).toHaveAttribute('aria-label', 'Nursing Suite, Nursing Rooms')
     expect(selectedPin).toHaveClass('map-place-pin', 'is-selected')
+    expect(selectedPin.tabIndex).toBe(0)
 
-    // Literal zoom 11 again: transitions cleanly back to full pin without losing focus.
+    // Literal zoom 11 again: transitions cleanly back to full pin and restores tabIndex=0.
     act(() => f.map().setView(toilet, 11, { animate: false }))
     expect(view.container.querySelector('#map-place-2')).toBe(otherPin)
-    expect(document.activeElement).toBe(otherPin)
     expect(otherPin).toHaveClass('map-place-pin')
     expect(otherPin.src).toBe(placeIcons.baby_room.options.iconUrl)
+    expect(otherPin.tabIndex).toBe(0)
     expect(otherPin).toHaveAttribute('role', 'button')
     expect(otherPin).toHaveAttribute('aria-label', 'Nursing Suite, Nursing Rooms')
 
@@ -147,6 +151,7 @@ it('transitions at literal zoom boundary 11 -> 10 -> 11 while preserving focus, 
     act(() => f.map().setView(toilet, 10, { animate: false }))
     view.rerender(f.tree({ markers: [toilet, nursing] }))
     expect(selectedPin).toHaveClass('map-place-dot')
+    expect(selectedPin.tabIndex).toBe(-1)
 })
 
 it('keeps rarer categories stacked above vertically offset accessible toilets at both z10 and z11', () => {
@@ -233,7 +238,8 @@ it('resolves compact dot clicks to the visible painted glyph when neighboring pa
             expect(select).toHaveBeenCalledWith(nursing, 'map-place-31')
         }
 
-        // Coincident compact dots with tied zIndex break ties using marker-pane DOM paint order (topmost wins).
+        // Coincident compact dots: clicking top dot opens top dot, while screen-reader
+        // center-click directly on a focused lower dot keeps that lower dot instead of redirecting.
         const toiletA = syntheticPlace({ id: 41, title: 'Toilet A', ...base })
         const toiletB = syntheticPlace({ id: 42, title: 'Toilet B', ...base })
         view.rerender(f.tree({ markers: [toiletA, toiletB], onSelect: select }))
@@ -242,6 +248,12 @@ it('resolves compact dot clicks to the visible painted glyph when neighboring pa
         const topToilet = view.container.querySelector<HTMLImageElement>('#map-place-42')!
         fireEvent.click(topToilet, { clientX: basePx.x, clientY: basePx.y, detail: 1 })
         expect(select).toHaveBeenCalledWith(toiletB, 'map-place-42')
+
+        vi.advanceTimersByTime(300)
+        select.mockClear()
+        const lowerToilet = view.container.querySelector<HTMLImageElement>('#map-place-41')!
+        fireEvent.click(lowerToilet, { clientX: basePx.x, clientY: basePx.y, detail: 1 })
+        expect(select).toHaveBeenCalledWith(toiletA, 'map-place-41')
 
         // At zoom 11, clicking a toilet's painted head through a higher-stacked nursing pin's transparent
         // lower-right corner (9px east, 20px south) opens the toilet rather than the nursing room.
