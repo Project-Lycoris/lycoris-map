@@ -1,7 +1,11 @@
 <div align="center">
 
 <a href="https://lycoris-map.com">
-  <img src=".github/assets/lycoris-icon.png" width="96" height="96" alt="夏水仙 · Lycoris 标志" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/lycoris-icon-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/lycoris-icon.png" />
+    <img src=".github/assets/lycoris-icon.png" width="96" height="96" alt="夏水仙 · Lycoris 标志" />
+  </picture>
 </a>
 
 # 夏水仙 · Lycoris
