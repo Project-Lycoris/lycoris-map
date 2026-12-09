@@ -16,6 +16,13 @@ import { readAccountPlace } from '@/shared/api/privatePlaces'
 import type { LatLng } from '@/features/map/coords'
 import type { MapFocus, MapView } from '@/features/map/viewport'
 import { viewportWindow, type ViewportWindow } from '@/features/map/viewportWindow'
+import {
+    evictCachedPublicPlace,
+    MAX_CACHED_PUBLIC_MARKERS,
+    mergePublicMarkerPool,
+    readCachedPublicPlaces,
+    saveCachedPublicPlaces,
+} from '@/shared/cache/publicPlaceCache'
 import { usePreferences } from '@/features/preferences/PreferencesProvider'
 import { useLocationFix } from '@/features/map/useLocationFix'
 import { distanceMeters } from './model'
@@ -50,6 +57,16 @@ const readOptions = {
     refetchInterval: 60_000,
     refetchOnWindowFocus: true,
 }
+const mapReadOptions = {
+    retry,
+    staleTime: 5 * 60_000,
+    gcTime: 30 * 60_000,
+    refetchOnWindowFocus: false,
+}
+const WORLD_BOUNDS = { minLat: -90, maxLat: 90, minLng: -180, maxLng: 180 } as const
+export type PlaceBrowseOptions = {
+    preloadWorld?: boolean | undefined
+}
 export type PlaceReadState = {
     pending: boolean
     error: string | null
@@ -69,13 +86,15 @@ export function usePlaceBrowse(
     rawMarkerId: string | null,
     initialSearch = '',
     reads: PlaceReads = defaultReads,
+    options: PlaceBrowseOptions = {},
 ) {
+    const preloadWorld = options.preloadWorld === true
     const { preferences } = usePreferences()
     const client = useQueryClient()
     const session = useSession()
     const scope = reads === defaultReads ? session.scope : null
     const [view, setView] = useState<MapView | null>(null)
-    const settledView = useDebounced(view, 250)
+    const settledView = useDebounced(view, 150)
     const [viewport, setViewport] = useState<ViewportWindow | null>(null)
     useEffect(() => {
         if (settledView) setViewport((previous) => viewportWindow(previous, settledView))
@@ -168,8 +187,24 @@ export function usePlaceBrowse(
         distanceMeters(view.center, nearby.point) > Math.max(150, preferences.radius * 0.25),
     )
     const sortedCategoryFilters = useMemo(() => [...categoryFilters].sort(), [categoryFilters])
+    const worldQuery = useQuery<Marker[]>({
+        ...mapReadOptions,
+        queryKey: [...publicKeys.markers(), 'world', language],
+        enabled: preloadWorld,
+        queryFn: async ({ signal }) => {
+            const fetched = await reads.readViewport(
+                { ...WORLD_BOUNDS, categories: [] },
+                language,
+                signal,
+            )
+            return [...new Map(fetched.map((marker) => [marker.id, marker])).values()]
+        },
+    })
+    const worldWarm = Boolean(
+        preloadWorld && worldQuery.isSuccess && worldQuery.data.length < MAX_CACHED_PUBLIC_MARKERS,
+    )
     const mapQuery = useQuery<Marker[]>({
-        ...readOptions,
+        ...mapReadOptions,
         queryKey: [
             ...publicKeys.markers(),
             'viewport-set',
@@ -178,7 +213,7 @@ export function usePlaceBrowse(
             viewport?.bounds ?? null,
             ...sortedCategoryFilters,
         ],
-        enabled: viewport !== null,
+        enabled: viewport !== null && (!worldWarm || categoryFilters.length > 0),
         // Keep existing pins during a region update, but never show an old
         // language's DTOs while loading another language.
         placeholderData: (previous, query) =>
@@ -196,25 +231,60 @@ export function usePlaceBrowse(
             return [...new Map(batches.flat().map((marker) => [marker.id, marker])).values()]
         },
     })
-    // `placeholderData` only survives while a query is pending; React Query
-    // clears `data` when the latest window settles in error. Keep the last
-    // successful public viewport payload per language so a failed/cancelled
-    // region read cannot blank every already-valid pin. A successful empty
-    // response overwrites this (honest empty), and a language change isolates
-    // it immediately. Only the public viewport write path feeds this ref, so
-    // owner-private detail data can never leak into public markers.
-    const lastMapData = useRef<{ language: Language; markers: readonly Marker[] } | null>(null)
+    // Maintain a per-language cross-city public marker pool hydrated instantly
+    // from localStorage on cold load and incrementally updated on each confirmed
+    // unfiltered viewport or global preload response. Only public viewport reads
+    // feed this pool so owner-private detail data can never leak into public pins.
+    const [cachedPool, setCachedPool] = useState<{
+        language: Language
+        markers: readonly Marker[]
+    }>(() => ({
+        language,
+        markers: readCachedPublicPlaces(language),
+    }))
+    useEffect(() => {
+        setCachedPool((previous) =>
+            previous.language === language
+                ? previous
+                : { language, markers: readCachedPublicPlaces(language) },
+        )
+    }, [language])
+    useEffect(() => {
+        if (!preloadWorld || !worldQuery.isSuccess) return
+        const replacing = worldQuery.data.length < MAX_CACHED_PUBLIC_MARKERS ? [WORLD_BOUNDS] : []
+        saveCachedPublicPlaces(language, worldQuery.data, replacing)
+        setCachedPool((previous) => ({
+            language,
+            markers: mergePublicMarkerPool(
+                previous.language === language ? previous.markers : [],
+                worldQuery.data,
+                replacing,
+            ),
+        }))
+    }, [preloadWorld, worldQuery.isSuccess, worldQuery.dataUpdatedAt, worldQuery.data, language])
     useEffect(() => {
         // A placeholder is the previous window's data marked as success; it is
         // not a freshly confirmed result and must not overwrite the retained
-        // fallback (which would also defeat the 404 pruning below).
-        if (!mapQuery.isSuccess || mapQuery.isPlaceholderData) return
-        lastMapData.current = { language, markers: mapQuery.data }
+        // pool (which would also defeat 404 pruning). Filtered queries stay scoped
+        // to `mapQuery.data` and do not pollute the unfiltered public cache.
+        if (!mapQuery.isSuccess || mapQuery.isPlaceholderData || categoryFilters.length > 0) return
+        const replacingBounds = viewport?.bounds ?? []
+        saveCachedPublicPlaces(language, mapQuery.data, replacingBounds)
+        setCachedPool((previous) => ({
+            language,
+            markers: mergePublicMarkerPool(
+                previous.language === language ? previous.markers : [],
+                mapQuery.data,
+                replacingBounds,
+            ),
+        }))
     }, [
         mapQuery.isSuccess,
         mapQuery.isPlaceholderData,
         mapQuery.dataUpdatedAt,
         mapQuery.data,
+        categoryFilters.length,
+        viewport,
         language,
     ])
     const nearbyFilters = nearby
@@ -261,35 +331,43 @@ export function usePlaceBrowse(
                 query.queryKey[1] === 'markers' &&
                 query.queryKey[2] !== 'detail',
         }
-        // Cancel pre-404 responses, remove the stale item from caches and from
-        // the retained fallback, then allow fresh public reads to restore it if
-        // it becomes visible again. Pruning the ref matters because a later
-        // viewport failure falls back to it even after the detail is closed.
+        // Cancel pre-404 responses, remove the stale item from caches, the
+        // cross-city memory pool, and localStorage, then allow fresh public
+        // reads to restore it if it becomes visible again.
+        evictCachedPublicPlace(id)
+        setCachedPool((previous) => ({
+            ...previous,
+            markers: previous.markers.filter((marker) => String(marker.id) !== id),
+        }))
         void client.cancelQueries(lists).then(() => {
             client.setQueriesData<Marker[]>(lists, (data) =>
                 data?.filter((marker) => String(marker.id) !== id),
             )
-            if (lastMapData.current?.language === language)
-                lastMapData.current = {
-                    language,
-                    markers: lastMapData.current.markers.filter(
-                        (marker) => String(marker.id) !== id,
-                    ),
-                }
             void client.invalidateQueries(lists)
         })
     }, [client, id, unavailable, language])
-    const activeQuery = term ? searchQuery : nearby ? nearbyQuery : mapQuery
+    const activeMapQuery = worldWarm && categoryFilters.length === 0 ? worldQuery : mapQuery
+    const activeQuery = term ? searchQuery : nearby ? nearbyQuery : activeMapQuery
     const debouncing = !!term && term !== query
-    const fallback =
-        !term && !nearby && lastMapData.current?.language === language
-            ? lastMapData.current.markers
-            : undefined
+    const sameLanguagePool =
+        cachedPool.language === language ? cachedPool.markers : ([] as readonly Marker[])
     const allResults: readonly Marker[] = useMemo(() => {
         if (debouncing) return []
-        const raw = (activeQuery.data ?? fallback ?? []).filter(
-            (marker) => !(unavailable && String(marker.id) === id),
-        )
+        let source: readonly Marker[]
+        if (term || nearby) {
+            source = activeQuery.data ?? []
+        } else if (categoryFilters.length > 0) {
+            source =
+                mapQuery.data ??
+                (worldWarm ? (worldQuery.data ?? sameLanguagePool) : sameLanguagePool)
+        } else if (worldWarm) {
+            source = worldQuery.data ?? sameLanguagePool
+        } else if (mapQuery.isSuccess && !mapQuery.isPlaceholderData) {
+            source = mergePublicMarkerPool(sameLanguagePool, mapQuery.data, viewport?.bounds ?? [])
+        } else {
+            source = sameLanguagePool.length > 0 ? sameLanguagePool : (mapQuery.data ?? [])
+        }
+        const raw = source.filter((marker) => !(unavailable && String(marker.id) === id))
         if (!categoryFilters.length && !openNowOnly) return raw
         const filtered = raw.filter((marker) => {
             if (categoryFilters.length) {
@@ -311,8 +389,16 @@ export function usePlaceBrowse(
         return [...filtered].sort((a, b) => rank(a) - rank(b))
     }, [
         debouncing,
+        term,
+        nearby,
         activeQuery.data,
-        fallback,
+        mapQuery.data,
+        mapQuery.isSuccess,
+        mapQuery.isPlaceholderData,
+        worldWarm,
+        worldQuery.data,
+        sameLanguagePool,
+        viewport,
         unavailable,
         id,
         categoryFilters,

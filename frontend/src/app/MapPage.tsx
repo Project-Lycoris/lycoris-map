@@ -42,6 +42,8 @@ export function MapPage() {
         language,
         rawPanel === 'details' ? (rawId ?? '') : !rawPanel ? rawId : null,
         legacyQuery,
+        undefined,
+        { preloadWorld: true },
     )
     useEffect(() => {
         const previous = previousScope.current
