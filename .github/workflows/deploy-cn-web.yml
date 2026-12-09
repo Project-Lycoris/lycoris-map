@@ -1,0 +1,111 @@
+name: Deploy CN Web
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'frontend/**'
+      - '.github/workflows/deploy-cn-web.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-cn-web
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and sync lycoris-map.cn frontend
+    if: github.repository == 'Project-Lycoris/lycoris-map'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Enable corepack
+        run: corepack enable
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck and unit tests
+        working-directory: frontend
+        run: |
+          pnpm typecheck
+          pnpm test:unit
+
+      - name: Build production bundle for lycoris-map.cn
+        working-directory: frontend
+        env:
+          VITE_TIANDITU_API_KEY: ${{ secrets.CN_WEB_TIANDITU_API_KEY }}
+          VITE_TENCENT_MAP_KEY: ${{ secrets.CN_WEB_TENCENT_MAP_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$VITE_TIANDITU_API_KEY"
+          test -n "$VITE_TENCENT_MAP_KEY"
+          pnpm build
+          INDEX_JS="$(grep -oE 'assets/index-[^"]+\.js' dist/index.html | head -n 1)"
+          INDEX_CSS="$(grep -oE 'assets/index-[^"]+\.css' dist/index.html | head -n 1)"
+          test -n "$INDEX_JS"
+          test -n "$INDEX_CSS"
+          echo "INDEX_JS=$INDEX_JS" >> "$GITHUB_ENV"
+          echo "INDEX_CSS=$INDEX_CSS" >> "$GITHUB_ENV"
+          echo "Built bundle: $INDEX_JS, $INDEX_CSS"
+
+      - name: Deploy bundle to Shanghai server
+        env:
+          SHANGHAI_DEPLOY_HOST: ${{ secrets.SHANGHAI_DEPLOY_HOST }}
+          SHANGHAI_DEPLOY_USER: ${{ secrets.SHANGHAI_DEPLOY_USER }}
+          SHANGHAI_DEPLOY_SSH_KEY: ${{ secrets.SHANGHAI_DEPLOY_SSH_KEY }}
+          SHANGHAI_DEPLOY_KNOWN_HOSTS: ${{ secrets.SHANGHAI_DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test -n "$SHANGHAI_DEPLOY_HOST"
+          test -n "$SHANGHAI_DEPLOY_USER"
+          test -n "$SHANGHAI_DEPLOY_SSH_KEY"
+          test -n "$SHANGHAI_DEPLOY_KNOWN_HOSTS"
+
+          SSH_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SSH_DIR"' EXIT
+          chmod 700 "$SSH_DIR"
+          printf '%s\n' "$SHANGHAI_DEPLOY_SSH_KEY" > "$SSH_DIR/id_ed25519"
+          chmod 600 "$SSH_DIR/id_ed25519"
+          printf '%s\n' "$SHANGHAI_DEPLOY_KNOWN_HOSTS" > "$SSH_DIR/known_hosts"
+          chmod 600 "$SSH_DIR/known_hosts"
+
+          tar -C frontend -czf - dist | \
+            ssh \
+              -o BatchMode=yes \
+              -o ConnectTimeout=15 \
+              -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+              -o IdentitiesOnly=yes \
+              -i "$SSH_DIR/id_ed25519" \
+              "${SHANGHAI_DEPLOY_USER}@${SHANGHAI_DEPLOY_HOST}" \
+              "${GITHUB_SHA}"
+
+      - name: Verify live lycoris-map.cn bundle
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            HTML="$(curl -fsSL https://lycoris-map.cn/)"
+            if grep -qF "$INDEX_JS" <<< "$HTML" && grep -qF "$INDEX_CSS" <<< "$HTML"; then
+              echo "Verified live https://lycoris-map.cn/ serves $INDEX_JS and $INDEX_CSS"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "ERROR: https://lycoris-map.cn/ did not serve expected bundle ($INDEX_JS / $INDEX_CSS)" >&2
+          exit 1
