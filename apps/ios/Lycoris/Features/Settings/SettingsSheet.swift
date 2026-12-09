@@ -64,7 +64,6 @@ struct SettingsSheet: View {
             VStack(spacing: 11) {
               Image("LycorisMark")
                 .resizable().scaledToFit().frame(width: 72, height: 72)
-                .clipShape(RoundedRectangle(cornerRadius: 18))
                 .accessibilityHidden(true)
               Text(verbatim: "Lycoris Maps").font(.title2.bold())
               Text("Version \(appVersion)").font(.caption).foregroundStyle(.secondary)
