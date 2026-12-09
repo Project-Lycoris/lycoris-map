@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useNavigate } from 'react-router'
+import { Link, useNavigate } from 'react-router'
 import { useQuery } from '@tanstack/react-query'
 import {
     Area,
@@ -76,6 +76,24 @@ export function OverviewDashboard() {
     const totalCategoryCount =
         stats?.categoryBreakdown.reduce((acc, item) => acc + item.count, 0) ?? 0
     const hasAnyTraffic = stats?.dailyTraffic.some((point) => point.total > 0) ?? false
+    const trafficTotals = stats?.dailyTraffic.reduce(
+        (acc, point) => ({
+            total: acc.total + point.total,
+            mapViews: acc.mapViews + point.mapViews,
+            placeViews: acc.placeViews + point.placeViews,
+            searches: acc.searches + point.searches,
+            nearbyQueries: acc.nearbyQueries + point.nearbyQueries,
+        }),
+        { total: 0, mapViews: 0, placeViews: 0, searches: 0, nearbyQueries: 0 },
+    )
+    const activityTotals = stats?.dailyActivity.reduce(
+        (acc, point) => ({
+            newMarkers: acc.newMarkers + point.newMarkers,
+            approved: acc.approved + point.approved,
+            rejected: acc.rejected + point.rejected,
+        }),
+        { newMarkers: 0, approved: 0, rejected: 0 },
+    )
 
     return (
         <section className="space-y-6">
@@ -85,7 +103,7 @@ export function OverviewDashboard() {
                     <h2 className="text-2xl font-bold tracking-tight">{ui.message('Dashboard')}</h2>
                     <p className="mt-0.5 text-sm text-[var(--sa-muted-foreground)]">
                         {ui.message(
-                            'Daily map loads, place detail views, searches, and nearby queries',
+                            'Daily uncached backend requests for map loads, place details, searches, and nearby queries',
                         )}
                     </p>
                 </div>
@@ -209,7 +227,7 @@ export function OverviewDashboard() {
                         <Card>
                             <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
                                 <CardTitle className="font-medium">
-                                    {ui.message('Today views')}
+                                    {ui.message('Today requests')}
                                 </CardTitle>
                                 <Eye className="h-4 w-4 text-[var(--sa-muted-foreground)]" />
                             </CardHeader>
@@ -218,82 +236,88 @@ export function OverviewDashboard() {
                                     {stats.summary.todayViews.toLocaleString()}
                                 </div>
                                 <p className="mt-1 text-xs text-[var(--sa-muted-foreground)]">
-                                    {ui.message('7d / 30d views')}:{' '}
+                                    {ui.message('7d / 30d requests')}:{' '}
                                     {stats.summary.last7DaysViews.toLocaleString()} /{' '}
                                     {stats.summary.last30DaysViews.toLocaleString()}
                                 </p>
                             </CardContent>
                         </Card>
 
-                        <Card
-                            className="cursor-pointer transition-colors hover:border-[var(--sa-ring)]"
-                            onClick={() => navigate(`/admin/review?lang=${ui.language}`)}
+                        <Link
+                            to={`/admin/review?lang=${ui.language}`}
+                            className="block rounded-xl no-underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sa-ring)]"
                         >
-                            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                                <CardTitle className="font-medium">
-                                    {ui.message('Pending review')}
-                                </CardTitle>
-                                <ClipboardCheck className="h-4 w-4 text-[var(--sa-muted-foreground)]" />
-                            </CardHeader>
-                            <CardContent>
-                                <div className="flex items-baseline gap-2">
-                                    <span className="text-2xl font-bold tabular-nums">
-                                        {stats.summary.totalPending.toLocaleString()}
-                                    </span>
-                                    {stats.summary.totalPending > 0 && (
-                                        <Badge variant="default">{ui.message('Pending')}</Badge>
-                                    )}
-                                </div>
-                                <p className="mt-1 text-xs text-[var(--sa-muted-foreground)]">
-                                    {ui.message('Markers')} {stats.summary.pendingMarkers} ·{' '}
-                                    {ui.message('Edits')} {stats.summary.pendingEdits} ·{' '}
-                                    {ui.message('Images')} {stats.summary.pendingImages}
-                                </p>
-                            </CardContent>
-                        </Card>
+                            <Card className="h-full transition-colors hover:border-[var(--sa-ring)]">
+                                <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                                    <CardTitle className="font-medium">
+                                        {ui.message('Pending review')}
+                                    </CardTitle>
+                                    <ClipboardCheck className="h-4 w-4 text-[var(--sa-muted-foreground)]" />
+                                </CardHeader>
+                                <CardContent>
+                                    <div className="flex items-baseline gap-2">
+                                        <span className="text-2xl font-bold tabular-nums">
+                                            {stats.summary.totalPending.toLocaleString()}
+                                        </span>
+                                        {stats.summary.totalPending > 0 && (
+                                            <Badge variant="default">{ui.message('Pending')}</Badge>
+                                        )}
+                                    </div>
+                                    <p className="mt-1 text-xs text-[var(--sa-muted-foreground)]">
+                                        {ui.message('Markers')} {stats.summary.pendingMarkers} ·{' '}
+                                        {ui.message('Edits')} {stats.summary.pendingEdits} ·{' '}
+                                        {ui.message('Images')} {stats.summary.pendingImages}
+                                    </p>
+                                </CardContent>
+                            </Card>
+                        </Link>
 
-                        <Card
-                            className="cursor-pointer transition-colors hover:border-[var(--sa-ring)]"
-                            onClick={() => navigate(`/admin/all?lang=${ui.language}`)}
+                        <Link
+                            to={`/admin/all?lang=${ui.language}`}
+                            className="block rounded-xl no-underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sa-ring)]"
                         >
-                            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                                <CardTitle className="font-medium">
-                                    {ui.message('Approved places')}
-                                </CardTitle>
-                                <MapPin className="h-4 w-4 text-[var(--sa-muted-foreground)]" />
-                            </CardHeader>
-                            <CardContent>
-                                <div className="text-2xl font-bold tabular-nums">
-                                    {stats.summary.approvedMarkers.toLocaleString()}
-                                </div>
-                                <p className="mt-1 text-xs text-[var(--sa-muted-foreground)]">
-                                    {ui.message('Total places')} {stats.summary.totalMarkers} ·{' '}
-                                    {ui.message('Disabled places')}{' '}
-                                    {stats.summary.deactivatedMarkers}
-                                </p>
-                            </CardContent>
-                        </Card>
+                            <Card className="h-full transition-colors hover:border-[var(--sa-ring)]">
+                                <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                                    <CardTitle className="font-medium">
+                                        {ui.message('Public places')}
+                                    </CardTitle>
+                                    <MapPin className="h-4 w-4 text-[var(--sa-muted-foreground)]" />
+                                </CardHeader>
+                                <CardContent>
+                                    <div className="text-2xl font-bold tabular-nums">
+                                        {stats.summary.approvedMarkers.toLocaleString()}
+                                    </div>
+                                    <p className="mt-1 text-xs text-[var(--sa-muted-foreground)]">
+                                        {ui.message('Total places')} {stats.summary.totalMarkers} ·{' '}
+                                        {ui.message('Disabled places')}{' '}
+                                        {stats.summary.deactivatedMarkers}
+                                    </p>
+                                </CardContent>
+                            </Card>
+                        </Link>
 
-                        <Card
-                            className="cursor-pointer transition-colors hover:border-[var(--sa-ring)]"
-                            onClick={() => navigate(`/admin/usr?lang=${ui.language}`)}
+                        <Link
+                            to={`/admin/usr?lang=${ui.language}`}
+                            className="block rounded-xl no-underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sa-ring)]"
                         >
-                            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                                <CardTitle className="font-medium">
-                                    {ui.message('Active users')}
-                                </CardTitle>
-                                <Users className="h-4 w-4 text-[var(--sa-muted-foreground)]" />
-                            </CardHeader>
-                            <CardContent>
-                                <div className="text-2xl font-bold tabular-nums">
-                                    {stats.summary.activeUsers.toLocaleString()}
-                                </div>
-                                <p className="mt-1 text-xs text-[var(--sa-muted-foreground)]">
-                                    {ui.message('Total registered')}:{' '}
-                                    {stats.summary.totalUsers.toLocaleString()}
-                                </p>
-                            </CardContent>
-                        </Card>
+                            <Card className="h-full transition-colors hover:border-[var(--sa-ring)]">
+                                <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                                    <CardTitle className="font-medium">
+                                        {ui.message('Active accounts')}
+                                    </CardTitle>
+                                    <Users className="h-4 w-4 text-[var(--sa-muted-foreground)]" />
+                                </CardHeader>
+                                <CardContent>
+                                    <div className="text-2xl font-bold tabular-nums">
+                                        {stats.summary.activeUsers.toLocaleString()}
+                                    </div>
+                                    <p className="mt-1 text-xs text-[var(--sa-muted-foreground)]">
+                                        {ui.message('Total registered')}:{' '}
+                                        {stats.summary.totalUsers.toLocaleString()}
+                                    </p>
+                                </CardContent>
+                            </Card>
+                        </Link>
                     </div>
 
                     {/* Main 7-Column Chart Grid (exact satnaing/shadcn-admin 4 + 3 proportion) */}
@@ -308,16 +332,21 @@ export function OverviewDashboard() {
                                     <CardDescription>
                                         {hasAnyTraffic
                                             ? ui.message(
-                                                  'Daily map loads, place detail views, searches, and nearby queries',
+                                                  'Daily uncached backend requests for map loads, place details, searches, and nearby queries',
                                               )
                                             : ui.message(
                                                   'Traffic counters start accumulating after the upgraded backend is deployed.',
                                               )}
                                     </CardDescription>
                                 </div>
-                                <div className="inline-flex rounded-lg border border-[var(--sa-border)] bg-[var(--sa-muted)] p-0.5">
+                                <div
+                                    role="group"
+                                    aria-label={ui.message('Traffic overview')}
+                                    className="inline-flex rounded-lg border border-[var(--sa-border)] bg-[var(--sa-muted)] p-0.5"
+                                >
                                     <button
                                         type="button"
+                                        aria-pressed={chartKind === 'area'}
                                         onClick={() => setChartKind('area')}
                                         className={cn(
                                             'cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium',
@@ -330,6 +359,7 @@ export function OverviewDashboard() {
                                     </button>
                                     <button
                                         type="button"
+                                        aria-pressed={chartKind === 'bar'}
                                         onClick={() => setChartKind('bar')}
                                         className={cn(
                                             'cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium',
@@ -343,7 +373,22 @@ export function OverviewDashboard() {
                                 </div>
                             </CardHeader>
                             <CardContent>
-                                <div className="h-72 w-full">
+                                {trafficTotals && (
+                                    <p className="sr-only">
+                                        {ui.message('Traffic overview')}:{' '}
+                                        {ui.message('Total requests')}{' '}
+                                        {trafficTotals.total.toLocaleString()},{' '}
+                                        {ui.message('Map views')}{' '}
+                                        {trafficTotals.mapViews.toLocaleString()},{' '}
+                                        {ui.message('Place views')}{' '}
+                                        {trafficTotals.placeViews.toLocaleString()},{' '}
+                                        {ui.message('Searches')}{' '}
+                                        {trafficTotals.searches.toLocaleString()},{' '}
+                                        {ui.message('Nearby queries')}{' '}
+                                        {trafficTotals.nearbyQueries.toLocaleString()}.
+                                    </p>
+                                )}
+                                <div className="h-72 w-full" aria-hidden="true">
                                     <ResponsiveContainer width="100%" height="100%">
                                         {chartKind === 'area' ? (
                                             <AreaChart
@@ -547,7 +592,18 @@ export function OverviewDashboard() {
                                             {ui.message('Submissions & moderation activity')}
                                         </span>
                                     </div>
-                                    <div className="h-36 w-full">
+                                    {activityTotals && (
+                                        <p className="sr-only">
+                                            {ui.message('Submissions & moderation activity')}:{' '}
+                                            {ui.message('New submissions')}{' '}
+                                            {activityTotals.newMarkers.toLocaleString()},{' '}
+                                            {ui.message('Approved')}{' '}
+                                            {activityTotals.approved.toLocaleString()},{' '}
+                                            {ui.message('Rejected')}{' '}
+                                            {activityTotals.rejected.toLocaleString()}.
+                                        </p>
+                                    )}
+                                    <div className="h-36 w-full" aria-hidden="true">
                                         <ResponsiveContainer width="100%" height="100%">
                                             <BarChart
                                                 data={stats.dailyActivity}

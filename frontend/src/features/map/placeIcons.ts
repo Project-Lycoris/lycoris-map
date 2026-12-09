@@ -45,18 +45,22 @@ export function hitsPaintedMarkerShape(
                 return cx * cx + cy * cy <= 3 * 3
             }
             case 'friendly_clinic':
-                return dx * dx + dy * dy <= 7.7 * 7.7
+                // Bold green Swiss-cross outer silhouette (arms ±7.5px x ±3.5px).
+                return (
+                    (Math.abs(dx) <= 3.5 && Math.abs(dy) <= 7.5) ||
+                    (Math.abs(dx) <= 7.5 && Math.abs(dy) <= 3.5)
+                )
             case 'self_definition':
                 return Math.abs(dx) + Math.abs(dy) <= 8.3
         }
     }
-    // Full 30x42 teardrop anchored at (15, 39): head centered at (0, -24.5) r=13.5,
+    // Full 32x44 teardrop anchored at (16, 40): head centered at (0, -25.5) r=14,
     // tapering smoothly down to tip at (0, 1.5).
-    const headDy = dy + 24.5
-    if (dx * dx + headDy * headDy <= 13.5 * 13.5) return true
-    if (dy >= -24.5 && dy <= 1.5) {
-        const t = (dy + 24.5) / 26
-        return Math.abs(dx) <= 13.5 * (1 - t) + 1.5
+    const headDy = dy + 25.5
+    if (dx * dx + headDy * headDy <= 14 * 14) return true
+    if (dy >= -25.5 && dy <= 1.5) {
+        const t = (dy + 25.5) / 27
+        return Math.abs(dx) <= 14 * (1 - t) + 1.5
     }
     return false
 }
@@ -93,11 +97,8 @@ const palette: Record<
         symbol:
             '<rect x="14.2" y="9.5" width="3.6" height="12" rx="1" fill="#FFFFFF"/>' +
             '<rect x="10" y="13.7" width="12" height="3.6" rx="1" fill="#FFFFFF"/>',
-        // Circle with crisp medical cross for low-zoom overview
-        compactShape: '<circle cx="12" cy="12" r="6"',
-        compactInterior:
-            '<rect x="11" y="8.5" width="2" height="7" rx="0.5" fill="#FFFFFF"/>' +
-            '<rect x="8.5" y="11" width="7" height="2" rx="0.5" fill="#FFFFFF"/>',
+        // Unmistakable Swiss-cross outer silhouette for low-zoom overview (distinct from circle/square/diamond)
+        compactShape: '<path d="M9.5 5.5h5v4h4v5h-4v4h-5v-4h-4v-5h4z"',
     },
     self_definition: {
         fill: '#6B3FA0',
@@ -134,8 +135,9 @@ function createPinIcon(category: MarkerCategory, selected: boolean): L.Icon {
     const svg = buildPinSvg(fill, symbol, selected)
     return L.icon({
         iconUrl: `data:image/svg+xml,${encodeURIComponent(svg)}`,
-        iconSize: selected ? [36, 50] : [30, 42],
-        iconAnchor: selected ? [18, 46] : [15, 39],
+        // Scaled proportionally to viewBox (-1 -1 34 46) so pin tip lands cleanly on the coordinate.
+        iconSize: selected ? [38, 52] : [32, 44],
+        iconAnchor: selected ? [19, 47] : [16, 40],
         className: selected ? 'map-place-pin is-selected' : 'map-place-pin',
     })
 }

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Link, NavLink, useLocation, useNavigate } from 'react-router'
+import { Dialog } from 'radix-ui'
 import {
     ArrowLeft,
     ClipboardCheck,
@@ -41,8 +42,7 @@ function readStoredTheme(): 'light' | 'dark' {
     if (typeof window === 'undefined') return 'light'
     try {
         const stored = window.localStorage.getItem(THEME_KEY)
-        if (stored === 'dark' || stored === 'light') return stored
-        return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+        return stored === 'dark' ? 'dark' : 'light'
     } catch {
         return 'light'
     }
@@ -167,13 +167,11 @@ export function AdminShell({
             if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
                 event.preventDefault()
                 setCommandOpen((open) => !open)
-            } else if (event.key === 'Escape' && commandOpen) {
-                setCommandOpen(false)
             }
         }
         window.addEventListener('keydown', onKeyDown)
         return () => window.removeEventListener('keydown', onKeyDown)
-    }, [commandOpen])
+    }, [])
 
     const toggleSidebar = () => {
         setCollapsed((prev) => {
@@ -322,29 +320,34 @@ export function AdminShell({
                 {renderSidebarBody(collapsed)}
             </aside>
 
-            {/* Mobile slide-over drawer */}
-            {mobileOpen && (
-                <div className="fixed inset-0 z-50 flex md:hidden">
-                    <div
-                        className="fixed inset-0 bg-black/50 backdrop-blur-[1px]"
-                        onClick={() => setMobileOpen(false)}
-                        aria-hidden="true"
-                    />
-                    <aside className="relative z-10 flex h-full w-64 flex-col border-r border-[var(--sa-sidebar-border)] bg-[var(--sa-sidebar)] text-[var(--sa-sidebar-foreground)] shadow-xl">
+            {/* Mobile slide-over drawer backed by Radix Dialog (focus trap, Escape, focus restore) */}
+            <Dialog.Root open={mobileOpen} onOpenChange={setMobileOpen}>
+                <Dialog.Portal>
+                    <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] md:hidden" />
+                    <Dialog.Content
+                        aria-describedby={undefined}
+                        className={cn(
+                            'shadcn-admin fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-[var(--sa-sidebar-border)] bg-[var(--sa-sidebar)] text-[var(--sa-sidebar-foreground)] shadow-xl outline-none md:hidden',
+                            theme === 'dark' && 'dark',
+                        )}
+                        lang={ui.language}
+                    >
+                        <Dialog.Title className="sr-only">{ui.message('Navigation')}</Dialog.Title>
                         <div className="absolute top-3.5 right-3">
-                            <ShadcnButton
-                                variant="ghost"
-                                size="icon"
-                                aria-label={ui.message('Close')}
-                                onClick={() => setMobileOpen(false)}
-                            >
-                                <X className="h-4 w-4" />
-                            </ShadcnButton>
+                            <Dialog.Close asChild>
+                                <ShadcnButton
+                                    variant="ghost"
+                                    size="icon"
+                                    aria-label={ui.message('Close')}
+                                >
+                                    <X className="h-4 w-4" />
+                                </ShadcnButton>
+                            </Dialog.Close>
                         </div>
                         {renderSidebarBody(false)}
-                    </aside>
-                </div>
-            )}
+                    </Dialog.Content>
+                </Dialog.Portal>
+            </Dialog.Root>
 
             {/* Main content inset */}
             <div className="flex min-w-0 flex-1 flex-col bg-[var(--sa-background)]">
@@ -424,19 +427,21 @@ export function AdminShell({
                 {footer}
             </div>
 
-            {/* Global Cmd+K Command Palette */}
-            {commandOpen && (
-                <div
-                    role="dialog"
-                    aria-modal="true"
-                    aria-label={ui.message('Quick search')}
-                    className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-20 backdrop-blur-[1px]"
-                    onClick={() => setCommandOpen(false)}
-                >
-                    <div
-                        className="w-full max-w-lg overflow-hidden rounded-xl border border-[var(--sa-border)] bg-[var(--sa-popover)] text-[var(--sa-popover-foreground)] shadow-2xl"
-                        onClick={(event) => event.stopPropagation()}
+            {/* Global Cmd+K Command Palette backed by Radix Dialog */}
+            <Dialog.Root open={commandOpen} onOpenChange={setCommandOpen}>
+                <Dialog.Portal>
+                    <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px]" />
+                    <Dialog.Content
+                        aria-describedby={undefined}
+                        className={cn(
+                            'shadcn-admin fixed top-20 left-1/2 z-50 min-h-0 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 overflow-hidden rounded-xl border border-[var(--sa-border)] bg-[var(--sa-popover)] text-[var(--sa-popover-foreground)] shadow-2xl outline-none',
+                            theme === 'dark' && 'dark',
+                        )}
+                        lang={ui.language}
                     >
+                        <Dialog.Title className="sr-only">
+                            {ui.message('Quick search')}
+                        </Dialog.Title>
                         <div className="flex items-center gap-2 border-b border-[var(--sa-border)] px-3.5 py-2.5">
                             <Search className="h-4 w-4 text-[var(--sa-muted-foreground)]" />
                             <input
@@ -455,17 +460,18 @@ export function AdminShell({
                                     }
                                 }}
                             />
-                            <ShadcnButton
-                                variant="ghost"
-                                size="icon"
-                                aria-label={ui.message('Close')}
-                                onClick={() => setCommandOpen(false)}
-                            >
-                                <X className="h-4 w-4" />
-                            </ShadcnButton>
+                            <Dialog.Close asChild>
+                                <ShadcnButton
+                                    variant="ghost"
+                                    size="icon"
+                                    aria-label={ui.message('Close')}
+                                >
+                                    <X className="h-4 w-4" />
+                                </ShadcnButton>
+                            </Dialog.Close>
                         </div>
 
-                        <div className="max-h-80 overflow-y-auto p-2 space-y-2">
+                        <div className="max-h-80 space-y-2 overflow-y-auto p-2">
                             {commandQuery.trim() && (
                                 <div>
                                     <div className="px-2 py-1 text-[11px] font-medium text-[var(--sa-muted-foreground)]">
@@ -520,9 +526,9 @@ export function AdminShell({
                                 )}
                             </div>
                         </div>
-                    </div>
-                </div>
-            )}
+                    </Dialog.Content>
+                </Dialog.Portal>
+            </Dialog.Root>
         </div>
     )
 }

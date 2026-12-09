@@ -271,32 +271,22 @@ it('sends status-preserving admin edits to the dedicated /content endpoint so 00
     )
 })
 
-it('falls back from v2 moderation endpoints to legacy v1 endpoints when backend returns 404', async () => {
-    const fetcher = vi.fn().mockImplementation(async (url: string) => {
-        if (url.startsWith('/api/admin/v2/')) {
-            return new Response('', { status: 404 })
-        }
-        return json({ results: [{ kind: 'marker', id: 1, ok: true }] })
-    })
+it('fails closed on v2 moderation 404 instead of resending unchecked v1 requests', async () => {
+    const fetcher = vi.fn().mockImplementation(async () => new Response('', { status: 404 }))
     vi.stubGlobal('fetch', fetcher)
     const signal = new AbortController().signal
-    await api.moderate('markers', 1, 'approve', 'zh', signal, { expectedVersion: 4 })
-    const batch = await api.batchModerate(
-        [{ kind: 'marker', id: 1, decision: 'approve', expectedVersion: 4 }],
-        signal,
-    )
-    expect(batch.results).toEqual([{ kind: 'marker', id: 1, ok: true }])
-    expect(fetcher.mock.calls.map(([url, init]) => [url, (init as RequestInit).body])).toEqual([
-        ['/api/admin/v2/markers/1/approve?lang=zh', '{"expectedVersion":4}'],
-        ['/api/admin/markers/1/approve?lang=zh', undefined],
-        [
-            '/api/admin/v2/moderation/batch',
-            '{"items":[{"kind":"marker","id":1,"decision":"approve","expectedVersion":4}]}',
-        ],
-        [
-            '/api/admin/moderation/batch',
-            '{"items":[{"kind":"marker","id":1,"decision":"approve"}]}',
-        ],
+    await expect(
+        api.moderate('markers', 1, 'approve', 'zh', signal, { expectedVersion: 4 }),
+    ).rejects.toThrow(ApiError)
+    await expect(
+        api.batchModerate(
+            [{ kind: 'marker', id: 1, decision: 'approve', expectedVersion: 4 }],
+            signal,
+        ),
+    ).rejects.toThrow(ApiError)
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+        '/api/admin/v2/markers/1/approve?lang=zh',
+        '/api/admin/v2/moderation/batch',
     ])
 })
 

@@ -34,7 +34,8 @@ pub async fn stats(
     Query(query): Query<AdminStatsQuery>,
 ) -> Response {
     let days = query.days.unwrap_or(30).clamp(7, 90);
-    match analytics::query_admin_stats(&state.db, days).await {
+    let pending = state.traffic.snapshot();
+    match analytics::query_admin_stats(&state.db, days, &pending).await {
         Ok(payload) => web::json(StatusCode::OK, web::to_json(&payload)),
         Err(_) => web::unavailable(),
     }

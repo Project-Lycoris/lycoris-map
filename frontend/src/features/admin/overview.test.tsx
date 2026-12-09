@@ -127,18 +127,71 @@ afterEach(() => {
 it('renders shadcn-admin KPI cards, category distribution, and timeframe/chart controls on /admin/overview', async () => {
     mount('/admin/overview')
     await screen.findByText('310')
-    expect(screen.getByText('Today views')).toBeInTheDocument()
-    expect(screen.getByText('Pending review')).toBeInTheDocument()
-    expect(screen.getByText('Approved places')).toBeInTheDocument()
-    expect(screen.getByText('Active users')).toBeInTheDocument()
+    expect(screen.getByText('Today requests')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /Pending review/i })).toHaveAttribute(
+        'href',
+        '/admin/review?lang=en',
+    )
+    expect(screen.getByRole('link', { name: /Public places/i })).toHaveAttribute(
+        'href',
+        '/admin/all?lang=en',
+    )
+    expect(screen.getByRole('link', { name: /Active accounts/i })).toHaveAttribute(
+        'href',
+        '/admin/usr?lang=en',
+    )
     expect(screen.getByText('Accessible toilet')).toBeInTheDocument()
     expect(screen.getByText('60 (61%)')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Last 7 days' }))
     await waitFor(() => expect(api.readAdminStats).toHaveBeenCalledWith(7, expect.any(AbortSignal)))
 
-    fireEvent.click(screen.getByRole('button', { name: 'Bar chart' }))
-    expect(screen.getByRole('button', { name: 'Bar chart' })).toBeInTheDocument()
+    const areaBtn = screen.getByRole('button', { name: 'Area chart' })
+    const barBtn = screen.getByRole('button', { name: 'Bar chart' })
+    expect(areaBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(barBtn).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(barBtn)
+    expect(areaBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(barBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText(/Total requests 530/i)).toBeInTheDocument()
+})
+
+it('updates the sidebar pending badge directly from the flat review queue cache', async () => {
+    vi.spyOn(api, 'readPendingMarkers').mockResolvedValue([
+        {
+            id: 1,
+            version: 1,
+            lat: 31.2,
+            lng: 121.4,
+            category: 'accessible_toilet',
+            categories: ['accessible_toilet'],
+            title: 'Pending item',
+            description: null,
+            sourceLanguage: 'en',
+            contentLanguage: 'en',
+            isPublic: true,
+            username: 'alice',
+            userPublicId: null,
+            clientRequestId: null,
+            isActive: true,
+            openTimeStart: '08:00',
+            openTimeEnd: '22:00',
+            reviewStatus: 'PENDING',
+            lastEditedBy: null,
+            lastEditedByPublicId: null,
+            lastEditedByOwner: false,
+            markImage: null,
+            createdAt: '2026-12-09T00:00:00Z',
+            updatedAt: '2026-12-09T00:00:00Z',
+            proposerSubmissionStats: { approved: 0, rejected: 0, pending: 1 },
+        },
+    ])
+    vi.spyOn(api, 'readEdits').mockResolvedValue([])
+    vi.spyOn(api, 'readImages').mockResolvedValue([])
+    mount('/admin/review')
+    await screen.findByRole('heading', { name: 'Pending item' })
+    const reviewLink = screen.getByRole('link', { name: /Review/i })
+    expect(reviewLink).toHaveTextContent('1')
 })
 
 it('shows a graceful server-update card when /api/admin/stats returns 404', async () => {
@@ -148,15 +201,28 @@ it('shows a graceful server-update card when /api/admin/stats returns 404', asyn
     expect(screen.getByText('Server update required for traffic analytics')).toBeInTheDocument()
 })
 
-it('supports Cmd+K command palette place search navigation and theme toggle persistence', async () => {
+it('supports Cmd+K command palette dialog Escape close, place search navigation, and light-default theme toggle', async () => {
+    const matchMediaSpy = vi.fn().mockReturnValue({
+        matches: true,
+        media: '(prefers-color-scheme: dark)',
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+    })
+    vi.stubGlobal('matchMedia', matchMediaSpy)
     const { container } = mount('/admin/overview')
     await screen.findByText('310')
 
     const shell = container.querySelector('.shadcn-admin')
+    // Defaults to light mode even when OS prefers dark to avoid low-contrast legacy surfaces.
     expect(shell).not.toHaveClass('dark')
     fireEvent.click(screen.getByRole('button', { name: 'Toggle theme' }))
     expect(shell).toHaveClass('dark')
     expect(window.localStorage.getItem('lycoris.admin.theme')).toBe('dark')
+
+    fireEvent.keyDown(window, { key: 'k', metaKey: true })
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.keyDown(dialog, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
 
     fireEvent.keyDown(window, { key: 'k', metaKey: true })
     const input = await screen.findByPlaceholderText('Search commands or places…')
@@ -166,4 +232,5 @@ it('supports Cmd+K command palette place search navigation and theme toggle pers
     await waitFor(() =>
         expect(screen.getByTestId('location')).toHaveTextContent('/admin/all?q=Shanghai&lang=en'),
     )
+    vi.unstubAllGlobals()
 })

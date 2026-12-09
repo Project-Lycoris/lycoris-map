@@ -306,9 +306,8 @@ it('gives every pin category a distinct interior symbol and distinct target pin'
     expect(new Set(Object.values(compactDecoded).map(stripPaint)).size).toBe(4)
     expect(compactDecoded.accessible_toilet).toContain('<circle ')
     expect(compactDecoded.baby_room).toContain('<rect ')
-    expect(compactDecoded.friendly_clinic).toContain('<circle ')
-    expect(compactDecoded.friendly_clinic).toContain('<rect ')
-    expect(compactDecoded.self_definition).toContain('<path ')
+    expect(compactDecoded.friendly_clinic).toContain('M9.5 5.5h5v4h4v5h-4v4h-5v-4h-4v-5h4z')
+    expect(compactDecoded.self_definition).toContain('M12 5.4L18.6 12L12 18.6L5.4 12Z')
     for (const icon of Object.values(compactPlaceIcons)) {
         const size = icon.options.iconSize as [number, number]
         expect(size[0]).toBeGreaterThanOrEqual(24)

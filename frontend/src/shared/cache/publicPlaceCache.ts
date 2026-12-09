@@ -4,6 +4,7 @@ import type { Language } from '@/shared/query/keys'
 
 const CACHE_PREFIX = 'lycoris.public-places.v1.'
 export const MAX_CACHED_PUBLIC_MARKERS = 2000
+const MAX_DISK_CACHED_PUBLIC_MARKERS = 1000
 const DISK_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000
 const LANGUAGES: readonly Language[] = ['zh', 'en']
 
@@ -104,6 +105,23 @@ export function readCachedPublicPlaces(
     return snapshot.markers.filter((marker) => isMarkerInBounds(marker, bounds))
 }
 
+export function writeCachedPublicPlaces(
+    language: Language,
+    markers: readonly Marker[],
+    now = Date.now(),
+): void {
+    try {
+        const bounded =
+            markers.length > MAX_DISK_CACHED_PUBLIC_MARKERS
+                ? markers.slice(0, MAX_DISK_CACHED_PUBLIC_MARKERS)
+                : [...markers]
+        const payload: StoredPublicSnapshot = { savedAt: now, markers: bounded }
+        localStorage.setItem(storageKey(language), JSON.stringify(payload))
+    } catch {
+        // Ignore storage quota or private-mode restrictions; in-memory caching still works.
+    }
+}
+
 export function saveCachedPublicPlaces(
     language: Language,
     incoming: readonly Marker[],
@@ -112,9 +130,13 @@ export function saveCachedPublicPlaces(
 ): void {
     try {
         const existing = readSnapshot(language, now)?.markers ?? []
-        const merged = mergePublicMarkerPool(existing, incoming, replacingBounds)
-        const payload: StoredPublicSnapshot = { savedAt: now, markers: merged }
-        localStorage.setItem(storageKey(language), JSON.stringify(payload))
+        const merged = mergePublicMarkerPool(
+            existing,
+            incoming,
+            replacingBounds,
+            MAX_DISK_CACHED_PUBLIC_MARKERS,
+        )
+        writeCachedPublicPlaces(language, merged, now)
     } catch {
         // Ignore storage quota or private-mode restrictions; in-memory caching still works.
     }

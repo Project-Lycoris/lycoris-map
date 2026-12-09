@@ -1,16 +1,30 @@
 //! Privacy-preserving daily traffic counters and admin dashboard summary metrics.
 //!
-//! Records only aggregate daily counts in `daily_traffic_stats` (zero PII, IPs, or cookies)
-//! and combines them with live PostgreSQL marker/user/moderation aggregates for `GET /api/admin/stats`.
+//! Public read handlers increment an in-memory [`TrafficRecorder`] buffer (zero DB
+//! writes or row locks on the hot read path). A single background task flushes batched
+//! deltas to `daily_traffic_stats` every 30 seconds and on graceful shutdown, while
+//! `GET /api/admin/stats` combines persisted PostgreSQL rows with the live unflushed
+//! buffer so admins always see current totals.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
 
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, LocalResult, NaiveDate, TimeZone, Utc};
 use chrono_tz::Asia::Shanghai;
 use serde::Serialize;
 use sqlx::{PgPool, Row};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Periodic background flush interval for buffered traffic counts.
+pub const TRAFFIC_FLUSH_INTERVAL: StdDuration = StdDuration::from_secs(30);
+
+/// Defensive upper bound on distinct `(day, metric)` entries kept in memory if
+/// PostgreSQL is unreachable for an extended period (5 metrics * ~200 days).
+const MAX_BUFFERED_ENTRIES: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrafficMetric {
     MapViews,
     PlaceViews,
@@ -31,26 +45,177 @@ impl TrafficMetric {
     }
 }
 
-/// Non-blocking increment so traffic counting never adds latency to or fails public requests.
-pub fn record_traffic(pool: PgPool, metric: TrafficMetric) {
-    tokio::spawn(async move {
-        if let Err(error) = increment_traffic(&pool, metric).await {
-            tracing::debug!(metric = metric.as_str(), error = %error, "failed to record daily traffic metric");
-        }
-    });
+/// Current calendar date in `Asia/Shanghai` (consistent with business-day bucketing).
+pub fn shanghai_today() -> NaiveDate {
+    Utc::now().with_timezone(&Shanghai).date_naive()
 }
 
-/// Direct increment helper used by background recording and integration tests.
-pub async fn increment_traffic(pool: &PgPool, metric: TrafficMetric) -> Result<(), sqlx::Error> {
-    let today = Utc::now().with_timezone(&Shanghai).date_naive();
+/// Compute exact UTC `[start, end_exclusive)` bounds for an inclusive Shanghai
+/// calendar date range so SQL queries use sargable `created_at >= $1 AND created_at < $2`
+/// predicates instead of wrapping indexed timestamp columns in `AT TIME ZONE`.
+pub fn shanghai_day_bounds_utc(
+    start_day: NaiveDate,
+    end_day_inclusive: NaiveDate,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    let start_local = start_day
+        .and_hms_opt(0, 0, 0)
+        .expect("00:00:00 is always valid");
+    let end_exclusive_local = (end_day_inclusive + Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .expect("00:00:00 is always valid");
+
+    let resolve = |naive| match Shanghai.from_local_datetime(&naive) {
+        LocalResult::Single(dt) => dt.with_timezone(&Utc),
+        LocalResult::Ambiguous(earliest, _) => earliest.with_timezone(&Utc),
+        LocalResult::None => Utc.from_utc_datetime(&naive),
+    };
+    (resolve(start_local), resolve(end_exclusive_local))
+}
+
+/// Thread-safe, lock-brief in-memory traffic accumulator that flushes in batches
+/// so public reads never contend on PostgreSQL row locks or consume pool slots.
+#[derive(Clone, Default)]
+pub struct TrafficRecorder {
+    counts: Arc<Mutex<HashMap<(NaiveDate, TrafficMetric), i64>>>,
+}
+
+impl TrafficRecorder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a single event for today's `Asia/Shanghai` date without touching the DB.
+    pub fn record(&self, metric: TrafficMetric) {
+        self.record_on(shanghai_today(), metric);
+    }
+
+    /// Record a single event for an explicit Shanghai calendar day (useful in tests).
+    pub fn record_on(&self, day: NaiveDate, metric: TrafficMetric) {
+        let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (day, metric);
+        if let Some(value) = guard.get_mut(&key) {
+            *value = value.saturating_add(1);
+        } else if guard.len() < MAX_BUFFERED_ENTRIES {
+            guard.insert(key, 1);
+        }
+    }
+
+    /// Snapshot currently buffered unflushed counts so admin stats reflect live traffic.
+    pub fn snapshot(&self) -> HashMap<(NaiveDate, TrafficMetric), i64> {
+        let guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    }
+
+    /// Drain all buffered counts and persist them in a single batched upsert.
+    /// On DB failure, logs at `warn` level and restores the unsent deltas so
+    /// transient outages do not lose counts.
+    pub async fn flush(&self, pool: &PgPool) -> Result<usize, sqlx::Error> {
+        let batch = {
+            let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return Ok(0);
+            }
+            std::mem::take(&mut *guard)
+        };
+
+        let mut days = Vec::with_capacity(batch.len());
+        let mut metrics = Vec::with_capacity(batch.len());
+        let mut counts = Vec::with_capacity(batch.len());
+        for (&(day, metric), &delta) in &batch {
+            if delta > 0 {
+                days.push(day);
+                metrics.push(metric.as_str().to_string());
+                counts.push(delta);
+            }
+        }
+        if days.is_empty() {
+            return Ok(0);
+        }
+
+        let row_count = days.len();
+        let result = sqlx::query(
+            "INSERT INTO daily_traffic_stats (day, metric, count)
+             SELECT d, m, c
+             FROM UNNEST($1::date[], $2::text[], $3::bigint[]) AS t(d, m, c)
+             ON CONFLICT (day, metric)
+             DO UPDATE SET count = daily_traffic_stats.count + EXCLUDED.count",
+        )
+        .bind(&days)
+        .bind(&metrics)
+        .bind(&counts)
+        .execute(pool)
+        .await;
+
+        match result {
+            Ok(_) => Ok(row_count),
+            Err(error) => {
+                tracing::warn!(
+                    entries = row_count,
+                    error = %error,
+                    "failed to flush buffered daily traffic stats; retaining counts in memory"
+                );
+                let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+                for (key, delta) in batch {
+                    if let Some(existing) = guard.get_mut(&key) {
+                        *existing = existing.saturating_add(delta);
+                    } else if guard.len() < MAX_BUFFERED_ENTRIES {
+                        guard.insert(key, delta);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Run a periodic background flush task until `shutdown` signals `true`,
+    /// performing one final flush before exiting.
+    pub fn spawn_flush_loop(
+        &self,
+        pool: PgPool,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        let recorder = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(TRAFFIC_FLUSH_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate first tick at startup.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let _ = recorder.flush(&pool).await;
+                    }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = recorder.flush(&pool).await;
+        })
+    }
+}
+
+/// Direct increment helper for explicit calendar day persistence (used in tests).
+pub async fn increment_traffic_on(
+    pool: &PgPool,
+    day: NaiveDate,
+    metric: TrafficMetric,
+    delta: i64,
+) -> Result<(), sqlx::Error> {
+    if delta <= 0 {
+        return Ok(());
+    }
     sqlx::query(
         "INSERT INTO daily_traffic_stats (day, metric, count)
-         VALUES ($1, $2, 1)
+         VALUES ($1, $2, $3)
          ON CONFLICT (day, metric)
-         DO UPDATE SET count = daily_traffic_stats.count + 1",
+         DO UPDATE SET count = daily_traffic_stats.count + EXCLUDED.count",
     )
-    .bind(today)
+    .bind(day)
     .bind(metric.as_str())
+    .bind(delta)
     .execute(pool)
     .await?;
     Ok(())
@@ -115,18 +280,28 @@ pub struct DailyActivityPoint {
 pub async fn query_admin_stats(
     pool: &PgPool,
     requested_days: i64,
+    pending_traffic: &HashMap<(NaiveDate, TrafficMetric), i64>,
+) -> Result<AdminStatsResponse, sqlx::Error> {
+    query_admin_stats_for_day(pool, requested_days, shanghai_today(), pending_traffic).await
+}
+
+pub async fn query_admin_stats_for_day(
+    pool: &PgPool,
+    requested_days: i64,
+    today: NaiveDate,
+    pending_traffic: &HashMap<(NaiveDate, TrafficMetric), i64>,
 ) -> Result<AdminStatsResponse, sqlx::Error> {
     let days = requested_days.clamp(7, 90);
-    let today = Utc::now().with_timezone(&Shanghai).date_naive();
     let window_start = today - Duration::days(days - 1);
     let thirty_days_start = today - Duration::days(29);
     let seven_days_start = today - Duration::days(6);
     let query_start = window_start.min(thirty_days_start);
+    let (range_start_utc, range_end_utc) = shanghai_day_bounds_utc(window_start, today);
 
     let marker_row = sqlx::query(
         "SELECT
             COUNT(*)::bigint AS total_markers,
-            COUNT(*) FILTER (WHERE review_status = 'APPROVED' AND NOT deactivated)::bigint AS approved_markers,
+            COUNT(*) FILTER (WHERE is_public AND review_status = 'APPROVED' AND NOT deactivated)::bigint AS approved_markers,
             COUNT(*) FILTER (WHERE review_status = 'PENDING' AND NOT deactivated)::bigint AS pending_markers,
             COUNT(*) FILTER (WHERE review_status = 'REJECTED' AND NOT deactivated)::bigint AS rejected_markers,
             COUNT(*) FILTER (WHERE deactivated)::bigint AS deactivated_markers
@@ -159,7 +334,7 @@ pub async fn query_admin_stats(
     let category_rows = sqlx::query(
         "SELECT category, COUNT(*)::bigint AS count
          FROM map_markers
-         WHERE review_status = 'APPROVED' AND NOT deactivated
+         WHERE is_public AND review_status = 'APPROVED' AND NOT deactivated
          GROUP BY category
          ORDER BY count DESC, category ASC",
     )
@@ -189,12 +364,12 @@ pub async fn query_admin_stats(
     let mut last_7_days_views: i64 = 0;
     let mut last_30_days_views: i64 = 0;
 
-    for row in traffic_rows {
-        let day: NaiveDate = row.get("day");
-        let metric: String = row.get("metric");
-        let count: i64 = row.get("count");
+    let mut apply_metric = |day: NaiveDate, metric: &str, count: i64| {
+        if day < query_start || day > today || count <= 0 {
+            return;
+        }
         let entry = traffic_map.entry(day).or_insert((0, 0, 0, 0, 0));
-        let is_view_metric = match metric.as_str() {
+        let is_view_metric = match metric {
             "map_views" => {
                 entry.0 += count;
                 true
@@ -228,17 +403,27 @@ pub async fn query_admin_stats(
                 last_30_days_views += count;
             }
         }
+    };
+
+    for row in traffic_rows {
+        let day: NaiveDate = row.get("day");
+        let metric: String = row.get("metric");
+        let count: i64 = row.get("count");
+        apply_metric(day, &metric, count);
+    }
+    for (&(day, metric), &count) in pending_traffic {
+        apply_metric(day, metric.as_str(), count);
     }
 
     let marker_daily_rows = sqlx::query(
         "SELECT (created_at AT TIME ZONE 'Asia/Shanghai')::date AS day, COUNT(*)::bigint AS count
          FROM map_markers
-         WHERE (created_at AT TIME ZONE 'Asia/Shanghai')::date >= $1
-           AND (created_at AT TIME ZONE 'Asia/Shanghai')::date <= $2
+         WHERE created_at >= $1
+           AND created_at < $2
          GROUP BY 1",
     )
-    .bind(window_start)
-    .bind(today)
+    .bind(range_start_utc)
+    .bind(range_end_utc)
     .fetch_all(pool)
     .await?;
 
@@ -255,12 +440,12 @@ pub async fn query_admin_stats(
             COUNT(*) FILTER (WHERE action IN ('approve', 'approve_with_changes'))::bigint AS approved,
             COUNT(*) FILTER (WHERE action = 'reject')::bigint AS rejected
          FROM moderation_events
-         WHERE (created_at AT TIME ZONE 'Asia/Shanghai')::date >= $1
-           AND (created_at AT TIME ZONE 'Asia/Shanghai')::date <= $2
+         WHERE created_at >= $1
+           AND created_at < $2
          GROUP BY 1",
     )
-    .bind(window_start)
-    .bind(today)
+    .bind(range_start_utc)
+    .bind(range_end_utc)
     .fetch_all(pool)
     .await?;
 
@@ -333,6 +518,27 @@ mod tests {
         assert_eq!(TrafficMetric::Searches.as_str(), "searches");
         assert_eq!(TrafficMetric::NearbyQueries.as_str(), "nearby_queries");
         assert_eq!(TrafficMetric::Submissions.as_str(), "submissions");
+    }
+
+    #[test]
+    fn shanghai_day_bounds_map_cleanly_to_utc_minus_eight_hours() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let (start, end) = shanghai_day_bounds_utc(day, day);
+        assert_eq!(start.to_rfc3339(), "2026-12-08T16:00:00+00:00");
+        assert_eq!(end.to_rfc3339(), "2026-12-09T16:00:00+00:00");
+    }
+
+    #[test]
+    fn traffic_recorder_aggregates_in_memory_without_db_calls() {
+        let recorder = TrafficRecorder::new();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        recorder.record_on(day, TrafficMetric::MapViews);
+        recorder.record_on(day, TrafficMetric::MapViews);
+        recorder.record_on(day, TrafficMetric::Searches);
+
+        let snap = recorder.snapshot();
+        assert_eq!(snap.get(&(day, TrafficMetric::MapViews)), Some(&2));
+        assert_eq!(snap.get(&(day, TrafficMetric::Searches)), Some(&1));
     }
 
     #[test]
