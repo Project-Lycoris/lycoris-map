@@ -94,7 +94,11 @@ fun TencentMapViewHost(
             if (!alive[0] || state.tencentMap !== map) return
             val camera = coordinates.camera(position) ?: return
             state.camera = camera
-            if (finished && view.width > 0 && view.height > 0) idle(camera, coordinates.queryBounds(map.projection.visibleRegion.latLngBounds))
+            if (finished && view.width > 0 && view.height > 0) {
+                val queryBounds = coordinates.queryBounds(map.projection.visibleRegion.latLngBounds)
+                state.visibleBounds = queryBounds
+                idle(camera, queryBounds)
+            }
         }
         fun sync() {
             val start = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)

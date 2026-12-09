@@ -67,7 +67,7 @@ class DevicePoliciesTest {
         assertEquals(90.0, smoother.update(90.0, 5_000_000_000L)!!, 1e-9)
     }
 
-    @Test fun `indoor low accuracy and minor sensor skew work while unreliable stale and huge future headings reject`() {
+    @Test fun `compass rejects unreliable status zero-error inflation and over-45-degree errors while clamping reported accuracy`() {
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.UNRELIABLE, 1L, 1L))
         assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.LOW, 1L, 1L))
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 0L, 1L))
@@ -75,15 +75,31 @@ class DevicePoliciesTest {
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 600_000_002L, 1L))
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 3_000_000_000L))
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, Float.NaN))
-        assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 1f))
-        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 2f))
+        // 45° (~0.785 rad) limit: 0.7f (~40°) is usable, 0.85f (~49°) and 1.0f (~57°) are rejected.
+        assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.LOW, 1L, 1L, 0.7f))
+        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 0.85f))
+        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 1f))
         assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.MEDIUM, 1L, 1L, -1f))
         assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 0.1f))
         assertNull(HeadingState(HeadingStatus.CALIBRATING, magneticDegrees = 10.0).degrees)
-        assertEquals(HeadingAccuracy.LOW, rotationVectorAccuracy(0, null))
-        assertEquals(HeadingAccuracy.LOW, rotationVectorAccuracy(0, -1f))
-        assertEquals(HeadingAccuracy.HIGH, rotationVectorAccuracy(0, 0.2f))
-        assertEquals(HeadingAccuracy.UNRELIABLE, rotationVectorAccuracy(0, 2.5f))
+
+        // Android SENSOR_STATUS_UNRELIABLE (0) and SENSOR_STATUS_NO_CONTACT (-1) must NEVER be promoted.
+        assertEquals(HeadingAccuracy.UNRELIABLE, rotationVectorAccuracy(0, null))
+        assertEquals(HeadingAccuracy.UNRELIABLE, rotationVectorAccuracy(0, -1f))
+        assertEquals(HeadingAccuracy.UNRELIABLE, rotationVectorAccuracy(0, 0f))
+        assertEquals(HeadingAccuracy.UNRELIABLE, rotationVectorAccuracy(0, 0.2f))
+        assertEquals(HeadingAccuracy.UNRELIABLE, rotationVectorAccuracy(-1, 0.1f))
+
+        // Valid reported accuracy is preserved when error is absent/0/-1 and clamped downward by larger errors.
+        assertEquals(HeadingAccuracy.HIGH, rotationVectorAccuracy(3, null))
+        assertEquals(HeadingAccuracy.HIGH, rotationVectorAccuracy(3, -1f))
+        assertEquals(HeadingAccuracy.HIGH, rotationVectorAccuracy(3, 0f))
+        assertEquals(HeadingAccuracy.HIGH, rotationVectorAccuracy(3, 0.2f))
+        assertEquals(HeadingAccuracy.MEDIUM, rotationVectorAccuracy(3, 0.5f))
+        assertEquals(HeadingAccuracy.LOW, rotationVectorAccuracy(3, 0.7f))
+        assertEquals(HeadingAccuracy.UNRELIABLE, rotationVectorAccuracy(3, 0.9f))
+        assertEquals(HeadingAccuracy.UNRELIABLE, rotationVectorAccuracy(3, Float.NaN))
+        assertEquals(HeadingAccuracy.LOW, rotationVectorAccuracy(1, 0.1f))
     }
 
     @Test fun `screen top projection preserves compass quadrants and rejects vertical ambiguity`() {

@@ -197,9 +197,6 @@ class HeadingController(context: Context) : SensorEventListener {
                     calibrating(HeadingAccuracy.UNRELIABLE); return
                 }
                 val estimatedError = event.values.getOrNull(4)
-                // Many Android OEM HALs report event.accuracy == 0 (UNRELIABLE) for the fused
-                // TYPE_ROTATION_VECTOR sensor even while streaming valid quaternions; rely on
-                // finite quaternion values and the optional values[4] error bound instead.
                 accuracy = rotationVectorAccuracy(event.accuracy, estimatedError)
                 if (event.values.size < 3 || event.values.take(4).any { !it.isFinite() } ||
                     !HeadingSamplePolicy.canUse(accuracy, event.timestamp, now, estimatedError)) {
@@ -272,7 +269,7 @@ class HeadingController(context: Context) : SensorEventListener {
             magneticAccuracy = accuracy.toHeadingAccuracy()
             if (magneticAccuracy < HeadingAccuracy.LOW) calibrating(magneticAccuracy)
         } else if (sensor?.type == Sensor.TYPE_ROTATION_VECTOR &&
-            accuracy == SensorManager.SENSOR_STATUS_NO_CONTACT) {
+            accuracy.toHeadingAccuracy() < HeadingAccuracy.LOW) {
             calibrating(HeadingAccuracy.UNRELIABLE)
         }
     }
@@ -295,20 +292,28 @@ class HeadingController(context: Context) : SensorEventListener {
     }
 }
 
+private val HIGH_ACCURACY_ERROR_RADIANS = Math.toRadians(20.0)
+private val MEDIUM_ACCURACY_ERROR_RADIANS = Math.toRadians(35.0)
+
 internal fun rotationVectorAccuracy(rawAccuracy: Int, estimatedErrorRadians: Float?): HeadingAccuracy {
     val reported = rawAccuracy.toHeadingAccuracy()
-    if (reported >= HeadingAccuracy.LOW) return reported
-    if (estimatedErrorRadians != null && estimatedErrorRadians.isFinite() && estimatedErrorRadians >= 0f) {
-        return when {
-            estimatedErrorRadians <= 0.35f -> HeadingAccuracy.HIGH
-            estimatedErrorRadians <= 0.8f -> HeadingAccuracy.MEDIUM
-            estimatedErrorRadians <= HeadingSamplePolicy.MAX_ESTIMATED_ERROR_RADIANS -> HeadingAccuracy.LOW
-            else -> HeadingAccuracy.UNRELIABLE
-        }
+    // Never display samples Android marks UNRELIABLE or NO_CONTACT; if a fused HAL stays stuck
+    // at 0, HeadingController's 2s silent fallback switches to accelerometer + magnetometer.
+    if (reported == HeadingAccuracy.UNRELIABLE) return HeadingAccuracy.UNRELIABLE
+    if (estimatedErrorRadians == null || estimatedErrorRadians == -1f || estimatedErrorRadians == 0f) {
+        // -1f (documented unavailable) and 0f (uninitialized HAL slot) carry no positive error bound.
+        return reported
     }
-    // OEM HAL omitted accuracy on the fused rotation vector (rawAccuracy == 0 with no error bound):
-    // treat as usable LOW accuracy rather than permanently hiding the heading cone.
-    return HeadingAccuracy.LOW
+    if (!estimatedErrorRadians.isFinite() || estimatedErrorRadians < 0f) {
+        return HeadingAccuracy.UNRELIABLE
+    }
+    val fromError = when {
+        estimatedErrorRadians <= HIGH_ACCURACY_ERROR_RADIANS -> HeadingAccuracy.HIGH
+        estimatedErrorRadians <= MEDIUM_ACCURACY_ERROR_RADIANS -> HeadingAccuracy.MEDIUM
+        estimatedErrorRadians <= HeadingSamplePolicy.MAX_ESTIMATED_ERROR_RADIANS -> HeadingAccuracy.LOW
+        else -> HeadingAccuracy.UNRELIABLE
+    }
+    return if (fromError.ordinal < reported.ordinal) fromError else reported
 }
 
 private fun Int.toHeadingAccuracy(): HeadingAccuracy = when (this) {

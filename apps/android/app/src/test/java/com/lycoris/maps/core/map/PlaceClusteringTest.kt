@@ -48,22 +48,22 @@ class PlaceClusteringTest {
         assertEquals(result, PlaceSymbols.from(points.reversed()))
     }
 
-    @Test fun headingAcceptsLowAccuracyAndMinorClockSkewWhileRejectingStaleOrUnreliable() {
-        val now = 10_000_000_000L
-        val valid = HeadingState(HeadingStatus.READY, magneticDegrees = 359.0, trueDegrees = 1.0,
-            accuracy = HeadingAccuracy.HIGH, elapsedRealtimeNanos = now)
-        assertEquals(1.0, reliableHeadingDegrees(valid, now)!!, 0.0)
-        assertEquals(359.0, reliableHeadingDegrees(valid.copy(trueDegrees = null), now)!!, 0.0)
-        assertEquals(1.0, reliableHeadingDegrees(valid.copy(accuracy = HeadingAccuracy.LOW), now)!!, 0.0)
-        assertEquals(1.0, reliableHeadingDegrees(valid.copy(elapsedRealtimeNanos = now + 100_000_000L), now)!!, 0.0)
-        assertNull(reliableHeadingDegrees(valid.copy(accuracy = HeadingAccuracy.UNRELIABLE), now))
-        assertNull(reliableHeadingDegrees(valid.copy(status = HeadingStatus.CALIBRATING), now))
-        assertNull(reliableHeadingDegrees(valid.copy(elapsedRealtimeNanos = now - 3_000_000_000L), now))
-        assertNull(reliableHeadingDegrees(valid.copy(elapsedRealtimeNanos = now + 1_000_000_000L), now))
-        assertNull(reliableHeadingDegrees(valid.copy(trueDegrees = Double.NaN), now))
-        assertEquals(1.0, displayHeadingDegrees(valid.copy(accuracy = HeadingAccuracy.LOW))!!, 0.0)
-        assertNull(displayHeadingDegrees(valid.copy(accuracy = HeadingAccuracy.UNRELIABLE)))
-        assertNull(displayHeadingDegrees(valid.copy(status = HeadingStatus.CALIBRATING)))
+    @Test fun displayHeadingCarriesAccuracyTierAndRejectsUnreliableOrCalibrating() {
+        val valid = HeadingState(
+            HeadingStatus.READY,
+            magneticDegrees = 359.0,
+            trueDegrees = 1.0,
+            accuracy = HeadingAccuracy.HIGH,
+            elapsedRealtimeNanos = 10_000_000_000L,
+        )
+        assertEquals(HeadingDisplay(1.0, lowAccuracy = false), displayHeading(valid))
+        assertEquals(HeadingDisplay(359.0, lowAccuracy = false), displayHeading(valid.copy(trueDegrees = null)))
+        assertEquals(HeadingDisplay(1.0, lowAccuracy = false), displayHeading(valid.copy(accuracy = HeadingAccuracy.MEDIUM)))
+        assertEquals(HeadingDisplay(1.0, lowAccuracy = true), displayHeading(valid.copy(accuracy = HeadingAccuracy.LOW)))
+        assertNull(displayHeading(valid.copy(accuracy = HeadingAccuracy.UNRELIABLE)))
+        assertNull(displayHeading(valid.copy(status = HeadingStatus.CALIBRATING)))
+        assertNull(displayHeading(valid.copy(trueDegrees = Double.NaN)))
+        assertNull(displayHeading(null))
     }
 
     @Test fun colocatedHitsCycleThroughAllTiedIdsOnRepeatedTaps() {
@@ -81,5 +81,64 @@ class PlaceClusteringTest {
         val distinct = selectPlaceHit(listOf(PlaceHit(7L, 1f), PlaceHit(8L, 100f)), first.tiedIds, first.tiedIndex)!!
         assertEquals(7L, distinct.id)
         assertTrue(distinct.tiedIds.isEmpty())
+    }
+
+    @Test fun googleAndTencentCoincidentSymbolSelectionCyclesThroughIdenticalCoordinates() {
+        val symbols = PlaceSymbols.from(
+            listOf(
+                marker(101, lat = 31.2304, lng = 121.4737),
+                marker(202, lat = 31.2304, lng = 121.4737),
+                marker(303, lat = 31.2400, lng = 121.4800),
+            ),
+        )
+        val topTapped = symbols.first { it.id == 202L }
+        val first = selectCoincidentSymbol(topTapped, symbols, emptyList(), -1)
+        assertEquals(101L, first.id)
+        assertEquals(listOf(101L, 202L), first.tiedIds)
+
+        val second = selectCoincidentSymbol(topTapped, symbols, first.tiedIds, first.tiedIndex)
+        assertEquals(202L, second.id)
+
+        val wrapped = selectCoincidentSymbol(topTapped, symbols, second.tiedIds, second.tiedIndex)
+        assertEquals(101L, wrapped.id)
+
+        // Distinct marker resets tie cycling and selects itself directly.
+        val far = symbols.first { it.id == 303L }
+        val isolated = selectCoincidentSymbol(far, symbols, wrapped.tiedIds, wrapped.tiedIndex)
+        assertEquals(303L, isolated.id)
+        assertTrue(isolated.tiedIds.isEmpty())
+    }
+
+    @Test fun nativeMarkerCapKeepsAllBelowLimitAndDistributesAcrossGridWhenDense() {
+        val small = PlaceSymbols.from((1L..50L).map { marker(it, lat = 31.0 + it * 0.01, lng = 121.0) })
+        val camera = MapCamera(latitude = 31.23, longitude = 121.47, zoom = 6.0)
+        val bounds = MapBounds(south = 20.0, north = 45.0, west = 100.0, east = 130.0)
+        assertEquals(small, selectNativeMarkerSymbols(small, bounds, camera, maxMarkers = 250))
+
+        // Build 600 markers across two distinct cities (Shanghai + Beijing) plus one distant selected place.
+        val denseMarkers = (1L..400L).map {
+            marker(it, lat = 31.0 + (it % 20) * 0.02, lng = 121.0 + (it / 20) * 0.02)
+        } + (401L..600L).map {
+            val offset = it - 400
+            marker(it, lat = 39.5 + (offset % 10) * 0.02, lng = 116.0 + (offset / 10) * 0.02)
+        } + marker(9999L, lat = 23.13, lng = 113.26)
+        val denseSymbols = PlaceSymbols.from(denseMarkers)
+
+        val capped = selectNativeMarkerSymbols(
+            symbols = denseSymbols,
+            visibleBounds = bounds,
+            camera = camera,
+            priorityPlaceId = 9999L,
+            maxMarkers = 120,
+        )
+        assertEquals(120, capped.size)
+        assertTrue("Selected priority place must always survive capping", capped.any { it.id == 9999L })
+        assertTrue("Shanghai area stays represented", capped.any { it.id in 1L..400L })
+        assertTrue("Beijing area stays represented across geographic grid", capped.any { it.id in 401L..600L })
+        // Deterministic regardless of input order.
+        assertEquals(
+            capped,
+            selectNativeMarkerSymbols(denseSymbols.reversed(), bounds, camera, priorityPlaceId = 9999L, maxMarkers = 120),
+        )
     }
 }
