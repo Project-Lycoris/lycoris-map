@@ -5,6 +5,7 @@ import type { Map as LeafletMap } from 'leaflet'
 import { syntheticPlace } from '@/features/dev/placeFixtures'
 import { MapSurface } from './MapSurface'
 import type { MapPlacesProps } from './MapPlaces'
+import { COMPACT_MARKER_MAX_ZOOM, compactPlaceIcons, placeIcons } from './placeIcons'
 import { mapView } from './viewport'
 import { viewportWindow } from './viewportWindow'
 afterEach(cleanup)
@@ -81,11 +82,14 @@ it.each(['baby_room', 'friendly_clinic'] as const)(
         const view = render(f.tree({ markers: [typed, legacy] }))
         const pin = view.container.querySelector<HTMLImageElement>('#map-place-133')!
         const other = view.container.querySelector<HTMLImageElement>('#map-place-132')!
-        const source = pin.src
         for (let zoom = 19; zoom >= 0; zoom--) {
             act(() => f.map().setView(typed, zoom, { animate: false }))
             expect(view.container.querySelector('#map-place-133')).toBe(pin)
-            expect(pin.src).toBe(source)
+            const expectedSrc =
+                zoom <= COMPACT_MARKER_MAX_ZOOM
+                    ? compactPlaceIcons[category].options.iconUrl
+                    : placeIcons[category].options.iconUrl
+            expect(pin.src).toBe(expectedSrc)
             expect(pin.src).not.toBe(other.src)
             expect(Number(pin.style.zIndex)).toBeGreaterThan(Number(other.style.zIndex))
         }
@@ -94,6 +98,38 @@ it.each(['baby_room', 'friendly_clinic'] as const)(
         expect(Number(other.style.zIndex)).toBeGreaterThan(Number(pin.style.zIndex))
     },
 )
+it('switches unselected places to compact dots at overview zooms while keeping selected pins full-size', () => {
+    const f = fixture()
+    const toilet = syntheticPlace({ id: 1, category: 'accessible_toilet' })
+    const nursing = syntheticPlace({ id: 2, category: 'baby_room' })
+    const view = render(f.tree({ markers: [toilet, nursing], selected: toilet }))
+    const selectedPin = view.container.querySelector<HTMLImageElement>('#map-place-1')!
+    const otherPin = view.container.querySelector<HTMLImageElement>('#map-place-2')!
+
+    // City zoom (>= 11): both unselected and selected use full pins.
+    act(() => f.map().setView(toilet, COMPACT_MARKER_MAX_ZOOM + 1, { animate: false }))
+    expect(otherPin).toHaveClass('map-place-pin')
+    expect(otherPin).not.toHaveClass('map-place-dot')
+    expect(otherPin.src).toBe(placeIcons.baby_room.options.iconUrl)
+    expect(selectedPin).toHaveClass('map-place-pin', 'is-selected')
+
+    // Overview zoom (<= 10): unselected switches to compact dot in place; selected stays full pin.
+    act(() => f.map().setView(toilet, COMPACT_MARKER_MAX_ZOOM, { animate: false }))
+    expect(view.container.querySelector('#map-place-2')).toBe(otherPin)
+    expect(otherPin).toHaveClass('map-place-dot')
+    expect(otherPin).not.toHaveClass('map-place-pin')
+    expect(otherPin.src).toBe(compactPlaceIcons.baby_room.options.iconUrl)
+    expect(otherPin.style.width).toBe('24px')
+    expect(otherPin.style.height).toBe('24px')
+    expect(selectedPin).toHaveClass('map-place-pin', 'is-selected')
+    expect(Number(otherPin.style.zIndex)).toBeGreaterThan(0)
+
+    // Unselecting at overview zoom also switches that marker to its compact dot,
+    // and rarer categories stack above coincident accessible toilets.
+    view.rerender(f.tree({ markers: [toilet, nursing] }))
+    expect(selectedPin).toHaveClass('map-place-dot')
+    expect(Number(otherPin.style.zIndex)).toBeGreaterThan(Number(selectedPin.style.zIndex))
+})
 it('preserves user zoom when layout padding changes, keeping selection in the uncovered area', () => {
     const f = fixture(),
         selected = syntheticPlace()

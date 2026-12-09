@@ -7,7 +7,14 @@ import mobilePositionPin from '@/assets/figma/mobile-position.svg'
 import { mapView, type MapFocus, type MapPadding, type MapView } from './viewport'
 import type { LatLng } from './coords'
 import { useDeviceHeading } from './useDeviceHeading'
-import { locationTargetIcon, placeIcons, selectedPlaceIcons } from './placeIcons'
+import {
+    COMPACT_MARKER_MAX_ZOOM,
+    compactPlaceIcons,
+    locationTargetIcon,
+    placeCategoryZIndex,
+    placeIcons,
+    selectedPlaceIcons,
+} from './placeIcons'
 import { categoryLabels } from '@/features/places/model'
 import { hoursStatusLabel, openingStatus, useOpeningClock } from '@/features/places/openingStatus'
 import { useUi } from '@/shared/i18n/ui'
@@ -204,6 +211,9 @@ export function MapPlaces({
                 if (action) item.on('click', action)
             }
             // Show every visible place pin individually without clustering/merging.
+            // Use compact category dots at overview zooms to keep dense cities legible.
+            const compact = view.zoom <= COMPACT_MARKER_MAX_ZOOM
+            const iconSet = compact ? compactPlaceIcons : placeIcons
             for (const marker of markers) {
                 if (marker.id === selected?.id) continue
                 const visible = view.bounds.some(
@@ -217,13 +227,10 @@ export function MapPlaces({
                 upsert(
                     `place-${marker.id}`,
                     { lat: marker.lat, lng: marker.lng },
-                    placeIcons[marker.category],
+                    iconSet[marker.category],
                     marker.title,
                     () => onSelect?.(marker, `map-place-${marker.id}`),
-                    // Legacy duplicates can share a coordinate but disagree
-                    // on category. Keep an explicitly classified place above
-                    // an "other" pin without changing either record's color.
-                    marker.category === 'self_definition' ? 0 : 10,
+                    placeCategoryZIndex[marker.category],
                     markerLabels.get(marker.id) ?? marker.title,
                 )
             }

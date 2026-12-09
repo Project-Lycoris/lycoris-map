@@ -13,7 +13,12 @@ import { PlaceGallery } from '@/features/places/PlaceGallery'
 import { ContributionForm, emptyContributionDraft } from '@/layouts/ContributionForm'
 import { UiLanguage } from '@/shared/i18n/ui'
 import { AccountField } from '@/features/auth/accountFields'
-import { placeIcons, selectedPlaceIcons, locationTargetIcon } from '@/features/map/placeIcons'
+import {
+    compactPlaceIcons,
+    placeIcons,
+    selectedPlaceIcons,
+    locationTargetIcon,
+} from '@/features/map/placeIcons'
 
 const clients: QueryClient[] = []
 
@@ -274,6 +279,19 @@ it('gives every pin category a distinct interior symbol and distinct target pin'
         placeIcons.accessible_toilet.options.iconUrl,
     )
     expect(selectedPlaceIcons.accessible_toilet.options.className).toContain('is-selected')
+
+    const compactUrls = new Set([
+        compactPlaceIcons.accessible_toilet.options.iconUrl,
+        compactPlaceIcons.baby_room.options.iconUrl,
+        compactPlaceIcons.friendly_clinic.options.iconUrl,
+        compactPlaceIcons.self_definition.options.iconUrl,
+    ])
+    expect(compactUrls.size).toBe(4)
+    for (const icon of Object.values(compactPlaceIcons)) {
+        const size = icon.options.iconSize as [number, number]
+        expect(size[0]).toBeGreaterThanOrEqual(24)
+        expect(size[1]).toBeGreaterThanOrEqual(24)
+    }
 })
 
 it('shows single-category badge, updated date, and descriptive photo alt text', async () => {
