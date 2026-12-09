@@ -84,6 +84,7 @@ services:
     command: [-g, 'daemon off;']
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./geo-cn.conf:/etc/nginx/geo-cn.conf:ro
       - ${LYCORIS_WEB_ROOT:?Set the immutable frontend dist directory}:/srv/frontend:ro
       - /opt/lycoris/data/osm-cache:/var/cache/nginx
     read_only: true

@@ -58,8 +58,8 @@ it('connects real Leaflet tile failures to the fallback chain and keeps the came
     expect(L.stamp(map)).toBe(instance)
     expect(map.getCenter().distanceTo(position)).toBeLessThan(1)
     expect(view.container.querySelector('.leaflet-attribution-flag')).toBeNull()
-    expect(view.container.querySelector('.leaflet-control-attribution')).toHaveTextContent(
-        '辽ICP备2026022983号-1 · 辽公网安备21030202000333号',
+    expect(view.container.querySelector('.leaflet-control-attribution')).not.toHaveTextContent(
+        '辽ICP备2026022983号-1',
     )
     act(() =>
         tiles()[0]!

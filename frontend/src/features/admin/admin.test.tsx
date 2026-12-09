@@ -176,7 +176,7 @@ it('loads only the selected edit baseline and keeps it actionable', async () => 
         .mockImplementation(async (id) => places.find((place) => String(place.id) === id)!)
     mount('/admin?item=edit-2')
     await screen.findByRole('heading', { name: '中文原文二' })
-    expect(read.mock.calls.filter(([id]) => id === '20')).toHaveLength(1)
+    await waitFor(() => expect(read.mock.calls.filter(([id]) => id === '20')).toHaveLength(1))
     expect(read.mock.calls.filter(([id]) => id === '10')).toHaveLength(0)
     await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
 })

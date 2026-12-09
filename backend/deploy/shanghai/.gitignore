@@ -2,4 +2,5 @@ __pycache__/
 .env
 !copy-snapshot.py
 !restore-copy.py
+!update-cn-cidrs.py
 !verify-copy.py

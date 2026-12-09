@@ -7,40 +7,55 @@
 # Keep public ports 80/443 reachable for ACME validation and renewal.
 
 lycoris-map.cn {
-    header {
-        X-Lycoris-Region shanghai
-        Strict-Transport-Security "max-age=31536000; includeSubDomains"
-        X-Content-Type-Options nosniff
-        X-Frame-Options DENY
-        Referrer-Policy strict-origin-when-cross-origin
-    }
-    # The lycoris-api-shanghai Worker replaces any caller-supplied X-Forwarded-For
-    # with Cloudflare's CF-Connecting-IP before adding this header.
-    @edge {
-        path /api /api/* /uploads /uploads/* /health /health/*
-        expression `size("{$LYCORIS_EDGE_SECRET}") >= 32 && {http.request.header.X-Lycoris-Edge-Secret} == "{$LYCORIS_EDGE_SECRET}"`
-        remote_ip 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
-    }
-    @backend path /api /api/* /uploads /uploads/* /health /health/*
-    handle @edge {
-        reverse_proxy 127.0.0.1:18081 {
-            header_up -X-Lycoris-Edge-Secret
-            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-        }
-    }
-    handle @backend {
-        reverse_proxy 127.0.0.1:18081 {
-            header_up -X-Lycoris-Edge-Secret
-            header_up X-Forwarded-For {client_ip}
-            header_down -X-Lycoris-Media-Key
-        }
-    }
-    handle {
-        reverse_proxy 127.0.0.1:18080
-    }
+	# Compress only static frontend routes and public read-only marker endpoints.
+	# Authenticated/private/admin APIs and binary media stay uncompressed (BREACH-safe).
+	@static_frontend {
+		not path /api /api/* /uploads /uploads/* /health /health/* /tiles /tiles/*
+	}
+	@public_marker_reads {
+		method GET HEAD
+		path /api/markers/public /api/markers/viewport /api/markers/nearby /api/markers/search
+	}
+	encode @static_frontend zstd gzip
+	encode @public_marker_reads zstd gzip
+
+	header {
+		X-Lycoris-Region shanghai
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+	}
+	# The lycoris-api-shanghai Worker replaces any caller-supplied X-Forwarded-For
+	# with Cloudflare's CF-Connecting-IP before adding this header.
+	@edge {
+		path /api /api/* /uploads /uploads/* /health /health/*
+		expression `size("{$LYCORIS_EDGE_SECRET}") >= 32 && {http.request.header.X-Lycoris-Edge-Secret} == "{$LYCORIS_EDGE_SECRET}"`
+		remote_ip 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+	}
+	@backend path /api /api/* /uploads /uploads/* /health /health/*
+	handle @edge {
+		reverse_proxy 127.0.0.1:18081 {
+			header_up -X-Lycoris-Edge-Secret
+			header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
+		}
+	}
+	handle @backend {
+		reverse_proxy 127.0.0.1:18081 {
+			header_up -X-Lycoris-Edge-Secret
+			header_up X-Forwarded-For {client_ip}
+			header_down -X-Lycoris-Media-Key
+		}
+	}
+	handle {
+		reverse_proxy 127.0.0.1:18080 {
+			header_up X-Real-IP {client_ip}
+			header_up X-Forwarded-For {client_ip}
+		}
+	}
 }
 
 www.lycoris-map.cn {
-    header Strict-Transport-Security "max-age=31536000; includeSubDomains"
-    redir https://lycoris-map.cn{uri} permanent
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	redir https://lycoris-map.cn{uri} permanent
 }

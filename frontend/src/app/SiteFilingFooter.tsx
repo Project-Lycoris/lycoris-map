@@ -1,12 +1,14 @@
 import { Fragment } from 'react'
-import { siteFilings } from '@/shared/siteFilings'
+import { getSiteFilings } from '@/shared/siteFilings'
 import '@/shared/site-filings.css'
 
-// Administration has no map attribution control, so retain its filing links here.
-export function SiteFilingFooter() {
+// Administration has no map attribution control, so retain `.cn` filing links here.
+export function SiteFilingFooter({ hostname }: { hostname?: string }) {
+    const filings = getSiteFilings(hostname)
+    if (filings.length === 0) return null
     return (
         <footer className="site-filings-footer">
-            {siteFilings.map(({ label, href, icon }, index) => (
+            {filings.map(({ label, href, icon }, index) => (
                 <Fragment key={href}>
                     {index > 0 && ' · '}
                     <a

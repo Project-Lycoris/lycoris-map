@@ -177,4 +177,12 @@ Tencent and Tianditu browser keys remain deployment inputs. Mainland media is
 served by Rust's authorized upload routes; `.com` retains its existing authorized
 R2 delivery cache.
 
+## Edge compression, Geo-IP routing, and future CDN prerequisites
+
+- **Compression**: Caddy owns `zstd` and `gzip` encoding at the TLS edge using a strict allowlist (static frontend assets plus public read-only `/api/markers/{public,viewport,nearby,search}`). Authenticated/private/admin routes and binary uploads stay uncompressed. Keep `gzip off;` in `nginx.conf` so Caddy can negotiate `zstd` for modern browsers.
+- **Geo-IP routing (`.cn` ↔ `.com`)**: `nginx.conf` includes `geo-cn.conf` (generated from official APNIC delegated stats via `python3 backend/deploy/shanghai/update-cn-cidrs.py`). Always commit `geo-cn.conf` alongside `compose.yml` and validate with `nginx -t` inside the web container before reloading. Refresh `geo-cn.conf` quarterly.
+- **Before putting Tencent Cloud CDN / EdgeOne in front of `lycoris-map.cn`**:
+  1. Configure the CDN to **never cache HTML (`/`, `/index.html`, SPA deep links)** and to **honor origin `Cache-Control`** (so `302` geo-redirects and `Set-Cookie` responses are never cached across visitors); cache only immutable `/assets/*`, icons, fonts, and static media.
+  2. Configure Caddy `trusted_proxies` restricted strictly to the CDN's official egress IP ranges and forward the CDN's verified client-IP header as `X-Real-IP` (otherwise Caddy's `{client_ip}` becomes the CDN node IP and overseas Geo-IP routing will stop firing or misfire).
+
 [Official filing-link guidance](https://cloud.tencent.com/document/product/243/61412).

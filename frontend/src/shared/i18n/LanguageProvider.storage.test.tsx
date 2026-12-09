@@ -74,4 +74,24 @@ describe('LanguageProvider with blocked storage', () => {
         expect(screen.getByTestId('language')).toHaveTextContent('en')
         expect(document.documentElement.lang).toBe('en')
     })
+
+    it('uses domain defaults (.cn -> zh, .com -> en) and still allows in-site switching', async () => {
+        const user = userEvent.setup()
+        const { unmount } = render(
+            <LanguageProvider hostname="lycoris-map.cn" navigatorLanguage="en-US" storage={null}>
+                <Probe />
+            </LanguageProvider>,
+        )
+        expect(screen.getByTestId('language')).toHaveTextContent('zh')
+        await user.click(screen.getByRole('button', { name: 'switch' }))
+        expect(screen.getByTestId('language')).toHaveTextContent('en')
+        unmount()
+
+        render(
+            <LanguageProvider hostname="lycoris-map.com" navigatorLanguage="zh-CN" storage={null}>
+                <Probe />
+            </LanguageProvider>,
+        )
+        expect(screen.getByTestId('language')).toHaveTextContent('en')
+    })
 })
