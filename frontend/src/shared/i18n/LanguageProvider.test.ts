@@ -3,6 +3,7 @@ import {
     LANGUAGE_STORAGE_KEY,
     persistPreference,
     readStoredPreference,
+    resolveDomainDefaultLanguage,
     resolveLanguage,
     resolveSystemLanguage,
     toHtmlLang,
@@ -46,6 +47,20 @@ describe('language resolution', () => {
         expect(resolveSystemLanguage('en')).toBe('en')
         expect(resolveSystemLanguage('en_US')).toBe('zh')
         expect(resolveSystemLanguage('zh-TW')).toBe('zh')
+    })
+
+    it('defaults lycoris-map.cn to zh and lycoris-map.com to en while allowing explicit overrides', () => {
+        expect(resolveDomainDefaultLanguage('lycoris-map.cn')).toBe('zh')
+        expect(resolveDomainDefaultLanguage('www.lycoris-map.cn')).toBe('zh')
+        expect(resolveDomainDefaultLanguage('lycoris-map.com')).toBe('en')
+        expect(resolveDomainDefaultLanguage('www.lycoris-map.com')).toBe('en')
+        expect(resolveDomainDefaultLanguage('localhost')).toBeNull()
+        expect(resolveDomainDefaultLanguage('lycoris-map.cn.evil.com')).toBeNull()
+
+        expect(resolveLanguage('system', 'en-US', 'lycoris-map.cn')).toBe('zh')
+        expect(resolveLanguage('system', 'zh-CN', 'lycoris-map.com')).toBe('en')
+        expect(resolveLanguage('en', 'zh-CN', 'lycoris-map.cn')).toBe('en')
+        expect(resolveLanguage('zh', 'en-US', 'lycoris-map.com')).toBe('zh')
     })
 })
 

@@ -29,17 +29,27 @@ export function resolveBrowserStorage(): Storage | null {
     }
 }
 
-/** Explicit preference wins; otherwise the navigator language decides. */
+/** Domain default when no explicit language preference has been stored yet. */
+export function resolveDomainDefaultLanguage(hostname: string): Language | null {
+    const normalized = hostname.trim().toLowerCase().replace(/\.$/, '')
+    if (normalized === 'lycoris-map.cn' || normalized === 'www.lycoris-map.cn') return 'zh'
+    if (normalized === 'lycoris-map.com' || normalized === 'www.lycoris-map.com') return 'en'
+    return null
+}
+
+/** Normalise a browser navigator locale tag to a supported language. */
 export function resolveSystemLanguage(locale: string): Language {
     return /^en(?:-|$)/i.test(locale) ? 'en' : 'zh'
 }
 
+/** Explicit preference wins; otherwise domain default (`.cn` -> zh, `.com` -> en), then navigator language. */
 export function resolveLanguage(
     preference: LanguagePreference,
     navigatorLanguage: string,
+    hostname = '',
 ): Language {
     if (preference === 'zh' || preference === 'en') return preference
-    return resolveSystemLanguage(navigatorLanguage)
+    return resolveDomainDefaultLanguage(hostname) ?? resolveSystemLanguage(navigatorLanguage)
 }
 
 /** Storage may be denied or full; fall back to the system preference. */
@@ -90,6 +100,8 @@ type LanguageProviderProps = {
     storage?: Storage | null
     /** Injectable for tests; `undefined` follows `window.navigator.language`. */
     navigatorLanguage?: string
+    /** Injectable for tests; `undefined` reads `window.location.hostname`. */
+    hostname?: string
 }
 
 export function LanguageProvider({
@@ -98,6 +110,7 @@ export function LanguageProvider({
     override,
     storage,
     navigatorLanguage,
+    hostname,
 }: LanguageProviderProps) {
     const resolveStorage = useCallback((): Storage | null => {
         if (storage !== undefined) return storage
@@ -109,6 +122,14 @@ export function LanguageProvider({
         return typeof window === 'undefined' ? 'zh' : window.navigator.language
     }, [navigatorLanguage])
 
+    const resolvedHostname =
+        hostname !== undefined
+            ? hostname
+            : typeof window === 'undefined'
+              ? ''
+              : window.location.hostname
+    const domainDefault = resolveDomainDefaultLanguage(resolvedHostname)
+
     const [preference, setPreferenceState] = useState<LanguagePreference>(
         () => initialPreference ?? readStoredPreference(resolveStorage()),
     )
@@ -119,7 +140,7 @@ export function LanguageProvider({
     const [userSelected, setUserSelected] = useState(false)
     const language: Language =
         (userSelected ? undefined : override) ??
-        (preference === 'system' ? systemLanguage : preference)
+        (preference === 'system' ? (domainDefault ?? systemLanguage) : preference)
 
     useEffect(() => {
         if (typeof document === 'undefined') return

@@ -467,7 +467,8 @@ test('well-known Universal Links and Android App Links endpoints return 404 when
         },
     })
 
-    const fp = 'aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99'
+    const fp =
+        'aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99'
     const assetlinks = await worker.fetch(
         new Request('https://lycoris-map.cn/.well-known/assetlinks.json'),
         { ANDROID_SHA256_CERT_FINGERPRINTS: `${fp}, not-a-fingerprint` },
@@ -491,4 +492,165 @@ test('well-known Universal Links and Android App Links endpoints return 404 when
     )
     assert.equal(head.status, 200)
     assert.equal(await head.text(), '')
+})
+
+function makeGeoRequest(url, { country, headers = {}, method = 'GET' } = {}) {
+    const req = new Request(url, {
+        method,
+        headers: {
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+            ...headers,
+        },
+    })
+    if (country !== undefined) {
+        Object.defineProperty(req, 'cf', { value: { country }, configurable: true })
+    }
+    return req
+}
+
+test('geo-routing redirects mainland China browser navigations from .com to .cn and guards against open redirects', async () => {
+    const assetsEnv = {
+        ASSETS: {
+            fetch: async () =>
+                new Response('<html>com</html>', { headers: { 'Content-Type': 'text/html' } }),
+        },
+    }
+
+    const res = await worker.fetch(
+        makeGeoRequest('https://lycoris-map.com/maps?markerId=42&lang=en', { country: 'CN' }),
+        assetsEnv,
+    )
+    assert.equal(res.status, 302)
+    assert.equal(
+        res.headers.get('Location'),
+        'https://lycoris-map.cn/maps?markerId=42&lang=en&lycoris_geo=1',
+    )
+    assert.equal(res.headers.get('Cache-Control'), 'private, no-store')
+    assert.equal(res.headers.get('X-Lycoris-Geo-Redirect'), 'com-to-cn')
+
+    // WeChat in-app browser in China should still redirect to .cn.
+    const wechat = await worker.fetch(
+        makeGeoRequest('https://www.lycoris-map.com/', {
+            country: 'CN',
+            headers: {
+                'User-Agent':
+                    'Mozilla/5.0 (iPhone) MicroMessenger/8.0.50 NetType/WIFI Language/zh_CN',
+            },
+        }),
+        assetsEnv,
+    )
+    assert.equal(wechat.status, 302)
+    assert.equal(wechat.headers.get('Location'), 'https://lycoris-map.cn/?lycoris_geo=1')
+
+    // Protocol-relative paths must never redirect to another origin.
+    const openRedirectAttempt = await worker.fetch(
+        makeGeoRequest('https://lycoris-map.com//evil.com/phish', { country: 'CN' }),
+        assetsEnv,
+    )
+    assert.equal(openRedirectAttempt.status, 302)
+    const loc = new URL(openRedirectAttempt.headers.get('Location'))
+    assert.equal(loc.origin, 'https://lycoris-map.cn')
+})
+
+test('geo-routing keeps overseas visitors, previews, admin, crawlers, sessions, static assets, and opt-out/loop-guard users on .com', async () => {
+    const assetsEnv = {
+        ASSETS: {
+            fetch: async () =>
+                new Response('<html>com</html>', { headers: { 'Content-Type': 'text/html' } }),
+        },
+    }
+
+    const stayCases = [
+        // Overseas / unknown country
+        makeGeoRequest('https://lycoris-map.com/', { country: 'US' }),
+        makeGeoRequest('https://lycoris-map.com/', { country: 'JP' }),
+        makeGeoRequest('https://lycoris-map.com/'),
+        // Preview deployments never redirect
+        makeGeoRequest('https://abc.lycoris-map.pages.dev/', { country: 'CN' }),
+        // Admin panel and static files never redirect
+        makeGeoRequest('https://lycoris-map.com/admin', { country: 'CN' }),
+        makeGeoRequest('https://lycoris-map.com/admin/review', { country: 'CN' }),
+        makeGeoRequest('https://lycoris-map.com/favicon.ico', { country: 'CN' }),
+        makeGeoRequest('https://lycoris-map.com/assets/index.js', { country: 'CN' }),
+        // Authenticated session stays on .com
+        makeGeoRequest('https://lycoris-map.com/', {
+            country: 'CN',
+            headers: { Cookie: 'LYCORIS_SESSION=active-session' },
+        }),
+        // Opt-out cookie stays on .com
+        makeGeoRequest('https://lycoris-map.com/', {
+            country: 'CN',
+            headers: { Cookie: 'lycoris_region_stay=1' },
+        }),
+        // Crawlers stay on .com
+        makeGeoRequest('https://lycoris-map.com/', {
+            country: 'CN',
+            headers: {
+                'User-Agent':
+                    'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+            },
+        }),
+        makeGeoRequest('https://lycoris-map.com/', {
+            country: 'CN',
+            headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Baiduspider/2.0)' },
+        }),
+        // Non-navigation fetches stay on .com
+        makeGeoRequest('https://lycoris-map.com/', {
+            country: 'CN',
+            headers: { 'Sec-Fetch-Mode': 'cors' },
+        }),
+        makeGeoRequest('https://lycoris-map.com/', {
+            country: 'CN',
+            headers: { Accept: 'application/json' },
+        }),
+    ]
+
+    for (const req of stayCases) {
+        const res = await worker.fetch(req, assetsEnv)
+        assert.equal(res.status, 200, req.url)
+        assert.equal(await res.text(), '<html>com</html>')
+        assert.equal(res.headers.get('X-Frame-Options'), 'DENY')
+        assert.equal(res.headers.get('Content-Security-Policy'), "frame-ancestors 'none'")
+        assert.equal(res.headers.get('X-Content-Type-Options'), 'nosniff')
+        assert.match(res.headers.get('Strict-Transport-Security') ?? '', /max-age=31536000/)
+        assert.equal(res.headers.get('Referrer-Policy'), 'strict-origin-when-cross-origin')
+        assert.match(res.headers.get('Permissions-Policy') ?? '', /geolocation=\(self\)/)
+    }
+
+    // ?stay=1 (case-insensitive) sets 30-day stay cookie and serves .com with security headers
+    const stayParam = await worker.fetch(
+        makeGeoRequest('https://lycoris-map.com/?STAY=1', { country: 'CN' }),
+        assetsEnv,
+    )
+    assert.equal(stayParam.status, 200)
+    assert.match(
+        stayParam.headers.get('Set-Cookie') ?? '',
+        /lycoris_region_stay=1;.*Max-Age=2592000/,
+    )
+    assert.equal(stayParam.headers.get('Cache-Control'), 'private, no-store')
+    assert.equal(stayParam.headers.get('X-Frame-Options'), 'DENY')
+
+    // ?lycoris_geo=1 (case-insensitive) loop-breaker never bounces back to .cn and sets 24h stay cookie
+    const loopGuard = await worker.fetch(
+        makeGeoRequest('https://lycoris-map.com/maps?LYCORIS_GEO=1', { country: 'CN' }),
+        assetsEnv,
+    )
+    assert.equal(loopGuard.status, 200)
+    assert.match(loopGuard.headers.get('Set-Cookie') ?? '', /lycoris_region_stay=1;.*Max-Age=86400/)
+
+    // ?stay=0 (case-insensitive) clears stay cookie and redirects CN user back to .cn without forwarding stay=0
+    const resetStay = await worker.fetch(
+        makeGeoRequest('https://lycoris-map.com/maps?STAY=0&markerId=7', {
+            country: 'CN',
+            headers: { Cookie: 'lycoris_region_stay=1' },
+        }),
+        assetsEnv,
+    )
+    assert.equal(resetStay.status, 302)
+    assert.equal(
+        resetStay.headers.get('Location'),
+        'https://lycoris-map.cn/maps?markerId=7&lycoris_geo=1',
+    )
+    assert.match(resetStay.headers.get('Set-Cookie') ?? '', /lycoris_region_stay=;.*Max-Age=0/)
 })

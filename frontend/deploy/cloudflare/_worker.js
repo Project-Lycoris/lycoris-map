@@ -15,6 +15,145 @@ const ALLOWED_TILE_HOSTS = new Set([
     'localhost',
     '127.0.0.1',
 ])
+const GLOBAL_CANONICAL_HOSTS = new Set(['lycoris-map.com', 'www.lycoris-map.com'])
+const CN_SITE_ORIGIN = 'https://lycoris-map.cn'
+const GEO_STAY_COOKIE = 'lycoris_region_stay'
+const GEO_STAY_MAX_AGE = 2592000 // 30 days
+const GEO_LOOP_GUARD_MAX_AGE = 86400 // 24 hours
+const GEO_CRAWLER_UA =
+    /bot|crawl|spider|slurp|facebookexternalhit|whatsapp|discordbot|slackbot|telegrambot|applebot|bingpreview|google-inspectiontool|lighthouse|headlesschrome/i
+const STATIC_FILE_EXT = /\.[A-Za-z0-9]{1,8}$/
+// Pages `_headers` is bypassed for requests handled by `_worker.js`; keep parity here.
+const PAGE_SECURITY_HEADERS = [
+    ['Strict-Transport-Security', 'max-age=31536000; includeSubDomains'],
+    ['X-Content-Type-Options', 'nosniff'],
+    ['X-Frame-Options', 'DENY'],
+    ['Referrer-Policy', 'strict-origin-when-cross-origin'],
+    ['Permissions-Policy', 'geolocation=(self), microphone=(self), camera=(), payment=(), usb=()'],
+    ['Content-Security-Policy', "frame-ancestors 'none'"],
+]
+
+function getQueryParamCI(searchParams, targetName) {
+    const lower = targetName.toLowerCase()
+    for (const [key, value] of searchParams.entries()) {
+        if (key.toLowerCase() === lower) return value
+    }
+    return null
+}
+
+function deleteQueryParamCI(searchParams, targetName) {
+    const lower = targetName.toLowerCase()
+    const keys = []
+    for (const key of searchParams.keys()) {
+        if (key.toLowerCase() === lower) keys.push(key)
+    }
+    for (const key of keys) searchParams.delete(key)
+}
+
+function withPageSecurityHeaders(response, extraSetCookie) {
+    const updated = new Response(response.body, response)
+    for (const [name, value] of PAGE_SECURITY_HEADERS) {
+        if (!updated.headers.has(name)) updated.headers.set(name, value)
+    }
+    if (extraSetCookie) {
+        updated.headers.append('Set-Cookie', extraSetCookie)
+        updated.headers.set('Cache-Control', 'private, no-store')
+    }
+    return updated
+}
+
+function getCookieValue(cookieHeader, name) {
+    if (!cookieHeader) return null
+    for (const part of cookieHeader.split(';')) {
+        const idx = part.indexOf('=')
+        if (idx === -1) continue
+        if (part.slice(0, idx).trim() === name) return part.slice(idx + 1).trim()
+    }
+    return null
+}
+
+function buildCookie(name, value, maxAge) {
+    return `${name}=${value}; Path=/; Max-Age=${maxAge}; Secure; SameSite=Lax`
+}
+
+function isGeoRedirectCandidatePath(pathname) {
+    if (pathname === '/admin' || pathname.startsWith('/admin/')) return false
+    if (pathname === '/assets' || pathname.startsWith('/assets/')) return false
+    if (pathname.startsWith('/.well-known')) return false
+    if (STATIC_FILE_EXT.test(pathname)) return false
+    return true
+}
+
+function isHtmlBrowserNavigation(request) {
+    if (request.method !== 'GET') return false
+    const accept = request.headers.get('Accept') || ''
+    if (!accept.toLowerCase().includes('text/html')) return false
+    const mode = request.headers.get('Sec-Fetch-Mode')?.toLowerCase()
+    if (mode && mode !== 'navigate') return false
+    const dest = request.headers.get('Sec-Fetch-Dest')?.toLowerCase()
+    if (dest && dest !== 'document') return false
+    const ua = request.headers.get('User-Agent') || ''
+    if (GEO_CRAWLER_UA.test(ua)) return false
+    return true
+}
+
+/**
+ * Evaluate mainland-China geo-routing for `.com` HTML page navigations.
+ * Returns either a 302 redirect Response or `{ stayCookie }` to attach to the Pages response.
+ */
+function evaluateComGeoRouting(request, incoming) {
+    if (!GLOBAL_CANONICAL_HOSTS.has(incoming.hostname.toLowerCase())) return null
+    if (!isGeoRedirectCandidatePath(incoming.pathname)) return null
+    if (!isHtmlBrowserNavigation(request)) return null
+
+    const stayParam = getQueryParamCI(incoming.searchParams, 'stay')
+    const geoParam = getQueryParamCI(incoming.searchParams, 'lycoris_geo')
+    const cookieHeader = request.headers.get('Cookie') || ''
+
+    // Explicit opt-out or already redirected once from `.cn` (loop guard).
+    if (stayParam === '1') {
+        return { setCookie: buildCookie(GEO_STAY_COOKIE, '1', GEO_STAY_MAX_AGE) }
+    }
+    if (geoParam === '1') {
+        return { setCookie: buildCookie(GEO_STAY_COOKIE, '1', GEO_LOOP_GUARD_MAX_AGE) }
+    }
+
+    // Never redirect an authenticated `.com` session or someone who already opted to stay.
+    if (getCookieValue(cookieHeader, 'LYCORIS_SESSION')) return null
+    const hasStayCookie = getCookieValue(cookieHeader, GEO_STAY_COOKIE) === '1'
+    if (hasStayCookie && stayParam !== '0') return null
+
+    const country = request.cf?.country?.toUpperCase()
+    if (country !== 'CN') {
+        if (stayParam === '0' && hasStayCookie) {
+            return { setCookie: buildCookie(GEO_STAY_COOKIE, '', 0) }
+        }
+        return null
+    }
+
+    // Assign pathname onto a fixed-origin URL so protocol-relative paths like `//evil.com`
+    // can never turn into an open redirect.
+    const target = new URL(CN_SITE_ORIGIN)
+    target.pathname = incoming.pathname
+    if (target.origin !== CN_SITE_ORIGIN) return null
+    const nextParams = new URLSearchParams(incoming.search)
+    deleteQueryParamCI(nextParams, 'stay')
+    deleteQueryParamCI(nextParams, 'lycoris_geo')
+    nextParams.set('lycoris_geo', '1')
+    target.search = nextParams.toString()
+
+    const headers = new Headers({
+        Location: target.toString(),
+        'Cache-Control': 'private, no-store',
+        Vary: 'Accept, Cookie, User-Agent',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Lycoris-Geo-Redirect': 'com-to-cn',
+    })
+    if (stayParam === '0' && hasStayCookie) {
+        headers.append('Set-Cookie', buildCookie(GEO_STAY_COOKIE, '', 0))
+    }
+    return { redirect: new Response(null, { status: 302, headers }) }
+}
 
 function isAllowedTileCaller(request, incoming) {
     const fetchSite = request.headers.get('Sec-Fetch-Site')?.toLowerCase()
@@ -395,7 +534,12 @@ export default {
         const isBackend = ['/api', '/uploads', '/health'].some(
             (prefix) => incoming.pathname === prefix || incoming.pathname.startsWith(`${prefix}/`),
         )
-        if (!isBackend) return env.ASSETS.fetch(request)
+        if (!isBackend) {
+            const geo = evaluateComGeoRouting(request, incoming)
+            if (geo?.redirect) return geo.redirect
+            const assetResponse = await env.ASSETS.fetch(request)
+            return withPageSecurityHeaders(assetResponse, geo?.setCookie)
+        }
 
         // Preserve Origin, cookies, methods and streaming bodies. The Rust server
         // validates the real browser Origin; redirects must not forward credentials.

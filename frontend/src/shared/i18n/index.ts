@@ -4,6 +4,7 @@ export {
     persistPreference,
     readStoredPreference,
     resolveBrowserStorage,
+    resolveDomainDefaultLanguage,
     resolveLanguage,
     resolveSystemLanguage,
     toHtmlLang,
