@@ -3,6 +3,16 @@
     {
       "filename": "LycorisMark.png",
       "idiom": "universal"
+    },
+    {
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ],
+      "filename": "LycorisMark-dark.png",
+      "idiom": "universal"
     }
   ],
   "info": {
