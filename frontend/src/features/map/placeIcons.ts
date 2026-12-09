@@ -9,16 +9,24 @@ import type { MarkerCategory } from '@/shared/query/keys'
 export const COMPACT_MARKER_MAX_ZOOM = 10
 
 /**
- * Stacking priority for overlapping/coincident pins: keep rarer explicit
- * facility categories visibly above dense accessible-toilet stacks and legacy
- * "other" pins without altering any record's category or color.
+ * Stacking priority for overlapping/coincident pins: spaced by 64px (> tallest
+ * 42px unselected pin) so rarer explicit categories stay visibly above nearby
+ * accessible-toilet or legacy "other" pins even when offset vertically, while
+ * remaining well below selected/target markers (zIndexOffset 1000).
  */
 export const placeCategoryZIndex: Record<MarkerCategory, number> = {
-    friendly_clinic: 30,
-    baby_room: 20,
-    accessible_toilet: 10,
+    friendly_clinic: 192,
+    baby_room: 128,
+    accessible_toilet: 64,
     self_definition: 0,
 }
+
+/**
+ * Painted visual radius (CSS px) of compact overview shapes inside the 24x24px
+ * interactive hit box, used so direct taps on a visible neighboring glyph win
+ * over a higher-stacked marker's transparent outer padding.
+ */
+export const COMPACT_GLYPH_HIT_RADIUS_PX = 7
 
 // High-contrast, colorblind-safe pin palette paired with distinct interior symbols
 // and compact overview shapes so facility categories never rely on hue alone (WCAG 1.4.1).

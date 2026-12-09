@@ -8,6 +8,7 @@ import { mapView, type MapFocus, type MapPadding, type MapView } from './viewpor
 import type { LatLng } from './coords'
 import { useDeviceHeading } from './useDeviceHeading'
 import {
+    COMPACT_GLYPH_HIT_RADIUS_PX,
     COMPACT_MARKER_MAX_ZOOM,
     compactPlaceIcons,
     locationTargetIcon,
@@ -177,7 +178,7 @@ export function MapPlaces({
                 point: LatLng,
                 icon: L.Icon | L.DivIcon,
                 title: string,
-                action: (() => void) | null,
+                action: ((event: L.LeafletMouseEvent) => void) | null,
                 zIndex: number,
                 ariaLabel: string = title,
             ) => {
@@ -214,6 +215,8 @@ export function MapPlaces({
             // Use compact category dots at overview zooms to keep dense cities legible.
             const compact = view.zoom <= COMPACT_MARKER_MAX_ZOOM
             const iconSet = compact ? compactPlaceIcons : placeIcons
+            const visibleCompact: { marker: Marker; point: L.LatLngExpression; zOffset: number }[] =
+                []
             for (const marker of markers) {
                 if (marker.id === selected?.id) continue
                 const visible = view.bounds.some(
@@ -224,13 +227,64 @@ export function MapPlaces({
                         marker.lng <= box.maxLng,
                 )
                 if (!visible) continue
+                const zOffset = placeCategoryZIndex[marker.category]
+                if (compact) {
+                    visibleCompact.push({
+                        marker,
+                        point: worldPoint({ lat: marker.lat, lng: marker.lng }),
+                        zOffset,
+                    })
+                }
+                const resolveCompactClick = (event: L.LeafletMouseEvent): Marker => {
+                    const orig = event.originalEvent
+                    const hasPointerCoords =
+                        orig instanceof MouseEvent &&
+                        (orig.clientX !== 0 || orig.clientY !== 0 || orig.detail > 0)
+                    if (!compact || !hasPointerCoords) return marker
+                    // Leaflet sets `event.containerPoint` to the marker's own anchor for marker
+                    // clicks, so compute the true pointer coordinates from `originalEvent`.
+                    const click = map.mouseEventToContainerPoint(orig)
+                    let bestGlyph: { marker: Marker; zScore: number; distSq: number } | null = null
+                    let bestPadded: { marker: Marker; distSq: number; zScore: number } | null = null
+                    const maxDistSq = COMPACT_GLYPH_HIT_RADIUS_PX * COMPACT_GLYPH_HIT_RADIUS_PX
+                    for (const candidate of visibleCompact) {
+                        const pos = map.latLngToContainerPoint(candidate.point)
+                        const dx = pos.x - click.x
+                        const dy = pos.y - click.y
+                        if (Math.abs(dx) > 12 || Math.abs(dy) > 12) continue
+                        const distSq = dx * dx + dy * dy
+                        // Match Leaflet's exact painted stacking order (`latLngToLayerPoint().round().y + zIndexOffset`)
+                        // when two glyphs physically overlap, breaking ties by proximity.
+                        const zScore =
+                            map.latLngToLayerPoint(candidate.point).round().y + candidate.zOffset
+                        if (distSq <= maxDistSq) {
+                            if (
+                                !bestGlyph ||
+                                zScore > bestGlyph.zScore ||
+                                (zScore === bestGlyph.zScore && distSq < bestGlyph.distSq)
+                            ) {
+                                bestGlyph = { marker: candidate.marker, zScore, distSq }
+                            }
+                        } else if (
+                            !bestPadded ||
+                            distSq < bestPadded.distSq ||
+                            (distSq === bestPadded.distSq && zScore > bestPadded.zScore)
+                        ) {
+                            bestPadded = { marker: candidate.marker, distSq, zScore }
+                        }
+                    }
+                    return bestGlyph?.marker ?? bestPadded?.marker ?? marker
+                }
                 upsert(
                     `place-${marker.id}`,
                     { lat: marker.lat, lng: marker.lng },
                     iconSet[marker.category],
                     marker.title,
-                    () => onSelect?.(marker, `map-place-${marker.id}`),
-                    placeCategoryZIndex[marker.category],
+                    (event) => {
+                        const target = resolveCompactClick(event)
+                        onSelect?.(target, `map-place-${target.id}`)
+                    },
+                    zOffset,
                     markerLabels.get(marker.id) ?? marker.title,
                 )
             }

@@ -98,37 +98,144 @@ it.each(['baby_room', 'friendly_clinic'] as const)(
         expect(Number(other.style.zIndex)).toBeGreaterThan(Number(pin.style.zIndex))
     },
 )
-it('switches unselected places to compact dots at overview zooms while keeping selected pins full-size', () => {
+it('transitions at literal zoom boundary 11 -> 10 -> 11 while preserving focus, label, role, and full selected pins', () => {
     const f = fixture()
-    const toilet = syntheticPlace({ id: 1, category: 'accessible_toilet' })
-    const nursing = syntheticPlace({ id: 2, category: 'baby_room' })
+    const toilet = syntheticPlace({
+        id: 1,
+        title: 'Central Restroom',
+        category: 'accessible_toilet',
+    })
+    const nursing = syntheticPlace({ id: 2, title: 'Nursing Suite', category: 'baby_room' })
     const view = render(f.tree({ markers: [toilet, nursing], selected: toilet }))
     const selectedPin = view.container.querySelector<HTMLImageElement>('#map-place-1')!
     const otherPin = view.container.querySelector<HTMLImageElement>('#map-place-2')!
 
-    // City zoom (>= 11): both unselected and selected use full pins.
-    act(() => f.map().setView(toilet, COMPACT_MARKER_MAX_ZOOM + 1, { animate: false }))
+    // Literal zoom 11: full pictogram pins.
+    act(() => f.map().setView(toilet, 11, { animate: false }))
+    otherPin.focus()
+    expect(document.activeElement).toBe(otherPin)
     expect(otherPin).toHaveClass('map-place-pin')
     expect(otherPin).not.toHaveClass('map-place-dot')
     expect(otherPin.src).toBe(placeIcons.baby_room.options.iconUrl)
+    expect(otherPin).toHaveAttribute('role', 'button')
+    expect(otherPin).toHaveAttribute('aria-label', 'Nursing Suite, Nursing Rooms')
     expect(selectedPin).toHaveClass('map-place-pin', 'is-selected')
 
-    // Overview zoom (<= 10): unselected switches to compact dot in place; selected stays full pin.
-    act(() => f.map().setView(toilet, COMPACT_MARKER_MAX_ZOOM, { animate: false }))
+    // Literal zoom 10: unselected switches to compact dot in place; focus/role/label stay intact; selected stays full pin.
+    act(() => f.map().setView(toilet, 10, { animate: false }))
     expect(view.container.querySelector('#map-place-2')).toBe(otherPin)
+    expect(document.activeElement).toBe(otherPin)
     expect(otherPin).toHaveClass('map-place-dot')
     expect(otherPin).not.toHaveClass('map-place-pin')
     expect(otherPin.src).toBe(compactPlaceIcons.baby_room.options.iconUrl)
     expect(otherPin.style.width).toBe('24px')
     expect(otherPin.style.height).toBe('24px')
+    expect(otherPin).toHaveAttribute('role', 'button')
+    expect(otherPin).toHaveAttribute('aria-label', 'Nursing Suite, Nursing Rooms')
     expect(selectedPin).toHaveClass('map-place-pin', 'is-selected')
-    expect(Number(otherPin.style.zIndex)).toBeGreaterThan(0)
 
-    // Unselecting at overview zoom also switches that marker to its compact dot,
-    // and rarer categories stack above coincident accessible toilets.
+    // Literal zoom 11 again: transitions cleanly back to full pin without losing focus.
+    act(() => f.map().setView(toilet, 11, { animate: false }))
+    expect(view.container.querySelector('#map-place-2')).toBe(otherPin)
+    expect(document.activeElement).toBe(otherPin)
+    expect(otherPin).toHaveClass('map-place-pin')
+    expect(otherPin.src).toBe(placeIcons.baby_room.options.iconUrl)
+    expect(otherPin).toHaveAttribute('role', 'button')
+    expect(otherPin).toHaveAttribute('aria-label', 'Nursing Suite, Nursing Rooms')
+
+    // Unselecting at zoom 10 also switches that marker to its compact dot.
+    act(() => f.map().setView(toilet, 10, { animate: false }))
     view.rerender(f.tree({ markers: [toilet, nursing] }))
     expect(selectedPin).toHaveClass('map-place-dot')
-    expect(Number(otherPin.style.zIndex)).toBeGreaterThan(Number(selectedPin.style.zIndex))
+})
+
+it('keeps rarer categories stacked above vertically offset accessible toilets at both z10 and z11', () => {
+    const f = fixture()
+    const base = { lat: 39.9042, lng: 116.4074 }
+    const view = render(f.tree({ markers: [] }))
+    const map = f.map()
+    for (const zoom of [10, 11]) {
+        act(() => map.setView(base, zoom, { animate: false }))
+        const basePx = map.latLngToContainerPoint(base)
+        // Offset the accessible toilet 11px south so Leaflet's Y-coordinate alone would put it above.
+        const southLatLng = map.containerPointToLatLng([basePx.x, basePx.y + 11])
+        const nursing = syntheticPlace({ id: 21, category: 'baby_room', ...base })
+        const toilet = syntheticPlace({
+            id: 22,
+            category: 'accessible_toilet',
+            lat: southLatLng.lat,
+            lng: southLatLng.lng,
+        })
+        view.rerender(f.tree({ markers: [nursing, toilet] }))
+        const nursingPin = view.container.querySelector<HTMLImageElement>('#map-place-21')!
+        const toiletPin = view.container.querySelector<HTMLImageElement>('#map-place-22')!
+        expect(Number(nursingPin.style.zIndex)).toBeGreaterThan(Number(toiletPin.style.zIndex))
+    }
+})
+
+it('resolves compact dot clicks to the visible painted glyph when neighboring padded boxes overlap', () => {
+    vi.useFakeTimers()
+    try {
+        const f = fixture(),
+            select = vi.fn()
+        const base = { lat: 39.9042, lng: 116.4074 }
+        const view = render(f.tree({ markers: [], onSelect: select }))
+        const map = f.map()
+        act(() => map.setView(base, 10, { animate: false }))
+        const basePx = map.latLngToContainerPoint(base)
+        const eastLatLng = map.containerPointToLatLng([basePx.x + 11, basePx.y])
+        const nursing = syntheticPlace({
+            id: 31,
+            title: 'Nursing Room',
+            category: 'baby_room',
+            ...base,
+        })
+        const toilet = syntheticPlace({
+            id: 32,
+            title: 'Toilet',
+            category: 'accessible_toilet',
+            lat: eastLatLng.lat,
+            lng: eastLatLng.lng,
+        })
+        view.rerender(f.tree({ markers: [nursing, toilet], onSelect: select }))
+
+        const nursingPin = view.container.querySelector<HTMLImageElement>('#map-place-31')!
+        // Clicking the visible center of the toilet (11px east of nursing) lands inside the
+        // higher-stacked nursing dot's 24x24 transparent padding; resolver must pick the toilet.
+        fireEvent.click(nursingPin, { clientX: basePx.x + 11, clientY: basePx.y, detail: 1 })
+        expect(select).toHaveBeenLastCalledWith(toilet, 'map-place-32')
+
+        // Advance past Leaflet's 200ms simulated double-tap window between distinct single taps.
+        vi.advanceTimersByTime(300)
+
+        // Clicking the visible center of the nursing dot opens the nursing room.
+        fireEvent.click(nursingPin, { clientX: basePx.x, clientY: basePx.y, detail: 1 })
+        expect(select).toHaveBeenLastCalledWith(nursing, 'map-place-31')
+
+        // Clicking empty outer corners of an isolated dot (1px inside each corner of the 24x24 target) still opens it.
+        view.rerender(f.tree({ markers: [nursing], onSelect: select }))
+        const isolatedPin = view.container.querySelector<HTMLImageElement>('#map-place-31')!
+        expect(map.getZoom()).toBe(10)
+        expect(isolatedPin).toHaveClass('map-place-dot')
+        for (const [dx, dy] of [
+            [-11, -11],
+            [-11, 11],
+            [11, -11],
+            [11, 11],
+        ] as const) {
+            vi.advanceTimersByTime(300)
+            select.mockClear()
+            fireEvent.click(isolatedPin, {
+                clientX: basePx.x + dx,
+                clientY: basePx.y + dy,
+                detail: 1,
+            })
+            expect(select).toHaveBeenCalledWith(nursing, 'map-place-31')
+        }
+        view.unmount()
+    } finally {
+        vi.useRealTimers()
+    }
 })
 it('preserves user zoom when layout padding changes, keeping selection in the uncovered area', () => {
     const f = fixture(),
