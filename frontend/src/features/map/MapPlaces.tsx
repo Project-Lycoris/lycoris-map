@@ -8,13 +8,12 @@ import { mapView, type MapFocus, type MapPadding, type MapView } from './viewpor
 import type { LatLng } from './coords'
 import { useDeviceHeading } from './useDeviceHeading'
 import {
-    COMPACT_MARKER_MAX_ZOOM,
-    compactPlaceIcons,
     hitsPaintedMarkerShape,
     locationTargetIcon,
     placeCategoryZIndex,
     placeIcons,
     selectedPlaceIcons,
+    TABBABLE_MARKER_MIN_ZOOM,
 } from './placeIcons'
 import { categoryLabels } from '@/features/places/model'
 import { hoursStatusLabel, openingStatus, useOpeningClock } from '@/features/places/openingStatus'
@@ -216,10 +215,10 @@ export function MapPlaces({
                 item.off('click')
                 if (action) item.on('click', action)
             }
-            // Show every visible place pin individually without clustering/merging.
-            // Use compact category dots at overview zooms to keep dense cities legible.
-            const compact = view.zoom <= COMPACT_MARKER_MAX_ZOOM
-            const iconSet = compact ? compactPlaceIcons : placeIcons
+            // Show every visible place pin individually with one consistent teardrop style
+            // across all zoom levels (matching iOS & Android). Keep overview pins out of
+            // keyboard Tab order until city/street zoom so keyboard navigation stays manageable.
+            const tabbableUnselected = view.zoom >= TABBABLE_MARKER_MIN_ZOOM
             const visiblePlaces: {
                 key: string
                 marker: Marker
@@ -257,14 +256,7 @@ export function MapPlaces({
                     // If the click hits the clicked marker's own painted shape, keep it so
                     // screen readers activating a focused lower pin always open that exact place.
                     const selfPos = map.latLngToContainerPoint(markerPoint)
-                    if (
-                        hitsPaintedMarkerShape(
-                            marker.category,
-                            compact,
-                            click.x - selfPos.x,
-                            click.y - selfPos.y,
-                        )
-                    ) {
+                    if (hitsPaintedMarkerShape(click.x - selfPos.x, click.y - selfPos.y)) {
                         return marker
                     }
                     let bestGlyph: {
@@ -272,12 +264,6 @@ export function MapPlaces({
                         zScore: number
                         el: HTMLElement | undefined
                         distSq: number
-                    } | null = null
-                    let bestPadded: {
-                        marker: Marker
-                        distSq: number
-                        zScore: number
-                        el: HTMLElement | undefined
                     } | null = null
                     const isPaintedAfter = (
                         candidateEl: HTMLElement | undefined,
@@ -294,17 +280,14 @@ export function MapPlaces({
                         const pos = map.latLngToContainerPoint(candidate.point)
                         const dx = click.x - pos.x
                         const dy = click.y - pos.y
-                        const inBox = compact
-                            ? Math.abs(dx) <= 12 && Math.abs(dy) <= 12
-                            : Math.abs(dx) <= 16 && dy >= -40 && dy <= 4
-                        if (!inBox) continue
+                        if (Math.abs(dx) > 16 || dy < -40 || dy > 4) continue
                         const distSq = dx * dx + dy * dy
                         // Match Leaflet's exact painted stacking order (`latLngToLayerPoint().round().y + zIndexOffset`),
                         // breaking exact z-index ties by marker-pane DOM paint order.
                         const zScore =
                             map.latLngToLayerPoint(candidate.point).round().y + candidate.zOffset
                         const el = registry.current.get(candidate.key)?.getElement()
-                        if (hitsPaintedMarkerShape(candidate.marker.category, compact, dx, dy)) {
+                        if (hitsPaintedMarkerShape(dx, dy)) {
                             const higherPaint =
                                 !bestGlyph ||
                                 zScore > bestGlyph.zScore ||
@@ -315,25 +298,14 @@ export function MapPlaces({
                             if (higherPaint) {
                                 bestGlyph = { marker: candidate.marker, zScore, el, distSq }
                             }
-                        } else if (compact) {
-                            const closer =
-                                !bestPadded ||
-                                distSq < bestPadded.distSq ||
-                                (distSq === bestPadded.distSq &&
-                                    (zScore > bestPadded.zScore ||
-                                        (zScore === bestPadded.zScore &&
-                                            isPaintedAfter(el, bestPadded.el))))
-                            if (closer) {
-                                bestPadded = { marker: candidate.marker, distSq, zScore, el }
-                            }
                         }
                     }
-                    return bestGlyph?.marker ?? bestPadded?.marker ?? marker
+                    return bestGlyph?.marker ?? marker
                 }
                 upsert(
                     key,
                     { lat: marker.lat, lng: marker.lng },
-                    iconSet[marker.category],
+                    placeIcons[marker.category],
                     marker.title,
                     (event) => {
                         const target = resolvePointerClick(event)
@@ -341,8 +313,7 @@ export function MapPlaces({
                     },
                     zOffset,
                     markerLabels.get(marker.id) ?? marker.title,
-                    // Skip hundreds of overview dot tab stops at zoomed-out levels; keep city/street pins tabbable.
-                    !compact,
+                    tabbableUnselected,
                 )
             }
             if (selected)
