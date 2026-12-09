@@ -12,7 +12,7 @@
 
 **Across mountains and seas, together — a community-built accessibility map.**
 
-English | [简体中文](README.md) &nbsp;&nbsp; [**Open the map → lycoris-map.com**](https://lycoris-map.com) / [Mainland China mirror lycoris-map.cn](https://lycoris-map.cn)
+English | [简体中文](README.md) &nbsp;&nbsp; [**Open the map → lycoris-map.com**](https://lycoris-map.com)
 
 <p>
   <a href="https://lycoris-map.com">
