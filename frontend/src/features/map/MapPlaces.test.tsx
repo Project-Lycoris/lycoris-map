@@ -5,7 +5,7 @@ import type { Map as LeafletMap } from 'leaflet'
 import { syntheticPlace } from '@/features/dev/placeFixtures'
 import { MapSurface } from './MapSurface'
 import type { MapPlacesProps } from './MapPlaces'
-import { COMPACT_MARKER_MAX_ZOOM, compactPlaceIcons, placeIcons } from './placeIcons'
+import { placeIcons } from './placeIcons'
 import { mapView } from './viewport'
 import { viewportWindow } from './viewportWindow'
 afterEach(cleanup)
@@ -85,11 +85,7 @@ it.each(['baby_room', 'friendly_clinic'] as const)(
         for (let zoom = 19; zoom >= 0; zoom--) {
             act(() => f.map().setView(typed, zoom, { animate: false }))
             expect(view.container.querySelector('#map-place-133')).toBe(pin)
-            const expectedSrc =
-                zoom <= COMPACT_MARKER_MAX_ZOOM
-                    ? compactPlaceIcons[category].options.iconUrl
-                    : placeIcons[category].options.iconUrl
-            expect(pin.src).toBe(expectedSrc)
+            expect(pin.src).toBe(placeIcons[category].options.iconUrl)
             expect(pin.src).not.toBe(other.src)
             expect(Number(pin.style.zIndex)).toBeGreaterThan(Number(other.style.zIndex))
         }
@@ -98,7 +94,7 @@ it.each(['baby_room', 'friendly_clinic'] as const)(
         expect(Number(other.style.zIndex)).toBeGreaterThan(Number(pin.style.zIndex))
     },
 )
-it('transitions at literal zoom boundary 11 -> 10 -> 11 while managing overview tab stops and full selected pins', () => {
+it('keeps uniform teardrop pins at every zoom while gating overview tab stops at zoom 11', () => {
     const f = fixture()
     const toilet = syntheticPlace({
         id: 1,
@@ -110,12 +106,11 @@ it('transitions at literal zoom boundary 11 -> 10 -> 11 while managing overview 
     const selectedPin = view.container.querySelector<HTMLImageElement>('#map-place-1')!
     const otherPin = view.container.querySelector<HTMLImageElement>('#map-place-2')!
 
-    // Literal zoom 11: full pictogram pins, tabbable in keyboard order.
+    // Zoom 11: full teardrop pins, tabbable in keyboard order.
     act(() => f.map().setView(toilet, 11, { animate: false }))
     otherPin.focus()
     expect(document.activeElement).toBe(otherPin)
     expect(otherPin).toHaveClass('map-place-pin')
-    expect(otherPin).not.toHaveClass('map-place-dot')
     expect(otherPin.src).toBe(placeIcons.baby_room.options.iconUrl)
     expect(otherPin.tabIndex).toBe(0)
     expect(otherPin).toHaveAttribute('role', 'button')
@@ -123,34 +118,34 @@ it('transitions at literal zoom boundary 11 -> 10 -> 11 while managing overview 
     expect(selectedPin).toHaveClass('map-place-pin', 'is-selected')
     expect(selectedPin.tabIndex).toBe(0)
 
-    // Literal zoom 10: unselected switches to compact dot in place and drops out of tab order
-    // so overview zoom does not flood keyboard navigation, while selected stays full & focusable.
-    act(() => f.map().setView(toilet, 10, { animate: false }))
-    expect(view.container.querySelector('#map-place-2')).toBe(otherPin)
-    expect(otherPin).toHaveClass('map-place-dot')
-    expect(otherPin).not.toHaveClass('map-place-pin')
-    expect(otherPin.src).toBe(compactPlaceIcons.baby_room.options.iconUrl)
-    expect(otherPin.style.width).toBe('24px')
-    expect(otherPin.style.height).toBe('24px')
-    expect(otherPin.tabIndex).toBe(-1)
-    expect(otherPin).toHaveAttribute('role', 'button')
-    expect(otherPin).toHaveAttribute('aria-label', 'Nursing Suite, Nursing Rooms')
-    expect(selectedPin).toHaveClass('map-place-pin', 'is-selected')
-    expect(selectedPin.tabIndex).toBe(0)
+    // Zoom 10 (and macro zoom 5): pin style stays the exact same teardrop while unselected drops
+    // out of Tab order so overview zoom does not flood keyboard navigation.
+    for (const macroZoom of [10, 5]) {
+        act(() => f.map().setView(toilet, macroZoom, { animate: false }))
+        expect(view.container.querySelector('#map-place-2')).toBe(otherPin)
+        expect(otherPin).toHaveClass('map-place-pin')
+        expect(otherPin.src).toBe(placeIcons.baby_room.options.iconUrl)
+        expect(otherPin.style.width).toBe('32px')
+        expect(otherPin.style.height).toBe('44px')
+        expect(otherPin.tabIndex).toBe(-1)
+        expect(otherPin).toHaveAttribute('role', 'button')
+        expect(otherPin).toHaveAttribute('aria-label', 'Nursing Suite, Nursing Rooms')
+        expect(selectedPin).toHaveClass('map-place-pin', 'is-selected')
+        expect(selectedPin.tabIndex).toBe(0)
+    }
 
-    // Literal zoom 11 again: transitions cleanly back to full pin and restores tabIndex=0.
+    // Zoom 11 again: restores tabIndex=0 in place without recreating the DOM node.
     act(() => f.map().setView(toilet, 11, { animate: false }))
     expect(view.container.querySelector('#map-place-2')).toBe(otherPin)
     expect(otherPin).toHaveClass('map-place-pin')
     expect(otherPin.src).toBe(placeIcons.baby_room.options.iconUrl)
     expect(otherPin.tabIndex).toBe(0)
-    expect(otherPin).toHaveAttribute('role', 'button')
-    expect(otherPin).toHaveAttribute('aria-label', 'Nursing Suite, Nursing Rooms')
 
-    // Unselecting at zoom 10 also switches that marker to its compact dot.
+    // Unselecting at zoom 10 drops that pin out of Tab order while keeping the teardrop icon.
     act(() => f.map().setView(toilet, 10, { animate: false }))
     view.rerender(f.tree({ markers: [toilet, nursing] }))
-    expect(selectedPin).toHaveClass('map-place-dot')
+    expect(selectedPin).toHaveClass('map-place-pin')
+    expect(selectedPin.src).toBe(placeIcons.accessible_toilet.options.iconUrl)
     expect(selectedPin.tabIndex).toBe(-1)
 })
 
@@ -178,7 +173,7 @@ it('keeps rarer categories stacked above vertically offset accessible toilets at
     }
 })
 
-it('resolves compact dot clicks to the visible painted glyph when neighboring padded boxes overlap', () => {
+it('resolves teardrop pin clicks accurately through transparent corners while preserving screen-reader activation', () => {
     vi.useFakeTimers()
     try {
         const f = fixture(),
@@ -186,80 +181,33 @@ it('resolves compact dot clicks to the visible painted glyph when neighboring pa
         const base = { lat: 39.9042, lng: 116.4074 }
         const view = render(f.tree({ markers: [], onSelect: select }))
         const map = f.map()
-        act(() => map.setView(base, 10, { animate: false }))
+        act(() => map.setView(base, 11, { animate: false }))
         const basePx = map.latLngToContainerPoint(base)
-        const eastLatLng = map.containerPointToLatLng([basePx.x + 11, basePx.y])
         const nursing = syntheticPlace({
             id: 31,
             title: 'Nursing Room',
             category: 'baby_room',
             ...base,
         })
-        const toilet = syntheticPlace({
-            id: 32,
-            title: 'Toilet',
-            category: 'accessible_toilet',
-            lat: eastLatLng.lat,
-            lng: eastLatLng.lng,
-        })
-        view.rerender(f.tree({ markers: [nursing, toilet], onSelect: select }))
 
-        const nursingPin = view.container.querySelector<HTMLImageElement>('#map-place-31')!
-        // Clicking the visible center of the toilet (11px east of nursing) lands inside the
-        // higher-stacked nursing dot's 24x24 transparent padding; resolver must pick the toilet.
-        fireEvent.click(nursingPin, { clientX: basePx.x + 11, clientY: basePx.y, detail: 1 })
-        expect(select).toHaveBeenLastCalledWith(toilet, 'map-place-32')
-
-        // Advance past Leaflet's 200ms simulated double-tap window between distinct single taps.
-        vi.advanceTimersByTime(300)
-
-        // Clicking the visible center of the nursing dot opens the nursing room.
-        fireEvent.click(nursingPin, { clientX: basePx.x, clientY: basePx.y, detail: 1 })
-        expect(select).toHaveBeenLastCalledWith(nursing, 'map-place-31')
-
-        // Clicking empty outer corners of an isolated dot (1px inside each corner of the 24x24 target) still opens it.
-        view.rerender(f.tree({ markers: [nursing], onSelect: select }))
-        const isolatedPin = view.container.querySelector<HTMLImageElement>('#map-place-31')!
-        expect(map.getZoom()).toBe(10)
-        expect(isolatedPin).toHaveClass('map-place-dot')
-        for (const [dx, dy] of [
-            [-11, -11],
-            [-11, 11],
-            [11, -11],
-            [11, 11],
-        ] as const) {
-            vi.advanceTimersByTime(300)
-            select.mockClear()
-            fireEvent.click(isolatedPin, {
-                clientX: basePx.x + dx,
-                clientY: basePx.y + dy,
-                detail: 1,
-            })
-            expect(select).toHaveBeenCalledWith(nursing, 'map-place-31')
-        }
-
-        // Coincident compact dots: clicking top dot opens top dot, while screen-reader
-        // center-click directly on a focused lower dot keeps that lower dot instead of redirecting.
+        // Coincident teardrops: clicking top pin opens top pin, while screen-reader
+        // center-click directly on a focused lower pin keeps that lower pin instead of redirecting.
         const toiletA = syntheticPlace({ id: 41, title: 'Toilet A', ...base })
         const toiletB = syntheticPlace({ id: 42, title: 'Toilet B', ...base })
         view.rerender(f.tree({ markers: [toiletA, toiletB], onSelect: select }))
-        vi.advanceTimersByTime(300)
-        select.mockClear()
         const topToilet = view.container.querySelector<HTMLImageElement>('#map-place-42')!
-        fireEvent.click(topToilet, { clientX: basePx.x, clientY: basePx.y, detail: 1 })
+        fireEvent.click(topToilet, { clientX: basePx.x, clientY: basePx.y - 25, detail: 1 })
         expect(select).toHaveBeenCalledWith(toiletB, 'map-place-42')
 
         vi.advanceTimersByTime(300)
         select.mockClear()
         const lowerToilet = view.container.querySelector<HTMLImageElement>('#map-place-41')!
-        fireEvent.click(lowerToilet, { clientX: basePx.x, clientY: basePx.y, detail: 1 })
+        fireEvent.click(lowerToilet, { clientX: basePx.x, clientY: basePx.y - 25, detail: 1 })
         expect(select).toHaveBeenCalledWith(toiletA, 'map-place-41')
 
-        // At zoom 11, clicking a toilet's painted head through a higher-stacked nursing pin's transparent
-        // lower-right corner (9px east, 20px south) opens the toilet rather than the nursing room.
-        act(() => map.setView(base, 11, { animate: false }))
-        const z11BasePx = map.latLngToContainerPoint(base)
-        const seLatLng = map.containerPointToLatLng([z11BasePx.x + 9, z11BasePx.y + 20])
+        // Clicking a lower toilet's painted head through a higher-stacked nursing pin's transparent
+        // lower-right corner (9px east, 4px north of nursing anchor) opens the toilet instead.
+        const seLatLng = map.containerPointToLatLng([basePx.x + 9, basePx.y + 20])
         const southEastToilet = syntheticPlace({
             id: 43,
             title: 'SE Toilet',
@@ -270,13 +218,24 @@ it('resolves compact dot clicks to the visible painted glyph when neighboring pa
         view.rerender(f.tree({ markers: [nursing, southEastToilet], onSelect: select }))
         vi.advanceTimersByTime(300)
         select.mockClear()
-        const z11NursingPin = view.container.querySelector<HTMLImageElement>('#map-place-31')!
-        fireEvent.click(z11NursingPin, {
-            clientX: z11BasePx.x + 9,
-            clientY: z11BasePx.y - 4,
+        const nursingPin = view.container.querySelector<HTMLImageElement>('#map-place-31')!
+        fireEvent.click(nursingPin, {
+            clientX: basePx.x + 9,
+            clientY: basePx.y - 4,
             detail: 1,
         })
         expect(select).toHaveBeenCalledWith(southEastToilet, 'map-place-43')
+
+        // Clicking an isolated pin's outer corner still selects that pin.
+        view.rerender(f.tree({ markers: [nursing], onSelect: select }))
+        vi.advanceTimersByTime(300)
+        select.mockClear()
+        fireEvent.click(view.container.querySelector('#map-place-31')!, {
+            clientX: basePx.x + 14,
+            clientY: basePx.y - 2,
+            detail: 1,
+        })
+        expect(select).toHaveBeenCalledWith(nursing, 'map-place-31')
 
         view.unmount()
     } finally {

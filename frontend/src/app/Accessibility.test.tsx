@@ -13,12 +13,7 @@ import { PlaceGallery } from '@/features/places/PlaceGallery'
 import { ContributionForm, emptyContributionDraft } from '@/layouts/ContributionForm'
 import { UiLanguage } from '@/shared/i18n/ui'
 import { AccountField } from '@/features/auth/accountFields'
-import {
-    compactPlaceIcons,
-    placeIcons,
-    selectedPlaceIcons,
-    locationTargetIcon,
-} from '@/features/map/placeIcons'
+import { placeIcons, selectedPlaceIcons, locationTargetIcon } from '@/features/map/placeIcons'
 
 const clients: QueryClient[] = []
 
@@ -284,31 +279,7 @@ it('gives every pin category a distinct interior symbol and distinct target pin'
         placeIcons.accessible_toilet.options.iconUrl,
     )
     expect(selectedPlaceIcons.accessible_toilet.options.className).toContain('is-selected')
-
-    // Compact overview icons must also remain distinguishable by shape alone (WCAG 1.4.1).
-    const compactDecoded = {
-        accessible_toilet: decodeURIComponent(
-            compactPlaceIcons.accessible_toilet.options.iconUrl.replace(
-                /^data:image\/svg\+xml,/,
-                '',
-            ),
-        ),
-        baby_room: decodeURIComponent(
-            compactPlaceIcons.baby_room.options.iconUrl.replace(/^data:image\/svg\+xml,/, ''),
-        ),
-        friendly_clinic: decodeURIComponent(
-            compactPlaceIcons.friendly_clinic.options.iconUrl.replace(/^data:image\/svg\+xml,/, ''),
-        ),
-        self_definition: decodeURIComponent(
-            compactPlaceIcons.self_definition.options.iconUrl.replace(/^data:image\/svg\+xml,/, ''),
-        ),
-    }
-    expect(new Set(Object.values(compactDecoded).map(stripPaint)).size).toBe(4)
-    expect(compactDecoded.accessible_toilet).toContain('<circle ')
-    expect(compactDecoded.baby_room).toContain('<rect ')
-    expect(compactDecoded.friendly_clinic).toContain('M9.5 5.5h5v4h4v5h-4v4h-5v-4h-4v-5h4z')
-    expect(compactDecoded.self_definition).toContain('M12 5.4L18.6 12L12 18.6L5.4 12Z')
-    for (const icon of Object.values(compactPlaceIcons)) {
+    for (const icon of Object.values(placeIcons)) {
         const size = icon.options.iconSize as [number, number]
         expect(size[0]).toBeGreaterThanOrEqual(24)
         expect(size[1]).toBeGreaterThanOrEqual(24)

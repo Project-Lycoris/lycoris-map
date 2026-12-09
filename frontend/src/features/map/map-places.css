@@ -35,10 +35,6 @@
 .map-place-pin {
     border-radius: 6px;
 }
-.map-place-dot {
-    /* Keep the full 24x24px interactive box unclipped; the SVG draws the visible shape. */
-    border-radius: 0;
-}
 .map-place-pin.is-selected {
     filter: drop-shadow(0 4px 10px rgba(24, 14, 32, 0.5));
 }
