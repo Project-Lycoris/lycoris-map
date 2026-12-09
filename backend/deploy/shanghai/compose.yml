@@ -109,6 +109,8 @@ services:
     environment:
       # Shared with the API Worker's EDGE_SECRET; see ../cloudflare-api/README.md.
       LYCORIS_EDGE_SECRET: ${LYCORIS_EDGE_SECRET:?Set the API Worker shared secret}
+      # Optional shared secret sent by Tencent Cloud CDN on HTTPS origin pull.
+      LYCORIS_CDN_SECRET: ${LYCORIS_CDN_SECRET:-}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - /opt/lycoris/data/caddy:/data

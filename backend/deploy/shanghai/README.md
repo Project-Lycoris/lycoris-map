@@ -177,12 +177,13 @@ Tencent and Tianditu browser keys remain deployment inputs. Mainland media is
 served by Rust's authorized upload routes; `.com` retains its existing authorized
 R2 delivery cache.
 
-## Edge compression, Geo-IP routing, and future CDN prerequisites
+## Edge compression, Geo-IP routing, and Tencent Cloud CDN
 
 - **Compression**: Caddy owns `zstd` and `gzip` encoding at the TLS edge using a strict allowlist (static frontend assets plus public read-only `/api/markers/{public,viewport,nearby,search}`). Authenticated/private/admin routes and binary uploads stay uncompressed. Keep `gzip off;` in `nginx.conf` so Caddy can negotiate `zstd` for modern browsers.
 - **Geo-IP routing (`.cn` ↔ `.com`)**: `nginx.conf` includes `geo-cn.conf` (generated from official APNIC delegated stats via `python3 backend/deploy/shanghai/update-cn-cidrs.py`). Always commit `geo-cn.conf` alongside `compose.yml` and validate with `nginx -t` inside the web container before reloading. Refresh `geo-cn.conf` quarterly.
-- **Before putting Tencent Cloud CDN / EdgeOne in front of `lycoris-map.cn`**:
-  1. Configure the CDN to **never cache HTML (`/`, `/index.html`, SPA deep links)** and to **honor origin `Cache-Control`** (so `302` geo-redirects and `Set-Cookie` responses are never cached across visitors); cache only immutable `/assets/*`, icons, fonts, and static media.
-  2. Configure Caddy `trusted_proxies` restricted strictly to the CDN's official egress IP ranges and forward the CDN's verified client-IP header as `X-Real-IP` (otherwise Caddy's `{client_ip}` becomes the CDN node IP and overseas Geo-IP routing will stop firing or misfire).
+- **Tencent Cloud CDN (Mainland China acceleration for `lycoris-map.cn`)**:
+  - **DNSPod split-line routing**: `@` `默认` → `CNAME lycoris-map.cn.cdn.dnsv1.com` (Mainland China CDN traffic pack); `@` `境外` → `A 111.229.9.16` (keeps Cloudflare `lycoris-api-shanghai` Worker, Let's Encrypt ACME HTTP-01 renewal, and overseas browsers direct to Shanghai without spending Mainland CDN traffic).
+  - **Origin pull & anti-spoofing**: Configure CDN origin as `111.229.9.16` over **HTTPS** with origin Host and origin SNI set to `lycoris-map.cn`. Add two `Set` origin-pull headers: `X-Lycoris-CDN-Secret` (matching `LYCORIS_CDN_SECRET` in `/opt/lycoris/private/deploy.env`, >= 32 random chars) and `X-Lycoris-Client-IP: $client_ip`. Caddy strips these headers before proxying upstream and only trusts the forwarded client IP when the exact shared secret matches.
+  - **Safe cache policy**: Default `全部文件` → **不缓存** so HTML, `/api/*`, `/uploads/*`, `/tiles/osm/*`, `/admin`, `302` geo-redirects, and `Set-Cookie` responses are never cached across visitors. Cache only `/assets` (`遵循源站`, `public, max-age=31536000, immutable`) and the 9 explicit root static icon/manifest/boot files (`遵循源站`, `public, max-age=86400`, query strings preserved in cache key). Keep `用量封顶配置` enabled to cap unexpected burst traffic.
 
 [Official filing-link guidance](https://cloud.tencent.com/document/product/243/61412).

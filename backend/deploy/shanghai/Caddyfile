@@ -33,22 +33,102 @@ lycoris-map.cn {
 		expression `size("{$LYCORIS_EDGE_SECRET}") >= 32 && {http.request.header.X-Lycoris-Edge-Secret} == "{$LYCORIS_EDGE_SECRET}"`
 		remote_ip 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
 	}
+	# Defense in depth: if an API Worker request ever traverses Tencent Cloud CDN,
+	# require BOTH shared secrets so X-Lycoris-Media-Key and client IP rate limiting keep working.
+	@edge_via_cdn {
+		path /api /api/* /uploads /uploads/* /health /health/*
+		expression `size("{$LYCORIS_EDGE_SECRET}") >= 32 && {http.request.header.X-Lycoris-Edge-Secret} == "{$LYCORIS_EDGE_SECRET}" && size("{$LYCORIS_CDN_SECRET}") >= 32 && {http.request.header.X-Lycoris-CDN-Secret} == "{$LYCORIS_CDN_SECRET}"`
+		header_regexp edge_xff X-Forwarded-For ^\s*([0-9a-fA-F:.]+)
+	}
+	# Mainland China CDN (Tencent Cloud CDN) sends X-Lycoris-CDN-Secret (Set) and
+	# X-Lycoris-Client-IP = $client_ip (Set, overwriting any caller-supplied value).
+	# Require the exact 32+ char secret AND a syntactically valid IP before trusting
+	# forwarded client addresses for rate limiting or Geo-IP routing.
+	@cdn_backend_client_ip {
+		path /api /api/* /uploads /uploads/* /health /health/*
+		expression `size("{$LYCORIS_CDN_SECRET}") >= 32 && {http.request.header.X-Lycoris-CDN-Secret} == "{$LYCORIS_CDN_SECRET}"`
+		header_regexp cdn_ip X-Lycoris-Client-IP ^\s*([0-9a-fA-F:.]+)\s*$
+	}
+	@cdn_backend_xff {
+		path /api /api/* /uploads /uploads/* /health /health/*
+		expression `size("{$LYCORIS_CDN_SECRET}") >= 32 && {http.request.header.X-Lycoris-CDN-Secret} == "{$LYCORIS_CDN_SECRET}"`
+		header_regexp cdn_xff X-Forwarded-For ^\s*([0-9a-fA-F:.]+)
+	}
 	@backend path /api /api/* /uploads /uploads/* /health /health/*
+	@cdn_web_client_ip {
+		expression `size("{$LYCORIS_CDN_SECRET}") >= 32 && {http.request.header.X-Lycoris-CDN-Secret} == "{$LYCORIS_CDN_SECRET}"`
+		header_regexp cdn_web_ip X-Lycoris-Client-IP ^\s*([0-9a-fA-F:.]+)\s*$
+	}
+	@cdn_web_xff {
+		expression `size("{$LYCORIS_CDN_SECRET}") >= 32 && {http.request.header.X-Lycoris-CDN-Secret} == "{$LYCORIS_CDN_SECRET}"`
+		header_regexp cdn_web_xff X-Forwarded-For ^\s*([0-9a-fA-F:.]+)
+	}
 	handle @edge {
 		reverse_proxy 127.0.0.1:18081 {
 			header_up -X-Lycoris-Edge-Secret
+			header_up -X-Lycoris-CDN-Secret
+			header_up -X-Lycoris-Client-IP
 			header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
+		}
+	}
+	handle @edge_via_cdn {
+		reverse_proxy 127.0.0.1:18081 {
+			header_up -X-Lycoris-Edge-Secret
+			header_up -X-Lycoris-CDN-Secret
+			header_up -X-Lycoris-Client-IP
+			header_up X-Forwarded-For {re.edge_xff.1}
+		}
+	}
+	handle @cdn_backend_client_ip {
+		reverse_proxy 127.0.0.1:18081 {
+			header_up -X-Lycoris-Edge-Secret
+			header_up -X-Lycoris-CDN-Secret
+			header_up -X-Lycoris-Client-IP
+			header_up X-Forwarded-For {re.cdn_ip.1}
+			header_down -X-Lycoris-Media-Key
+		}
+	}
+	handle @cdn_backend_xff {
+		reverse_proxy 127.0.0.1:18081 {
+			header_up -X-Lycoris-Edge-Secret
+			header_up -X-Lycoris-CDN-Secret
+			header_up -X-Lycoris-Client-IP
+			header_up X-Forwarded-For {re.cdn_xff.1}
+			header_down -X-Lycoris-Media-Key
 		}
 	}
 	handle @backend {
 		reverse_proxy 127.0.0.1:18081 {
 			header_up -X-Lycoris-Edge-Secret
+			header_up -X-Lycoris-CDN-Secret
+			header_up -X-Lycoris-Client-IP
 			header_up X-Forwarded-For {client_ip}
 			header_down -X-Lycoris-Media-Key
 		}
 	}
+	handle @cdn_web_client_ip {
+		reverse_proxy 127.0.0.1:18080 {
+			header_up -X-Lycoris-Edge-Secret
+			header_up -X-Lycoris-CDN-Secret
+			header_up -X-Lycoris-Client-IP
+			header_up X-Real-IP {re.cdn_web_ip.1}
+			header_up X-Forwarded-For {re.cdn_web_ip.1}
+		}
+	}
+	handle @cdn_web_xff {
+		reverse_proxy 127.0.0.1:18080 {
+			header_up -X-Lycoris-Edge-Secret
+			header_up -X-Lycoris-CDN-Secret
+			header_up -X-Lycoris-Client-IP
+			header_up X-Real-IP {re.cdn_web_xff.1}
+			header_up X-Forwarded-For {re.cdn_web_xff.1}
+		}
+	}
 	handle {
 		reverse_proxy 127.0.0.1:18080 {
+			header_up -X-Lycoris-Edge-Secret
+			header_up -X-Lycoris-CDN-Secret
+			header_up -X-Lycoris-Client-IP
 			header_up X-Real-IP {client_ip}
 			header_up X-Forwarded-For {client_ip}
 		}
