@@ -299,3 +299,55 @@ it('falls back from v2 moderation endpoints to legacy v1 endpoints when backend 
         ],
     ])
 })
+
+it('parses admin analytics stats and passes the clamped day window', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+        json({
+            days: 30,
+            summary: {
+                totalMarkers: 120,
+                approvedMarkers: 98,
+                pendingMarkers: 5,
+                rejectedMarkers: 12,
+                deactivatedMarkers: 5,
+                pendingEdits: 2,
+                pendingImages: 1,
+                totalPending: 8,
+                totalUsers: 45,
+                activeUsers: 42,
+                todayViews: 310,
+                last7DaysViews: 1940,
+                last30DaysViews: 7820,
+            },
+            categoryBreakdown: [{ category: 'accessible_toilet', count: 60 }],
+            dailyTraffic: [
+                {
+                    date: '2026-12-09',
+                    mapViews: 200,
+                    placeViews: 60,
+                    searches: 30,
+                    nearbyQueries: 20,
+                    submissions: 4,
+                    total: 310,
+                },
+            ],
+            dailyActivity: [
+                {
+                    date: '2026-12-09',
+                    newMarkers: 4,
+                    approved: 3,
+                    rejected: 1,
+                },
+            ],
+        }),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    const stats = await api.readAdminStats(30, new AbortController().signal)
+    expect(stats.summary.todayViews).toBe(310)
+    expect(stats.summary.totalPending).toBe(8)
+    expect(stats.dailyTraffic[0]?.mapViews).toBe(200)
+    expect(fetcher).toHaveBeenCalledWith(
+        '/api/admin/stats?days=30',
+        expect.objectContaining({ credentials: 'include', cache: 'no-store' }),
+    )
+})

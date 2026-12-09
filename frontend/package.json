@@ -23,11 +23,13 @@
         "class-variance-authority": "0.7.1",
         "clsx": "2.1.1",
         "leaflet": "1.9.4",
+        "lucide-react": "^1.88.0",
         "radix-ui": "1.6.7",
         "react": "19.3.0",
         "react-dom": "19.3.0",
         "react-leaflet": "5.0.0",
         "react-router": "8.3.1",
+        "recharts": "^3.11.3",
         "supercluster": "9.1.0",
         "tailwind-merge": "3.7.0",
         "zod": "4.5.4"

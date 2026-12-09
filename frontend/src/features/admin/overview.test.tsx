@@ -1,0 +1,169 @@
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter, useLocation } from 'react-router'
+import { SessionProvider } from '@/features/auth/SessionProvider'
+import { AccountFlowProvider } from '@/features/auth/AccountFlow'
+import { LanguageProvider } from '@/shared/i18n'
+import * as sessionApi from '@/shared/api/session'
+import { ApiError } from '@/shared/api/ApiError'
+import type { User } from '@/shared/api/users'
+import * as api from './api'
+import AdminPage from './AdminPage'
+
+const adminUser: User = {
+    publicId: 'A',
+    username: 'nora-admin',
+    email: null,
+    nickname: 'Nora',
+    avatarUrl: null,
+    pronouns: null,
+    signature: null,
+}
+
+const sampleStats: api.AdminStats = {
+    days: 30,
+    summary: {
+        totalMarkers: 120,
+        approvedMarkers: 98,
+        pendingMarkers: 5,
+        rejectedMarkers: 12,
+        deactivatedMarkers: 5,
+        pendingEdits: 2,
+        pendingImages: 1,
+        totalPending: 8,
+        totalUsers: 45,
+        activeUsers: 42,
+        todayViews: 310,
+        last7DaysViews: 1940,
+        last30DaysViews: 7820,
+    },
+    categoryBreakdown: [
+        { category: 'accessible_toilet', count: 60 },
+        { category: 'baby_room', count: 38 },
+    ],
+    dailyTraffic: [
+        {
+            date: '2026-12-08',
+            mapViews: 140,
+            placeViews: 40,
+            searches: 22,
+            nearbyQueries: 18,
+            submissions: 2,
+            total: 220,
+        },
+        {
+            date: '2026-12-09',
+            mapViews: 200,
+            placeViews: 60,
+            searches: 30,
+            nearbyQueries: 20,
+            submissions: 4,
+            total: 310,
+        },
+    ],
+    dailyActivity: [
+        { date: '2026-12-08', newMarkers: 2, approved: 2, rejected: 0 },
+        { date: '2026-12-09', newMarkers: 4, approved: 3, rejected: 1 },
+    ],
+}
+
+let client: QueryClient
+
+function LocationProbe() {
+    const location = useLocation()
+    return (
+        <output data-testid="location">
+            {location.pathname}
+            {location.search}
+        </output>
+    )
+}
+
+function mount(path = '/admin/overview') {
+    client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+    return render(
+        <MemoryRouter initialEntries={[path]}>
+            <QueryClientProvider client={client}>
+                <LanguageProvider initialPreference="en">
+                    <SessionProvider>
+                        <AccountFlowProvider>
+                            <AdminPage />
+                            <LocationProbe />
+                        </AccountFlowProvider>
+                    </SessionProvider>
+                </LanguageProvider>
+            </QueryClientProvider>
+        </MemoryRouter>,
+    )
+}
+
+beforeEach(() => {
+    window.localStorage.clear()
+    vi.spyOn(sessionApi, 'fetchMe').mockResolvedValue(adminUser)
+    vi.spyOn(api, 'readUsers').mockResolvedValue({
+        page: 0,
+        size: 10,
+        totalPages: 0,
+        totalElements: 0,
+        items: [],
+    })
+    vi.spyOn(api, 'readAdminStats').mockResolvedValue(sampleStats)
+    vi.spyOn(api, 'searchMarkers').mockResolvedValue({
+        page: 0,
+        size: 20,
+        totalPages: 0,
+        totalElements: 0,
+        items: [],
+    })
+})
+
+afterEach(() => {
+    cleanup()
+    client?.clear()
+    vi.restoreAllMocks()
+    window.localStorage.clear()
+})
+
+it('renders shadcn-admin KPI cards, category distribution, and timeframe/chart controls on /admin/overview', async () => {
+    mount('/admin/overview')
+    await screen.findByText('310')
+    expect(screen.getByText('Today views')).toBeInTheDocument()
+    expect(screen.getByText('Pending review')).toBeInTheDocument()
+    expect(screen.getByText('Approved places')).toBeInTheDocument()
+    expect(screen.getByText('Active users')).toBeInTheDocument()
+    expect(screen.getByText('Accessible toilet')).toBeInTheDocument()
+    expect(screen.getByText('60 (61%)')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Last 7 days' }))
+    await waitFor(() => expect(api.readAdminStats).toHaveBeenCalledWith(7, expect.any(AbortSignal)))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Bar chart' }))
+    expect(screen.getByRole('button', { name: 'Bar chart' })).toBeInTheDocument()
+})
+
+it('shows a graceful server-update card when /api/admin/stats returns 404', async () => {
+    vi.mocked(api.readAdminStats).mockRejectedValue(new ApiError(404, 'Not Found'))
+    mount('/admin/overview')
+    await screen.findByText('Server update required')
+    expect(screen.getByText('Server update required for traffic analytics')).toBeInTheDocument()
+})
+
+it('supports Cmd+K command palette place search navigation and theme toggle persistence', async () => {
+    const { container } = mount('/admin/overview')
+    await screen.findByText('310')
+
+    const shell = container.querySelector('.shadcn-admin')
+    expect(shell).not.toHaveClass('dark')
+    fireEvent.click(screen.getByRole('button', { name: 'Toggle theme' }))
+    expect(shell).toHaveClass('dark')
+    expect(window.localStorage.getItem('lycoris.admin.theme')).toBe('dark')
+
+    fireEvent.keyDown(window, { key: 'k', metaKey: true })
+    const input = await screen.findByPlaceholderText('Search commands or places…')
+    fireEvent.change(input, { target: { value: 'Shanghai' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    await waitFor(() =>
+        expect(screen.getByTestId('location')).toHaveTextContent('/admin/all?q=Shanghai&lang=en'),
+    )
+})

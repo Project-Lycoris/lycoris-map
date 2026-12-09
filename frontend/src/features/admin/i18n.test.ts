@@ -6,11 +6,18 @@ import { submissionMessages } from '@/features/profile/MySubmissions'
 
 const root = process.cwd()
 const adminDir = path.join(root, 'src/features/admin')
+const shadcnDir = path.join(adminDir, 'shadcn')
 const files = [
     ...fs
         .readdirSync(adminDir)
         .filter((name) => name.endsWith('.tsx') && !name.endsWith('.test.tsx'))
         .map((name) => path.join(adminDir, name)),
+    ...(fs.existsSync(shadcnDir)
+        ? fs
+              .readdirSync(shadcnDir)
+              .filter((name) => name.endsWith('.tsx') && !name.endsWith('.test.tsx'))
+              .map((name) => path.join(shadcnDir, name))
+        : []),
     path.join(root, 'src/features/profile/MySubmissions.tsx'),
 ]
 

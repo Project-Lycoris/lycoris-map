@@ -385,6 +385,61 @@ export async function readModerationEvents(
         }),
     )
 }
+
+export const adminStatsSchema = z.object({
+    days: z.number().int().positive(),
+    summary: z.object({
+        totalMarkers: z.number().int().nonnegative(),
+        approvedMarkers: z.number().int().nonnegative(),
+        pendingMarkers: z.number().int().nonnegative(),
+        rejectedMarkers: z.number().int().nonnegative(),
+        deactivatedMarkers: z.number().int().nonnegative(),
+        pendingEdits: z.number().int().nonnegative(),
+        pendingImages: z.number().int().nonnegative(),
+        totalPending: z.number().int().nonnegative(),
+        totalUsers: z.number().int().nonnegative(),
+        activeUsers: z.number().int().nonnegative(),
+        todayViews: z.number().int().nonnegative(),
+        last7DaysViews: z.number().int().nonnegative(),
+        last30DaysViews: z.number().int().nonnegative(),
+    }),
+    categoryBreakdown: z.array(
+        z.object({
+            category: z.string(),
+            count: z.number().int().nonnegative(),
+        }),
+    ),
+    dailyTraffic: z.array(
+        z.object({
+            date: z.string(),
+            mapViews: z.number().int().nonnegative(),
+            placeViews: z.number().int().nonnegative(),
+            searches: z.number().int().nonnegative(),
+            nearbyQueries: z.number().int().nonnegative(),
+            submissions: z.number().int().nonnegative(),
+            total: z.number().int().nonnegative(),
+        }),
+    ),
+    dailyActivity: z.array(
+        z.object({
+            date: z.string(),
+            newMarkers: z.number().int().nonnegative(),
+            approved: z.number().int().nonnegative(),
+            rejected: z.number().int().nonnegative(),
+        }),
+    ),
+})
+export type AdminStats = z.infer<typeof adminStatsSchema>
+
+export async function readAdminStats(days: number, signal: AbortSignal) {
+    return adminStatsSchema.parse(
+        await request('/api/admin/stats', {
+            query: { days },
+            signal,
+            cache: 'no-store',
+        }),
+    )
+}
 /**
  * True while the backend has not shipped a new route yet. `/markers/search`
  * currently collides with `/markers/{id}` and answers 405 (method not allowed)

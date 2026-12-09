@@ -93,10 +93,22 @@ export function AllPlaces() {
         [params, setParams],
     )
 
+    const lastUrlQuery = useRef(params.get('q') ?? '')
+    useEffect(() => {
+        const externalQ = params.get('q') ?? ''
+        if (externalQ !== lastUrlQuery.current) {
+            lastUrlQuery.current = externalQ
+            setSearch(externalQ)
+        }
+    }, [params])
+
     useEffect(() => {
         const trimmed = search.trim()
         if ((params.get('q') ?? '') === trimmed) return
-        const timer = window.setTimeout(() => setParam({ q: trimmed, page: '' }), 300)
+        const timer = window.setTimeout(() => {
+            lastUrlQuery.current = trimmed
+            setParam({ q: trimmed, page: '' })
+        }, 300)
         return () => window.clearTimeout(timer)
     }, [search, params, setParam])
 
@@ -858,9 +870,7 @@ export function AllPlaceEditor({
                     <DesignButton onClick={close}>{ui.message('Cancel')}</DesignButton>
                 </div>
                 {baseConflicted && (
-                    <p role="alert">
-                        {ui.message('The item changed. Review the refreshed list.')}
-                    </p>
+                    <p role="alert">{ui.message('The item changed. Review the refreshed list.')}</p>
                 )}
                 {!baseConflicted && error && <p role="alert">{ui.message(error)}</p>}
             </form>
@@ -874,7 +884,9 @@ export function AllPlaceEditor({
                     <h4 id="edit-confirm-title">
                         {ui.message('Edit place content')} · {pending.title}
                     </h4>
-                    <p>{ui.message('This saves changes while keeping the current review status.')}</p>
+                    <p>
+                        {ui.message('This saves changes while keeping the current review status.')}
+                    </p>
                     <div className="admin-actions">
                         <DesignButton
                             disabled={saving || baseConflicted}
@@ -897,7 +909,10 @@ export function AllPlaceEditor({
                                             expectedVersion: baseVersion,
                                         })
                                         .catch((reason: unknown) => {
-                                            if (reason instanceof ApiError && reason.status === 409) {
+                                            if (
+                                                reason instanceof ApiError &&
+                                                reason.status === 409
+                                            ) {
                                                 onConflictSyncRef.current?.(baseVersion)
                                             }
                                             throw reason

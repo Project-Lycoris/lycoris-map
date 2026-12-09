@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
+use crate::analytics::{self, TrafficMetric};
 use crate::app::AppState;
 use crate::auth::{AdminUser, CurrentUser, Identity};
 use crate::error::{ApiError, ErrorShape};
@@ -277,6 +278,7 @@ async fn create(
         .await
     {
         Ok(row) => {
+            analytics::record_traffic(state.db.clone(), TrafficMetric::Submissions);
             let lang = response_language(&query, &headers);
             localize_one(&state, row, lang).await
         }
@@ -307,6 +309,7 @@ async fn update_marker(
         .await
     {
         Ok(row) => {
+            analytics::record_traffic(state.db.clone(), TrafficMetric::Submissions);
             let lang = response_language(&query, &headers);
             localize_one(&state, row, lang).await
         }

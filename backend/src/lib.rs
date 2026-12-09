@@ -7,6 +7,7 @@
 //! recovery. [`migrate`] verifies the schema at startup; migration and baseline
 //! adoption are explicit commands, never side effects of serving requests.
 
+pub mod analytics;
 pub mod app;
 pub mod auth;
 pub mod baseline;

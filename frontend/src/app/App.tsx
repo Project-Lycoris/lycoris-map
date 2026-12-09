@@ -20,8 +20,7 @@ function Application() {
         <AppProviders languageOverride={lang === 'en' || lang === 'zh' ? lang : undefined}>
             {location.pathname === '/admin' || location.pathname.startsWith('/admin/') ? (
                 <Suspense fallback={null}>
-                    <AdminPage />
-                    <SiteFilingFooter />
+                    <AdminPage footer={<SiteFilingFooter />} />
                 </Suspense>
             ) : DevelopmentPage && isDevelopmentPath ? (
                 <Suspense fallback={null}>
