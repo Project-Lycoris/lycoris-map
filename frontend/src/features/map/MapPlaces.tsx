@@ -7,7 +7,15 @@ import mobilePositionPin from '@/assets/figma/mobile-position.svg'
 import { mapView, type MapFocus, type MapPadding, type MapView } from './viewport'
 import type { LatLng } from './coords'
 import { useDeviceHeading } from './useDeviceHeading'
-import { locationTargetIcon, placeIcons, selectedPlaceIcons } from './placeIcons'
+import {
+    COMPACT_MARKER_MAX_ZOOM,
+    compactPlaceIcons,
+    hitsPaintedMarkerShape,
+    locationTargetIcon,
+    placeCategoryZIndex,
+    placeIcons,
+    selectedPlaceIcons,
+} from './placeIcons'
 import { categoryLabels } from '@/features/places/model'
 import { hoursStatusLabel, openingStatus, useOpeningClock } from '@/features/places/openingStatus'
 import { useUi } from '@/shared/i18n/ui'
@@ -170,7 +178,7 @@ export function MapPlaces({
                 point: LatLng,
                 icon: L.Icon | L.DivIcon,
                 title: string,
-                action: (() => void) | null,
+                action: ((event: L.LeafletMouseEvent) => void) | null,
                 zIndex: number,
                 ariaLabel: string = title,
             ) => {
@@ -204,6 +212,15 @@ export function MapPlaces({
                 if (action) item.on('click', action)
             }
             // Show every visible place pin individually without clustering/merging.
+            // Use compact category dots at overview zooms to keep dense cities legible.
+            const compact = view.zoom <= COMPACT_MARKER_MAX_ZOOM
+            const iconSet = compact ? compactPlaceIcons : placeIcons
+            const visiblePlaces: {
+                key: string
+                marker: Marker
+                point: L.LatLngExpression
+                zOffset: number
+            }[] = []
             for (const marker of markers) {
                 if (marker.id === selected?.id) continue
                 const visible = view.bounds.some(
@@ -214,16 +231,96 @@ export function MapPlaces({
                         marker.lng <= box.maxLng,
                 )
                 if (!visible) continue
+                const key = `place-${marker.id}`
+                const zOffset = placeCategoryZIndex[marker.category]
+                visiblePlaces.push({
+                    key,
+                    marker,
+                    point: worldPoint({ lat: marker.lat, lng: marker.lng }),
+                    zOffset,
+                })
+                const resolvePointerClick = (event: L.LeafletMouseEvent): Marker => {
+                    const orig = event.originalEvent
+                    const hasPointerCoords =
+                        orig instanceof MouseEvent &&
+                        (orig.clientX !== 0 || orig.clientY !== 0 || orig.detail > 0)
+                    if (!hasPointerCoords) return marker
+                    // Leaflet sets `event.containerPoint` to the marker's own anchor for marker
+                    // clicks, so compute the true pointer coordinates from `originalEvent`.
+                    const click = map.mouseEventToContainerPoint(orig)
+                    let bestGlyph: {
+                        marker: Marker
+                        zScore: number
+                        el: HTMLElement | undefined
+                        distSq: number
+                    } | null = null
+                    let bestPadded: {
+                        marker: Marker
+                        distSq: number
+                        zScore: number
+                        el: HTMLElement | undefined
+                    } | null = null
+                    const isPaintedAfter = (
+                        candidateEl: HTMLElement | undefined,
+                        currentEl: HTMLElement | undefined,
+                    ) =>
+                        Boolean(
+                            candidateEl &&
+                            currentEl &&
+                            (currentEl.compareDocumentPosition(candidateEl) &
+                                Node.DOCUMENT_POSITION_FOLLOWING) !==
+                                0,
+                        )
+                    for (const candidate of visiblePlaces) {
+                        const pos = map.latLngToContainerPoint(candidate.point)
+                        const dx = click.x - pos.x
+                        const dy = click.y - pos.y
+                        const inBox = compact
+                            ? Math.abs(dx) <= 12 && Math.abs(dy) <= 12
+                            : Math.abs(dx) <= 15 && dy >= -39 && dy <= 3
+                        if (!inBox) continue
+                        const distSq = dx * dx + dy * dy
+                        // Match Leaflet's exact painted stacking order (`latLngToLayerPoint().round().y + zIndexOffset`),
+                        // breaking exact z-index ties by marker-pane DOM paint order.
+                        const zScore =
+                            map.latLngToLayerPoint(candidate.point).round().y + candidate.zOffset
+                        const el = registry.current.get(candidate.key)?.getElement()
+                        if (hitsPaintedMarkerShape(candidate.marker.category, compact, dx, dy)) {
+                            const higherPaint =
+                                !bestGlyph ||
+                                zScore > bestGlyph.zScore ||
+                                (zScore === bestGlyph.zScore &&
+                                    (isPaintedAfter(el, bestGlyph.el) ||
+                                        (!isPaintedAfter(bestGlyph.el, el) &&
+                                            distSq < bestGlyph.distSq)))
+                            if (higherPaint) {
+                                bestGlyph = { marker: candidate.marker, zScore, el, distSq }
+                            }
+                        } else if (compact) {
+                            const closer =
+                                !bestPadded ||
+                                distSq < bestPadded.distSq ||
+                                (distSq === bestPadded.distSq &&
+                                    (zScore > bestPadded.zScore ||
+                                        (zScore === bestPadded.zScore &&
+                                            isPaintedAfter(el, bestPadded.el))))
+                            if (closer) {
+                                bestPadded = { marker: candidate.marker, distSq, zScore, el }
+                            }
+                        }
+                    }
+                    return bestGlyph?.marker ?? bestPadded?.marker ?? marker
+                }
                 upsert(
-                    `place-${marker.id}`,
+                    key,
                     { lat: marker.lat, lng: marker.lng },
-                    placeIcons[marker.category],
+                    iconSet[marker.category],
                     marker.title,
-                    () => onSelect?.(marker, `map-place-${marker.id}`),
-                    // Legacy duplicates can share a coordinate but disagree
-                    // on category. Keep an explicitly classified place above
-                    // an "other" pin without changing either record's color.
-                    marker.category === 'self_definition' ? 0 : 10,
+                    (event) => {
+                        const target = resolvePointerClick(event)
+                        onSelect?.(target, `map-place-${target.id}`)
+                    },
+                    zOffset,
                     markerLabels.get(marker.id) ?? marker.title,
                 )
             }

@@ -13,7 +13,12 @@ import { PlaceGallery } from '@/features/places/PlaceGallery'
 import { ContributionForm, emptyContributionDraft } from '@/layouts/ContributionForm'
 import { UiLanguage } from '@/shared/i18n/ui'
 import { AccountField } from '@/features/auth/accountFields'
-import { placeIcons, selectedPlaceIcons, locationTargetIcon } from '@/features/map/placeIcons'
+import {
+    compactPlaceIcons,
+    placeIcons,
+    selectedPlaceIcons,
+    locationTargetIcon,
+} from '@/features/map/placeIcons'
 
 const clients: QueryClient[] = []
 
@@ -262,18 +267,53 @@ it('Open now filter excludes confirmed-closed places and labels unknown/schedule
 })
 
 it('gives every pin category a distinct interior symbol and distinct target pin', () => {
-    const urls = new Set([
-        placeIcons.accessible_toilet.options.iconUrl,
-        placeIcons.baby_room.options.iconUrl,
-        placeIcons.friendly_clinic.options.iconUrl,
-        placeIcons.self_definition.options.iconUrl,
-        locationTargetIcon.options.iconUrl,
+    const stripPaint = (iconUrl: string) =>
+        decodeURIComponent(iconUrl.replace(/^data:image\/svg\+xml,/, ''))
+            .replace(/fill="[^"]*"/g, 'fill="X"')
+            .replace(/stroke="[^"]*"/g, 'stroke="X"')
+
+    const pinGeometries = new Set([
+        stripPaint(placeIcons.accessible_toilet.options.iconUrl),
+        stripPaint(placeIcons.baby_room.options.iconUrl),
+        stripPaint(placeIcons.friendly_clinic.options.iconUrl),
+        stripPaint(placeIcons.self_definition.options.iconUrl),
+        stripPaint(locationTargetIcon.options.iconUrl),
     ])
-    expect(urls.size).toBe(5)
+    expect(pinGeometries.size).toBe(5)
     expect(selectedPlaceIcons.accessible_toilet.options.iconUrl).not.toBe(
         placeIcons.accessible_toilet.options.iconUrl,
     )
     expect(selectedPlaceIcons.accessible_toilet.options.className).toContain('is-selected')
+
+    // Compact overview icons must also remain distinguishable by shape alone (WCAG 1.4.1).
+    const compactDecoded = {
+        accessible_toilet: decodeURIComponent(
+            compactPlaceIcons.accessible_toilet.options.iconUrl.replace(
+                /^data:image\/svg\+xml,/,
+                '',
+            ),
+        ),
+        baby_room: decodeURIComponent(
+            compactPlaceIcons.baby_room.options.iconUrl.replace(/^data:image\/svg\+xml,/, ''),
+        ),
+        friendly_clinic: decodeURIComponent(
+            compactPlaceIcons.friendly_clinic.options.iconUrl.replace(/^data:image\/svg\+xml,/, ''),
+        ),
+        self_definition: decodeURIComponent(
+            compactPlaceIcons.self_definition.options.iconUrl.replace(/^data:image\/svg\+xml,/, ''),
+        ),
+    }
+    expect(new Set(Object.values(compactDecoded).map(stripPaint)).size).toBe(4)
+    expect(compactDecoded.accessible_toilet).toContain('<circle ')
+    expect(compactDecoded.baby_room).toContain('<rect ')
+    expect(compactDecoded.friendly_clinic).toContain('<circle ')
+    expect(compactDecoded.friendly_clinic).toContain('<rect ')
+    expect(compactDecoded.self_definition).toContain('<path ')
+    for (const icon of Object.values(compactPlaceIcons)) {
+        const size = icon.options.iconSize as [number, number]
+        expect(size[0]).toBeGreaterThanOrEqual(24)
+        expect(size[1]).toBeGreaterThanOrEqual(24)
+    }
 })
 
 it('shows single-category badge, updated date, and descriptive photo alt text', async () => {
