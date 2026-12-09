@@ -37,6 +37,8 @@ class NativeMapState {
     internal var tencentCoordinates by mutableStateOf<TencentCoordinates?>(null)
     var camera by mutableStateOf(MapCamera())
         internal set
+    var visibleBounds by mutableStateOf<MapBounds?>(null)
+        internal set
     var ready by mutableStateOf(false)
         internal set
     internal var styleRevision by mutableIntStateOf(0)
@@ -155,7 +157,9 @@ fun MapViewHost(
                     val point = camera.target ?: return@addOnCameraIdleListener
                     state.camera = MapCamera(point.latitude, point.longitude, camera.zoom, camera.bearing, camera.tilt)
                     val bounds = map.projection.visibleRegion.latLngBounds
-                    idle(state.camera, MapBounds(bounds.latitudeSouth, bounds.latitudeNorth, bounds.longitudeWest, bounds.longitudeEast))
+                    val visible = MapBounds(bounds.latitudeSouth, bounds.latitudeNorth, bounds.longitudeWest, bounds.longitudeEast)
+                    state.visibleBounds = visible
+                    idle(state.camera, visible)
                 }
                 map.addOnMapClickListener { point ->
                     if (alive[0] && state.map === map && state.googleMap == null && state.tencentMap == null) clicked(point.latitude, point.longitude)

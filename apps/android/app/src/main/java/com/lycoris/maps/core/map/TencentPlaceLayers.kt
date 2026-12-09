@@ -31,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlin.math.roundToInt
 import com.tencent.tencentmap.mapsdk.maps.model.Marker as TencentMarker
 
@@ -43,6 +44,7 @@ fun TencentPlaceLayers(
     location: DeviceLocation? = null,
     headingState: StateFlow<HeadingState>? = null,
     onPickCoordinate: ((Double, Double) -> Unit)? = null,
+    selectedPlaceId: Long? = null,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current.density
@@ -51,6 +53,7 @@ fun TencentPlaceLayers(
     val map = state.tencentMap
     val ready = state.ready
     val coordinates = state.tencentCoordinates
+    val visibleBounds = state.visibleBounds
     val bitmaps by produceState<PlaceBitmaps?>(null, context, density) {
         value = try {
             PlaceBitmaps.load(context)
@@ -74,12 +77,20 @@ fun TencentPlaceLayers(
         onDispose { renderer?.dispose() }
     }
     LaunchedEffect(renderer, ready, bitmaps) {
-        withContext(Dispatchers.Main.immediate) { if (ready) renderer?.attach(bitmaps) }
+        withContext(Dispatchers.Main.immediate) { if (ready) renderer?.updateArtwork(bitmaps) }
     }
-    LaunchedEffect(renderer, ready, places) {
+    LaunchedEffect(renderer, ready, places, bitmaps, visibleBounds, selectedPlaceId) {
         if (renderer != null && ready) {
-            val symbols = withContext(Dispatchers.Default) { PlaceSymbols.from(places) }
-            withContext(Dispatchers.Main.immediate) { renderer.updatePlaces(symbols) }
+            val cameraSnapshot = state.camera
+            val symbols = withContext(Dispatchers.Default) {
+                selectNativeMarkerSymbols(
+                    symbols = PlaceSymbols.from(places),
+                    visibleBounds = visibleBounds,
+                    camera = cameraSnapshot,
+                    priorityPlaceId = selectedPlaceId,
+                )
+            }
+            withContext(Dispatchers.Main.immediate) { renderer.syncPlaces(symbols, bitmaps) }
         }
     }
     LaunchedEffect(renderer, ready, location) {
@@ -97,8 +108,8 @@ fun TencentPlaceLayers(
             return@LaunchedEffect
         }
         headingState.collect { sample ->
-            val degrees = displayHeadingDegrees(sample)
-            withContext(Dispatchers.Main.immediate) { renderer.updateHeading(degrees) }
+            val display = displayHeading(sample)
+            withContext(Dispatchers.Main.immediate) { renderer.updateHeading(display) }
         }
     }
     LaunchedEffect(renderer, ready, state.camera.bearing) {
@@ -125,14 +136,17 @@ private class TencentPlaceRenderer(
     private var artwork: PlaceBitmaps? = null
     private var renderedArtwork: PlaceBitmaps? = null
     private var symbols = emptyMap<String, PlaceSymbol>()
-    private var renderedSymbols = emptyMap<String, PlaceSymbol>()
+    private val renderedSymbols = LinkedHashMap<String, PlaceSymbol>()
     private val markers = LinkedHashMap<String, TencentMarker>()
     private val descriptors = LinkedHashMap<String, BitmapDescriptor>()
     private var accuracy: Circle? = null
     private var dot: TencentMarker? = null
     private var cone: TencentMarker? = null
+    private var renderedConeKey: String? = null
     private var location: DeviceLocation? = null
-    private var heading: Double? = null
+    private var heading: HeadingDisplay? = null
+    private var lastTiedHitIds: List<Long> = emptyList()
+    private var lastTiedHitIndex: Int = -1
     private val active: Boolean get() = !disposed && state.ready && state.tencentMap === map && state.map == null && state.googleMap == null
 
     fun listen() {
@@ -141,60 +155,65 @@ private class TencentPlaceRenderer(
         map.setOnMarkerClickListener { marker ->
             if (!active) return@setOnMarkerClickListener true
             if (coordinates.fromMap(marker.position)?.let { onPick(it.latitude, it.longitude) } == true) return@setOnMarkerClickListener true
-            val symbol = symbols[marker.tag as? String] ?: return@setOnMarkerClickListener true
-            onSelect(symbol.id)
+            val tapped = symbols[marker.tag as? String] ?: return@setOnMarkerClickListener true
+            val projection = runCatching { map.projection }.getOrNull()
+            val tappedScreen = projection?.let { runCatching { it.toScreenLocation(marker.position) }.getOrNull() }
+            val selection = selectCoincidentSymbol(
+                tapped = tapped,
+                symbols = symbols.values,
+                lastTiedIds = lastTiedHitIds,
+                lastTiedIndex = lastTiedHitIndex,
+                tieTolerancePx = 2f * density,
+                screenDistanceSq = { candidate ->
+                    if (projection == null || tappedScreen == null) null
+                    else runCatching {
+                        val pt = projection.toScreenLocation(coordinates.toMap(candidate.latitude, candidate.longitude))
+                        val dx = (pt.x - tappedScreen.x).toFloat()
+                        val dy = (pt.y - tappedScreen.y).toFloat()
+                        dx * dx + dy * dy
+                    }.getOrNull()
+                },
+            )
+            lastTiedHitIds = selection.tiedIds
+            lastTiedHitIndex = selection.tiedIndex
+            onSelect(selection.id)
             // Disable Tencent's default camera shift, info window and external map toolbar.
             true
         }
     }
 
-    fun attach(bitmaps: PlaceBitmaps?) {
+    fun updateArtwork(bitmaps: PlaceBitmaps?) {
         if (!active) return
         if (artwork !== bitmaps) {
             artwork = bitmaps
             descriptors.clear()
+            renderedConeKey = null
         }
-        drawPlaces()
         drawLocation()
         drawHeading()
     }
 
-    fun updatePlaces(value: List<PlaceSymbol>) {
-        if (disposed) return
-        symbols = value.associateBy { it.key }
-        drawPlaces()
-    }
-
-    fun updateLocation(value: DeviceLocation?) {
-        if (disposed) return
-        location = value
-        drawLocation()
-        drawHeading()
-    }
-
-    fun updateHeading(value: Double?) {
-        if (disposed) return
-        if (heading == value) return
-        heading = value
-        drawHeading()
-    }
-
-    fun onBearingChanged() {
-        if (disposed || location == null || heading == null) return
-        drawHeading()
-    }
-
-    private fun drawPlaces() {
+    suspend fun syncPlaces(value: List<PlaceSymbol>, bitmaps: PlaceBitmaps?) {
         if (!active) return
-        val obsolete = markers.keys.filter { it !in symbols }
-        obsolete.forEach { key ->
-            markers.remove(key)?.remove()
-        }
+        if (artwork !== bitmaps) updateArtwork(bitmaps)
+        val target = value.associateBy { it.key }
+        symbols = target
         val artworkChanged = artwork !== renderedArtwork
-        symbols.forEach { (key, symbol) ->
+        var ops = 0
+
+        val obsolete = markers.keys.filter { it !in target }
+        for (key in obsolete) {
+            if (!active) return
+            markers.remove(key)?.remove()
+            renderedSymbols.remove(key)
+            if (++ops % NATIVE_MARKER_BATCH_SIZE == 0) yield()
+        }
+
+        for ((key, symbol) in target) {
+            if (!active) return
             val existing = markers[key]
             val previous = renderedSymbols[key]
-            if (existing != null && !artworkChanged && previous == symbol) return@forEach
+            if (existing != null && !artworkChanged && previous == symbol) continue
             val isPin = artwork != null
             val imageKey = if (isPin) "pin:${symbol.category}" else "fallback:${symbol.category}"
             val icon = descriptors.getOrPut(imageKey) {
@@ -218,9 +237,29 @@ private class TencentPlaceRenderer(
                     existing.setAnchor(0.5f, anchorY)
                 }
             }
+            renderedSymbols[key] = symbol
+            if (++ops % NATIVE_MARKER_BATCH_SIZE == 0) yield()
         }
-        renderedSymbols = symbols
         renderedArtwork = artwork
+    }
+
+    fun updateLocation(value: DeviceLocation?) {
+        if (disposed) return
+        location = value
+        drawLocation()
+        drawHeading()
+    }
+
+    fun updateHeading(value: HeadingDisplay?) {
+        if (disposed) return
+        if (heading == value) return
+        heading = value
+        drawHeading()
+    }
+
+    fun onBearingChanged() {
+        if (disposed || location == null || heading == null) return
+        drawHeading()
     }
 
     private fun drawLocation() {
@@ -230,6 +269,7 @@ private class TencentPlaceRenderer(
             accuracy?.remove(); accuracy = null
             dot?.remove(); dot = null
             cone?.remove(); cone = null
+            renderedConeKey = null
             return
         }
         val point = coordinates.toMap(fix.latitude, fix.longitude)
@@ -255,20 +295,30 @@ private class TencentPlaceRenderer(
     private fun drawHeading() {
         if (!active) return
         val fix = location
-        val degrees = heading
-        val bitmap = artwork?.heading
-        if (fix == null || degrees == null || bitmap == null) {
+        val display = heading
+        val bitmap = if (display?.lowAccuracy == true) artwork?.headingLowAccuracy else artwork?.heading
+        if (fix == null || display == null || bitmap == null) {
             cone?.isVisible = false
             return
         }
-        val icon = descriptors.getOrPut("location-heading") { BitmapDescriptorFactory.fromBitmap(bitmap) }
+        val coneKey = if (display.lowAccuracy) "location-heading-low" else "location-heading"
+        val icon = descriptors.getOrPut(coneKey) { BitmapDescriptorFactory.fromBitmap(bitmap) }
         val point = coordinates.toMap(fix.latitude, fix.longitude)
-        val rotation = ((degrees - state.camera.bearing - HEADING_ARTWORK_BEARING) % 360.0 + 360.0).toFloat() % 360f
+        val rotation = ((display.degrees - state.camera.bearing - HEADING_ARTWORK_BEARING) % 360.0 + 360.0).toFloat() % 360f
         if (cone == null) {
             cone = map.addMarker(MarkerOptions(point).icon(icon).anchor(0.5f, 0.5f)
                 .flat(false).rotation(rotation).zIndex(20f))
+            renderedConeKey = coneKey
         } else {
-            cone?.apply { position = point; this.rotation = rotation; isVisible = true; setIcon(icon) }
+            cone?.apply {
+                position = point
+                this.rotation = rotation
+                isVisible = true
+                if (renderedConeKey != coneKey) {
+                    setIcon(icon)
+                    renderedConeKey = coneKey
+                }
+            }
         }
     }
 
@@ -301,8 +351,9 @@ private class TencentPlaceRenderer(
         markers.clear()
         descriptors.clear()
         symbols = emptyMap()
-        renderedSymbols = emptyMap()
+        renderedSymbols.clear()
         renderedArtwork = null
+        renderedConeKey = null
         accuracy = null; dot = null; cone = null
     }
 }

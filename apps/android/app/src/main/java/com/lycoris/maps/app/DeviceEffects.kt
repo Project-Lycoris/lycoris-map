@@ -219,15 +219,14 @@ fun rememberDeviceActions(
     LaunchedEffect(lifecycle, locationController, headingController) {
         withContext(Dispatchers.Main.immediate) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                // Start heading sensing immediately on entering the foreground and keep feeding
-                // permitted location fixes into true-north declination correction.
+                // Gate heading sensing on an active permitted location fix so sensors save battery
+                // and any OEM motion prompt never collides with the location permission dialog.
                 collectLocatedHeading(
                     locations = locationController.state,
                     nowNanos = android.os.SystemClock::elapsedRealtimeNanos,
                     updateLocation = headingController::updateLocation,
                     startHeading = headingController::start,
                     stopHeading = headingController::stop,
-                    retryHeadingIfInactive = headingController::retryIfInactive,
                 )
             }
         }

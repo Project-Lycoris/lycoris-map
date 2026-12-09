@@ -2,8 +2,12 @@ package com.lycoris.maps.core.map
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RadialGradient
 import android.graphics.RectF
+import android.graphics.Shader
 import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Composable
@@ -124,8 +128,8 @@ fun PlaceLayers(
             return@LaunchedEffect
         }
         headingState.collect { sample ->
-            val degrees = displayHeadingDegrees(sample)
-            withContext(Dispatchers.Main.immediate) { renderer.updateHeading(degrees) }
+            val display = displayHeading(sample)
+            withContext(Dispatchers.Main.immediate) { renderer.updateHeading(display) }
         }
     }
 }
@@ -139,6 +143,7 @@ private const val ACCURACY_LAYER = "lycoris-location-accuracy"
 private const val HEADING_LAYER = "lycoris-location-heading"
 private const val DOT_LAYER = "lycoris-location-dot"
 private const val HEADING_IMAGE = "lycoris-heading-artwork"
+private const val HEADING_LOW_ACCURACY_IMAGE = "lycoris-heading-artwork-low"
 /** Figma's exported half-cone has this fixed artwork bearing; its source bytes remain untouched. */
 internal const val HEADING_ARTWORK_BEARING = 163.11334
 private val EMPTY_FEATURES: FeatureCollection = FeatureCollection.fromFeatures(emptyList())
@@ -157,9 +162,10 @@ private class PlaceRenderer(
     private var symbolsByKey = emptyMap<String, PlaceSymbol>()
     private var features = EMPTY_FEATURES
     private var location: DeviceLocation? = null
-    private var heading: Double? = null
+    private var heading: HeadingDisplay? = null
     private var lastRenderedHeadingVisible: Boolean? = null
     private var lastRenderedHeadingRotate: Float? = null
+    private var lastRenderedHeadingLowAccuracy: Boolean? = null
     private var lastTiedHitIds: List<Long> = emptyList()
     private var lastTiedHitIndex: Int = -1
     private val imageNames = LinkedHashSet<String>()
@@ -204,6 +210,7 @@ private class PlaceRenderer(
             imageNames.clear()
             lastRenderedHeadingVisible = null
             lastRenderedHeadingRotate = null
+            lastRenderedHeadingLowAccuracy = null
             // A temporarily suspended composition can return to the same style. Remove only our
             // reserved resources before reattaching, rather than adding duplicate native sources.
             OWN_LAYERS.forEach { if (next.getLayer(it) != null) next.removeLayer(it) }
@@ -234,6 +241,7 @@ private class PlaceRenderer(
         withStyle { active ->
             bitmaps?.pins?.forEach { (category, bitmap) -> addImage(active, pinImage(category), bitmap) }
             bitmaps?.heading?.let { addImage(active, HEADING_IMAGE, it) }
+            bitmaps?.headingLowAccuracy?.let { addImage(active, HEADING_LOW_ACCURACY_IMAGE, it) }
             active.getLayer(FALLBACK_LAYER)?.setProperties(visibility(if (bitmaps == null) Property.VISIBLE else Property.NONE))
             active.getLayer(PIN_LAYER)?.setProperties(visibility(if (bitmaps == null) Property.NONE else Property.VISIBLE))
         }
@@ -264,9 +272,9 @@ private class PlaceRenderer(
         drawHeading()
     }
 
-    fun updateHeading(degrees: Double?) {
+    fun updateHeading(display: HeadingDisplay?) {
         if (disposed) return
-        heading = degrees
+        heading = display
         drawHeading()
     }
 
@@ -289,15 +297,22 @@ private class PlaceRenderer(
     }
 
     private fun drawHeading() = withStyle { active ->
-        val degrees = heading
-        val visible = location != null && degrees != null && artwork?.heading != null
-        val rotate = if (visible) ((degrees ?: 0.0) - HEADING_ARTWORK_BEARING).toFloat() else null
-        if (lastRenderedHeadingVisible == visible && lastRenderedHeadingRotate == rotate) return@withStyle
+        val display = heading
+        val lowAccuracy = display?.lowAccuracy == true
+        val hasImage = if (lowAccuracy) artwork?.headingLowAccuracy != null else artwork?.heading != null
+        val visible = location != null && display != null && hasImage
+        val rotate = if (visible) (display.degrees - HEADING_ARTWORK_BEARING).toFloat() else null
+        if (lastRenderedHeadingVisible == visible &&
+            lastRenderedHeadingRotate == rotate &&
+            lastRenderedHeadingLowAccuracy == lowAccuracy
+        ) return@withStyle
         lastRenderedHeadingVisible = visible
         lastRenderedHeadingRotate = rotate
+        lastRenderedHeadingLowAccuracy = lowAccuracy
         if (visible) {
             active.getLayer(HEADING_LAYER)?.setProperties(
                 visibility(Property.VISIBLE),
+                iconImage(if (lowAccuracy) HEADING_LOW_ACCURACY_IMAGE else HEADING_IMAGE),
                 iconRotate(rotate!!),
             )
         } else {
@@ -332,7 +347,11 @@ private class PlaceRenderer(
     }
 }
 
-internal class PlaceBitmaps(val pins: Map<PlaceCategory, Bitmap>, val heading: Bitmap?) {
+internal class PlaceBitmaps(
+    val pins: Map<PlaceCategory, Bitmap>,
+    val heading: Bitmap?,
+    val headingLowAccuracy: Bitmap? = null,
+) {
     companion object {
         suspend fun load(context: Context): PlaceBitmaps {
             val density = context.resources.displayMetrics.density
@@ -353,9 +372,39 @@ internal class PlaceBitmaps(val pins: Map<PlaceCategory, Bitmap>, val heading: B
                 }
                 // The SVG's last 2 rows are transparent; crop that padding so its (43,43) dot rotates around the coordinate.
                 val centered = cone?.let { Bitmap.createBitmap(it, 0, 0, it.width, min(it.width, it.height)).apply { this.density = dpi } }
-                PlaceBitmaps(pins, centered)
+                val lowAccuracyCone = centered?.let { drawLowAccuracyHeadingBitmap(it.width, dpi) }
+                PlaceBitmaps(pins, centered, lowAccuracyCone)
             }
         }
+    }
+}
+
+/**
+ * Wider (230° vs 180°) and noticeably dimmer heading sector aligned to [HEADING_ARTWORK_BEARING]
+ * so low-accuracy compass readings visually signal wide angular uncertainty instead of looking exact.
+ */
+private fun drawLowAccuracyHeadingBitmap(sizePx: Int, dpi: Int): Bitmap {
+    val side = sizePx.coerceAtLeast(1)
+    return Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888).apply {
+        this.density = dpi
+        val canvas = Canvas(this)
+        val center = side / 2f
+        val radius = center
+        val sweepDegrees = 230f
+        // Canvas angle 0° points East (+X), whereas compass bearing 0° points North (-Y).
+        val centerCanvasDegrees = (HEADING_ARTWORK_BEARING - 90.0).toFloat()
+        val startAngle = centerCanvasDegrees - sweepDegrees / 2f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                center,
+                center,
+                radius,
+                intArrayOf(0x66579DFF, 0x2E57C4FF, 0x0057C4FF),
+                floatArrayOf(0f, 0.65f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawArc(RectF(0f, 0f, side.toFloat(), side.toFloat()), startAngle, sweepDegrees, true, paint)
     }
 }
 

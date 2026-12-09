@@ -104,7 +104,7 @@ internal fun firstVoiceResult(results: List<String>?): String? =
 internal object HeadingSamplePolicy {
     const val STALE_NANOS = 2_000_000_000L
     const val MAX_FUTURE_SKEW_NANOS = 500_000_000L
-    const val MAX_ESTIMATED_ERROR_RADIANS = Math.PI / 2.0
+    const val MAX_ESTIMATED_ERROR_RADIANS = Math.PI / 4.0 // 45°
 
     fun canUse(
         accuracy: HeadingAccuracy,

@@ -209,15 +209,18 @@ fun LycorisRoot(model: HomeViewModel) {
                 },
                 onCancelPicking = model::cancelPicking,
                 mapLayers = {
+                    val selectedPlaceId = detail.place?.id?.takeIf { page == SecondaryPage.DETAIL }
                     if (renderSource == MapSource.GOOGLE) GooglePlaceLayers(
                         map, renderedPlaces,
                         { if (!picking) model.detail(it) }, devices.location.fix, devices.headingState,
                         onPickCoordinate = if (picking) model::pickLocation else null,
+                        selectedPlaceId = selectedPlaceId,
                     )
                     else if (renderSource == MapSource.TENCENT && preferences.initialized) TencentPlaceLayers(
                         map, renderedPlaces,
                         { if (!picking) model.detail(it) }, devices.location.fix, devices.headingState,
                         onPickCoordinate = if (picking) model::pickLocation else null,
+                        selectedPlaceId = selectedPlaceId,
                     )
                     else PlaceLayers(
                         map, renderedPlaces, { if (!picking) model.detail(it) },

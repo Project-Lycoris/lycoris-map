@@ -119,6 +119,7 @@ fun GoogleMapViewHost(
                 bounds.southwest.latitude, bounds.northeast.latitude,
                 bounds.southwest.longitude, bounds.northeast.longitude,
             )
+            state.visibleBounds = queryBounds
             idle(state.camera, queryBounds)
         }
         fun syncLifecycle() {
