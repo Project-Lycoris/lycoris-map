@@ -295,7 +295,13 @@ fun HomeScreen(
                 ) {
                     MapTool("layers", lycorisString(R.string.tool_map_source, chinese), onMapSource, tintMonochrome = true)
                     MapTool("nearby", lycorisString(R.string.tool_nearby, chinese), { onNearby(null) })
-                    MapTool("contribute", lycorisString(R.string.tool_contribute, chinese), onContribute, small = true)
+                    MapTool(
+                        "contribute",
+                        lycorisString(R.string.tool_contribute, chinese),
+                        onContribute,
+                        small = true,
+                        iconTint = MaterialTheme.colorScheme.primary,
+                    )
                 }
             }
 
@@ -383,7 +389,13 @@ fun HomeScreen(
                             NavigationRailItem(
                                 selected = section == item,
                                 onClick = { focus.clearFocus(); onSection(item) },
-                                icon = { FigmaIcon(icon, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurface) },
+                                icon = {
+                                    FigmaIcon(
+                                        icon,
+                                        Modifier.size(24.dp),
+                                        tint = if (section == item) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                },
                                 label = { Text(label) },
                             )
                         }
@@ -479,9 +491,17 @@ fun HomeScreen(
                                             ),
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            FigmaIcon(icon, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.onSurface)
+                                            FigmaIcon(
+                                                icon,
+                                                Modifier.size(28.dp),
+                                                tint = if (section == item) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
                                         }
-                                        Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(
+                                            label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (section == item) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
                                 }
                             }
@@ -668,6 +688,7 @@ private fun MapTool(
     small: Boolean = false,
     large: Boolean = false,
     tintMonochrome: Boolean = false,
+    iconTint: Color? = null,
 ) {
     val visual = if (large) 58.dp else if (small) 36.dp else 40.dp
     Box(
@@ -680,7 +701,7 @@ private fun MapTool(
                 FigmaIcon(
                     icon,
                     Modifier.size(if (large) 26.dp else if (small) 20.dp else 24.dp),
-                    tint = if (tintMonochrome) MaterialTheme.colorScheme.onSurface else null,
+                    tint = iconTint ?: if (tintMonochrome) MaterialTheme.colorScheme.onSurface else null,
                 )
             }
         }

@@ -11,9 +11,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.createFontFamilyResolver
 import androidx.test.platform.app.InstrumentationRegistry
 import coil3.ImageLoader
+import coil3.annotation.ExperimentalCoilApi
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.allowHardware
+import coil3.size.Precision
 import coil3.svg.SvgDecoder
 import coil3.toBitmap
 import com.lycoris.maps.R
@@ -92,6 +94,7 @@ class BundledTypographyTest {
         }
     }
 
+    @OptIn(ExperimentalCoilApi::class)
     @Test fun allFigmaIconsDecodeFromTheApkWithVisiblePixels() = runBlocking {
         val names = listOf("accessible_toilet", "baby_room", "bookmark", "contribute", "explore",
             "friendly_clinic", "layers", "locate", "location_heading", "nearby", "place_pin", "search", "settings")
@@ -100,9 +103,12 @@ class BundledTypographyTest {
             for (name in names) {
                 val result = loader.execute(ImageRequest.Builder(context)
                     .data("file:///android_asset/figma/$name.svg")
-                    .decoderFactory(SvgDecoder.Factory()).size(64, 64).allowHardware(false).build())
+                    .decoderFactory(SvgDecoder.Factory(density = SvgDecoder.PLATFORM_DENSITY))
+                    .size(112, 112).precision(Precision.EXACT).allowHardware(false).build())
                 assertTrue("Bundled $name must decode: $result", result is SuccessResult)
                 val bitmap = (result as SuccessResult).image.toBitmap()
+                assertTrue("Bundled $name must rasterize at high density, got ${bitmap.width}x${bitmap.height}",
+                    maxOf(bitmap.width, bitmap.height) == 112)
                 val pixels = IntArray(bitmap.width * bitmap.height)
                 bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
                 assertTrue("Bundled $name must not be blank", pixels.any { it ushr 24 != 0 })

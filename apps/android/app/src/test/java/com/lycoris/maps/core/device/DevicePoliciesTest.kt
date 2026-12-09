@@ -67,17 +67,23 @@ class DevicePoliciesTest {
         assertEquals(90.0, smoother.update(90.0, 5_000_000_000L)!!, 1e-9)
     }
 
-    @Test fun `unreliable low accuracy stale and future headings never render`() {
+    @Test fun `indoor low accuracy and minor sensor skew work while unreliable stale and huge future headings reject`() {
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.UNRELIABLE, 1L, 1L))
-        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.LOW, 1L, 1L))
+        assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.LOW, 1L, 1L))
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 0L, 1L))
-        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 2L, 1L))
+        assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 100_000_001L, 1L))
+        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 600_000_002L, 1L))
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 3_000_000_000L))
         assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, Float.NaN))
-        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 1f))
+        assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 1f))
+        assertFalse(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 2f))
         assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.MEDIUM, 1L, 1L, -1f))
         assertTrue(HeadingSamplePolicy.canUse(HeadingAccuracy.HIGH, 1L, 1L, 0.1f))
         assertNull(HeadingState(HeadingStatus.CALIBRATING, magneticDegrees = 10.0).degrees)
+        assertEquals(HeadingAccuracy.LOW, rotationVectorAccuracy(0, null))
+        assertEquals(HeadingAccuracy.LOW, rotationVectorAccuracy(0, -1f))
+        assertEquals(HeadingAccuracy.HIGH, rotationVectorAccuracy(0, 0.2f))
+        assertEquals(HeadingAccuracy.UNRELIABLE, rotationVectorAccuracy(0, 2.5f))
     }
 
     @Test fun `screen top projection preserves compass quadrants and rejects vertical ambiguity`() {
@@ -87,5 +93,47 @@ class DevicePoliciesTest {
         assertEquals(270.0, HeadingSamplePolicy.projectedBearing(-1f, 0f)!!, 1e-9)
         assertNull(HeadingSamplePolicy.projectedBearing(0.001f, 0.001f))
         assertNull(HeadingSamplePolicy.projectedBearing(Float.NaN, 1f))
+    }
+
+    @Test fun `upright pitch sweep through vertical never flips heading 180 degrees`() {
+        // Rotate a north-facing phone around its +X (East) axis from 0° (flat) through 90° (vertical)
+        // to 115° (tilted slightly forward) and back to 0°: bearing must remain 0° (North) throughout.
+        val selector = HeadingAxisSelector()
+        val sweep = listOf(0, 15, 30, 45, 60, 75, 85, 89, 90, 91, 95, 96, 105, 115, 96, 90, 60, 35, 25, 0)
+        for (pitchDeg in sweep) {
+            val rad = Math.toRadians(pitchDeg.toDouble())
+            val c = kotlin.math.cos(rad).toFloat()
+            val s = kotlin.math.sin(rad).toFloat()
+            // Rotation matrix mapping device (X=East, Y=top, Z=out-of-screen) to world (East, North, Up):
+            // X_dev -> (1, 0, 0), Y_dev -> (0, cos(p), sin(p)), Z_dev -> (0, -sin(p), cos(p))
+            val matrix = floatArrayOf(
+                1f, 0f, 0f,
+                0f, c, -s,
+                0f, s, c,
+            )
+            val bearing = selector.selectBearing(matrix)
+            assertNotNull("Expected valid bearing at pitch=$pitchDeg", bearing)
+            val delta = kotlin.math.abs(HeadingMath.shortestDelta(0.0, bearing!!))
+            assertTrue("Bearing flipped at pitch=$pitchDeg: got $bearing (delta=$delta)", delta < 0.01)
+        }
+    }
+
+    @Test fun `heading publish policy suppresses stationary timestamp churn while publishing real changes`() {
+        val base = HeadingState(
+            status = HeadingStatus.READY,
+            magneticDegrees = 42.0,
+            trueDegrees = 40.0,
+            accuracy = HeadingAccuracy.MEDIUM,
+            source = HeadingSource.ROTATION_VECTOR,
+            elapsedRealtimeNanos = 1_000_000_000L,
+        )
+        // Stationary phone: identical or <1° jitter with advancing timestamp MUST NOT republish!
+        assertFalse(HeadingPublishPolicy.shouldPublish(base, base.copy(elapsedRealtimeNanos = 1_020_000_000L)))
+        assertFalse(HeadingPublishPolicy.shouldPublish(base, base.copy(trueDegrees = 40.4, elapsedRealtimeNanos = 1_040_000_000L)))
+        // Real >=1° rotation, status/accuracy change, or true-north update MUST publish.
+        assertTrue(HeadingPublishPolicy.shouldPublish(base, base.copy(trueDegrees = 41.2, elapsedRealtimeNanos = 1_060_000_000L)))
+        assertTrue(HeadingPublishPolicy.shouldPublish(base, base.copy(status = HeadingStatus.CALIBRATING)))
+        assertTrue(HeadingPublishPolicy.shouldPublish(base, base.copy(accuracy = HeadingAccuracy.HIGH)))
+        assertTrue(HeadingPublishPolicy.shouldPublish(base, base.copy(trueDegrees = null)))
     }
 }

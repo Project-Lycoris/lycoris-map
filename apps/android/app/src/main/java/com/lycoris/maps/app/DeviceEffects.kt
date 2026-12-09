@@ -51,11 +51,12 @@ import com.lycoris.maps.R
 import com.lycoris.maps.core.designsystem.localizedFor
 import com.lycoris.maps.core.designsystem.lycorisString
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 
 data class DeviceActions(
     val location: LocationState,
-    val heading: HeadingState,
+    val headingState: StateFlow<HeadingState>,
     val voice: VoiceState,
     val onLocate: () -> Unit,
     val onVoice: () -> Unit,
@@ -84,7 +85,6 @@ fun rememberDeviceActions(
     val headingController = remember(context) { HeadingController(context.applicationContext) }
     val voiceController = remember(context) { VoiceController(context.applicationContext) }
     val location by locationController.state.collectAsStateWithLifecycle()
-    val heading by headingController.state.collectAsStateWithLifecycle()
     val voice by voiceController.state.collectAsStateWithLifecycle()
     val currentLanguage by rememberUpdatedState(language)
     val message by rememberUpdatedState(onMessage)
@@ -132,6 +132,7 @@ fun rememberDeviceActions(
     }
 
     DisposableEffect(lifecycle, locationController, headingController, voiceController, view) {
+        var pausedWhileStarted = false
         fun updateRotation() { headingController.setDisplayRotation(view.display?.rotation ?: Surface.ROTATION_0) }
         fun sync() {
             val started = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
@@ -140,13 +141,19 @@ fun rememberDeviceActions(
             if (started) {
                 updateRotation()
                 locationController.start()
+                if (resumed && pausedWhileStarted) {
+                    pausedWhileStarted = false
+                    headingController.retryIfInactive()
+                }
             } else {
+                pausedWhileStarted = false
                 locationController.stop()
                 headingController.stop()
             }
             voiceController.setForeground(resumed)
         }
         val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) pausedWhileStarted = true
             if (event == Lifecycle.Event.ON_STOP && !microphoneRequestInFlight) voiceRequested = false
             sync()
         }
@@ -212,15 +219,15 @@ fun rememberDeviceActions(
     LaunchedEffect(lifecycle, locationController, headingController) {
         withContext(Dispatchers.Main.immediate) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                // Observe location continuously: granting permission or receiving the first fix
-                // must enable direction without another Activity start. Fix expiry also emits a
-                // new location state, which stops sensors when there is no dot to attach it to.
+                // Start heading sensing immediately on entering the foreground and keep feeding
+                // permitted location fixes into true-north declination correction.
                 collectLocatedHeading(
                     locations = locationController.state,
                     nowNanos = android.os.SystemClock::elapsedRealtimeNanos,
                     updateLocation = headingController::updateLocation,
                     startHeading = headingController::start,
                     stopHeading = headingController::stop,
+                    retryHeadingIfInactive = headingController::retryIfInactive,
                 )
             }
         }
@@ -298,7 +305,7 @@ fun rememberDeviceActions(
         )
     }
 
-    return DeviceActions(location, heading, voice,
+    return DeviceActions(location, headingController.state, voice,
         onLocate = locate@{
             if (locationRequestInFlight || microphoneRequestInFlight || localNetworkRequestInFlight || settings != null) return@locate
             locateRequested = true

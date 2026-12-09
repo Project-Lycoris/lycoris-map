@@ -2,11 +2,8 @@ package com.lycoris.maps.core.map
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
 import android.graphics.RectF
-import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Composable
@@ -19,7 +16,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import com.lycoris.maps.core.designsystem.LycorisNativeFonts
 import com.lycoris.maps.core.device.DeviceLocation
 import com.lycoris.maps.core.device.HeadingState
 import com.lycoris.maps.core.model.Marker
@@ -35,6 +31,7 @@ import coil3.toBitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
@@ -65,17 +62,15 @@ fun PlaceLayers(
     places: List<Marker>,
     onSelect: (Long) -> Unit,
     location: DeviceLocation? = null,
-    heading: HeadingState? = null,
+    headingState: StateFlow<HeadingState>? = null,
     pickingLocation: Boolean = false,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current.density
-    val clusterTypeface = remember(context) { LycorisNativeFonts.medium(context) }
     val selected by rememberUpdatedState(onSelect)
     val map = state.map
     val ready = state.ready
     val styleRevision = state.styleRevision
-    val band = PlaceClustering.zoomBand(state.camera.zoom)
     val bitmaps by produceState<PlaceBitmaps?>(null, context, density) {
         value = try {
             PlaceBitmaps.load(context)
@@ -87,8 +82,8 @@ fun PlaceLayers(
             null
         }
     }
-    val renderer = remember(map, density, clusterTypeface) {
-        map?.let { PlaceRenderer(state, it, density, clusterTypeface) { id -> selected(id) } }
+    val renderer = remember(map, density) {
+        map?.let { PlaceRenderer(state, it, density) { id -> selected(id) } }
     }
     SideEffect { renderer?.pickingLocation = pickingLocation }
 
@@ -101,11 +96,11 @@ fun PlaceLayers(
             if (ready) renderer?.attach(bitmaps) else renderer?.invalidateStyle()
         }
     }
-    LaunchedEffect(renderer, ready, places, band) {
+    LaunchedEffect(renderer, ready, places) {
         if (renderer != null && ready) {
             val (symbols, features) = withContext(Dispatchers.Default) {
-                val clustered = PlaceClustering.cluster(places, band.toDouble())
-                clustered to placeFeatures(clustered)
+                val pins = PlaceSymbols.from(places)
+                pins to placeFeatures(pins)
             }
             // Compose's test dispatcher may resume this effect on a worker after Default.
             // MapLibre sources and style operations require the Android main thread explicitly.
@@ -123,14 +118,14 @@ fun PlaceLayers(
             withContext(Dispatchers.Main.immediate) { renderer?.updateLocation(null) }
         }
     }
-    LaunchedEffect(renderer, ready, heading) {
-        val now = SystemClock.elapsedRealtimeNanos()
-        val degrees = reliableHeadingDegrees(heading, now)
-        withContext(Dispatchers.Main.immediate) { renderer?.updateHeading(degrees) }
-        if (degrees != null) {
-            val remaining = ((heading!!.elapsedRealtimeNanos!! + 2_000_000_000L - now) / 1_000_000L + 1).coerceAtLeast(1)
-            delay(remaining)
+    LaunchedEffect(renderer, ready, headingState) {
+        if (renderer == null || !ready || headingState == null) {
             withContext(Dispatchers.Main.immediate) { renderer?.updateHeading(null) }
+            return@LaunchedEffect
+        }
+        headingState.collect { sample ->
+            val degrees = displayHeadingDegrees(sample)
+            withContext(Dispatchers.Main.immediate) { renderer.updateHeading(degrees) }
         }
     }
 }
@@ -140,7 +135,6 @@ private const val PLACE_SOURCE = "lycoris-places"
 private const val LOCATION_SOURCE = "lycoris-device-location"
 private const val PIN_LAYER = "lycoris-place-pins"
 private const val FALLBACK_LAYER = "lycoris-place-fallback"
-private const val CLUSTER_LAYER = "lycoris-place-clusters"
 private const val ACCURACY_LAYER = "lycoris-location-accuracy"
 private const val HEADING_LAYER = "lycoris-location-heading"
 private const val DOT_LAYER = "lycoris-location-dot"
@@ -148,24 +142,26 @@ private const val HEADING_IMAGE = "lycoris-heading-artwork"
 /** Figma's exported half-cone has this fixed artwork bearing; its source bytes remain untouched. */
 internal const val HEADING_ARTWORK_BEARING = 163.11334
 private val EMPTY_FEATURES: FeatureCollection = FeatureCollection.fromFeatures(emptyList())
-private val OWN_LAYERS = listOf(DOT_LAYER, HEADING_LAYER, CLUSTER_LAYER, PIN_LAYER, FALLBACK_LAYER, ACCURACY_LAYER)
+private val OWN_LAYERS = listOf(DOT_LAYER, HEADING_LAYER, PIN_LAYER, FALLBACK_LAYER, ACCURACY_LAYER)
 
 private class PlaceRenderer(
     private val state: NativeMapState,
     private val map: MapLibreMap,
     private val density: Float,
-    private val clusterTypeface: Typeface,
     private val onSelect: (Long) -> Unit,
 ) {
     private var disposed = false
     var pickingLocation = false
     private var style: Style? = null
     private var artwork: PlaceBitmaps? = null
-    private var symbols = emptyList<PlaceSymbol>()
     private var symbolsByKey = emptyMap<String, PlaceSymbol>()
     private var features = EMPTY_FEATURES
     private var location: DeviceLocation? = null
     private var heading: Double? = null
+    private var lastRenderedHeadingVisible: Boolean? = null
+    private var lastRenderedHeadingRotate: Float? = null
+    private var lastTiedHitIds: List<Long> = emptyList()
+    private var lastTiedHitIndex: Int = -1
     private val imageNames = LinkedHashSet<String>()
 
     private val click = MapLibreMap.OnMapClickListener { point ->
@@ -174,25 +170,26 @@ private class PlaceRenderer(
         val reach = 24f * density
         val found = try {
             map.queryRenderedFeatures(RectF(pixel.x - reach, pixel.y - reach, pixel.x + reach, pixel.y + reach),
-                PIN_LAYER, CLUSTER_LAYER, FALLBACK_LAYER)
+                PIN_LAYER, FALLBACK_LAYER)
         } catch (_: IllegalStateException) {
             return@OnMapClickListener false
         }
-        val selected = found.asSequence()
+        val hits = found.asSequence()
             .filter { it.hasProperty("symbolKey") }
             .mapNotNull { symbolsByKey[it.getStringProperty("symbolKey")] }
             .distinctBy { it.key }
-            .minWithOrNull(compareBy<PlaceSymbol> {
-                val center = map.projection.toScreenLocation(LatLng(it.latitude, it.longitude))
-                val dy = center.y - pixel.y - if (it.clustered) 0f else 25.5f * density
+            .map { symbol ->
+                val center = map.projection.toScreenLocation(LatLng(symbol.latitude, symbol.longitude))
+                val dy = center.y - pixel.y - 25.5f * density
                 val dx = center.x - pixel.x
-                dx * dx + dy * dy
-            }.thenBy { it.memberIds.first() }) ?: return@OnMapClickListener false
-        if (selected.clustered) {
-            state.moveTo(selected.latitude, selected.longitude, min(map.cameraPosition.zoom + 2.0, 20.0))
-        } else {
-            onSelect(selected.memberIds.single())
-        }
+                PlaceHit(symbol.id, dx * dx + dy * dy)
+            }
+            .toList()
+        val selection = selectPlaceHit(hits, lastTiedHitIds, lastTiedHitIndex, tieTolerancePx = 2f * density)
+            ?: return@OnMapClickListener false
+        lastTiedHitIds = selection.tiedIds
+        lastTiedHitIndex = selection.tiedIndex
+        onSelect(selection.id)
         true
     }
 
@@ -205,6 +202,8 @@ private class PlaceRenderer(
         if (style !== next) {
             style = next
             imageNames.clear()
+            lastRenderedHeadingVisible = null
+            lastRenderedHeadingRotate = null
             // A temporarily suspended composition can return to the same style. Remove only our
             // reserved resources before reattaching, rather than adding duplicate native sources.
             OWN_LAYERS.forEach { if (next.getLayer(it) != null) next.removeLayer(it) }
@@ -221,9 +220,6 @@ private class PlaceRenderer(
             next.addLayer(SymbolLayer(PIN_LAYER, PLACE_SOURCE).withFilter(eq(get("kind"), literal("pin")))
                 .withProperties(iconImage(get("image")), iconAnchor(Property.ICON_ANCHOR_BOTTOM),
                     iconOffset(arrayOf(0f, 4f)), iconAllowOverlap(true), iconIgnorePlacement(true),
-                    iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_VIEWPORT), iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_VIEWPORT)))
-            next.addLayer(SymbolLayer(CLUSTER_LAYER, PLACE_SOURCE).withFilter(eq(get("kind"), literal("cluster")))
-                .withProperties(iconImage(get("image")), iconAllowOverlap(true), iconIgnorePlacement(true),
                     iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_VIEWPORT), iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_VIEWPORT)))
             next.addLayer(SymbolLayer(HEADING_LAYER, LOCATION_SOURCE).withProperties(
                 iconImage(HEADING_IMAGE), iconAllowOverlap(true), iconIgnorePlacement(true),
@@ -250,11 +246,12 @@ private class PlaceRenderer(
         // The old style is already being destroyed by MapLibre; never call its detached native sources.
         style = null
         imageNames.clear()
+        lastRenderedHeadingVisible = null
+        lastRenderedHeadingRotate = null
     }
 
     fun updatePlaces(value: List<PlaceSymbol>, renderedFeatures: FeatureCollection) {
         if (disposed) return
-        symbols = value
         symbolsByKey = value.associateBy { it.key }
         features = renderedFeatures
         drawPlaces()
@@ -274,22 +271,7 @@ private class PlaceRenderer(
     }
 
     private fun drawPlaces() = withStyle { active ->
-        val requiredImages = HashSet<String>()
-        symbols.forEach { symbol ->
-            if (symbol.clustered) {
-                val key = symbol.imageKey()
-                requiredImages.add(key)
-                if (key !in imageNames) addImage(active, key, clusterBitmap(symbol.count, symbol.category, density, clusterTypeface))
-            }
-        }
         active.getSourceAs<GeoJsonSource>(PLACE_SOURCE)?.setGeoJson(features)
-        // Bound sprite growth during long zoom sessions; keep one recently unused generation to avoid flashing.
-        if (imageNames.size > requiredImages.size + PlaceCategory.entries.size + 65) {
-            imageNames.filter { it.startsWith("lycoris-cluster-") && it !in requiredImages }.forEach {
-                active.removeImage(it)
-                imageNames.remove(it)
-            }
-        }
     }
 
     private fun drawLocation() = withStyle { active ->
@@ -309,10 +291,18 @@ private class PlaceRenderer(
     private fun drawHeading() = withStyle { active ->
         val degrees = heading
         val visible = location != null && degrees != null && artwork?.heading != null
-        active.getLayer(HEADING_LAYER)?.setProperties(
-            visibility(if (visible) Property.VISIBLE else Property.NONE),
-            iconRotate(((degrees ?: 0.0) - HEADING_ARTWORK_BEARING).toFloat()),
-        )
+        val rotate = if (visible) ((degrees ?: 0.0) - HEADING_ARTWORK_BEARING).toFloat() else null
+        if (lastRenderedHeadingVisible == visible && lastRenderedHeadingRotate == rotate) return@withStyle
+        lastRenderedHeadingVisible = visible
+        lastRenderedHeadingRotate = rotate
+        if (visible) {
+            active.getLayer(HEADING_LAYER)?.setProperties(
+                visibility(Property.VISIBLE),
+                iconRotate(rotate!!),
+            )
+        } else {
+            active.getLayer(HEADING_LAYER)?.setProperties(visibility(Property.NONE))
+        }
     }
 
     private inline fun withStyle(action: (Style) -> Unit) {
@@ -336,7 +326,6 @@ private class PlaceRenderer(
         }
         disposed = true
         style = null
-        symbols = emptyList()
         symbolsByKey = emptyMap()
         features = EMPTY_FEATURES
         imageNames.clear()
@@ -389,15 +378,14 @@ private fun tintPin(original: Bitmap, tint: Int): Bitmap {
 }
 
 private fun pinImage(category: PlaceCategory) = "lycoris-pin-${category.wireValue}"
-private fun PlaceSymbol.imageKey() = if (clustered) "lycoris-cluster-${category?.wireValue ?: "mixed"}-$count" else pinImage(category!!)
 private fun placeFeatures(symbols: List<PlaceSymbol>): FeatureCollection = FeatureCollection.fromFeatures(symbols.map { symbol ->
     Feature.fromGeometry(Point.fromLngLat(symbol.longitude, symbol.latitude), null, symbol.key).apply {
         addStringProperty("symbolKey", symbol.key)
-        addStringProperty("kind", if (symbol.clustered) "cluster" else "pin")
-        addStringProperty("image", symbol.imageKey())
+        addStringProperty("kind", "pin")
+        addStringProperty("image", pinImage(symbol.category))
         addStringProperty("color", colorHex(symbol.category))
         // IDs intentionally stay strings across GeoJSON/native JSON; Long precision is preserved.
-        if (!symbol.clustered) addStringProperty("placeId", symbol.memberIds.single().toString())
+        addStringProperty("placeId", symbol.id.toString())
     }
 })
 internal fun categoryColor(category: PlaceCategory?): Int = when (category) {
@@ -408,24 +396,3 @@ internal fun categoryColor(category: PlaceCategory?): Int = when (category) {
     null -> 0xFF625B71.toInt()
 }
 private fun colorHex(category: PlaceCategory?) = "#%06X".format(categoryColor(category) and 0xFFFFFF)
-
-/** Packaged-font count on a native circle stays independent of ROM fonts and network glyph servers. */
-internal fun clusterBitmap(count: Int, category: PlaceCategory?, density: Float, typeface: Typeface): Bitmap {
-    val side = (48 * density).roundToInt()
-    val bitmap = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888).apply { this.density = (160 * density).roundToInt() }
-    val canvas = Canvas(bitmap)
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    val center = side / 2f
-    paint.color = Color.WHITE
-    canvas.drawCircle(center, center, 22 * density, paint)
-    paint.color = categoryColor(category)
-    canvas.drawCircle(center, center, 20 * density, paint)
-    paint.color = if (category == null || category == PlaceCategory.OTHER) Color.WHITE else 0xFF1D1B20.toInt()
-    paint.typeface = typeface
-    paint.textSize = 14 * density
-    paint.textAlign = Paint.Align.CENTER
-    val label = count.toString()
-    if (paint.measureText(label) > 32 * density) paint.textSize *= 32 * density / paint.measureText(label)
-    canvas.drawText(label, center, center - (paint.ascent() + paint.descent()) / 2, paint)
-    return bitmap
-}

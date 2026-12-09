@@ -211,17 +211,17 @@ fun LycorisRoot(model: HomeViewModel) {
                 mapLayers = {
                     if (renderSource == MapSource.GOOGLE) GooglePlaceLayers(
                         map, renderedPlaces,
-                        { if (!picking) model.detail(it) }, devices.location.fix, devices.heading,
+                        { if (!picking) model.detail(it) }, devices.location.fix, devices.headingState,
                         onPickCoordinate = if (picking) model::pickLocation else null,
                     )
                     else if (renderSource == MapSource.TENCENT && preferences.initialized) TencentPlaceLayers(
                         map, renderedPlaces,
-                        { if (!picking) model.detail(it) }, devices.location.fix, devices.heading,
+                        { if (!picking) model.detail(it) }, devices.location.fix, devices.headingState,
                         onPickCoordinate = if (picking) model::pickLocation else null,
                     )
                     else PlaceLayers(
                         map, renderedPlaces, { if (!picking) model.detail(it) },
-                        devices.location.fix, devices.heading, pickingLocation = picking,
+                        devices.location.fix, devices.headingState, pickingLocation = picking,
                     )
                 },
                 panelContent = {
