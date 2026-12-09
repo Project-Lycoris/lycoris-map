@@ -8,9 +8,9 @@ import { mapView, type MapFocus, type MapPadding, type MapView } from './viewpor
 import type { LatLng } from './coords'
 import { useDeviceHeading } from './useDeviceHeading'
 import {
-    COMPACT_GLYPH_HIT_RADIUS_PX,
     COMPACT_MARKER_MAX_ZOOM,
     compactPlaceIcons,
+    hitsPaintedMarkerShape,
     locationTargetIcon,
     placeCategoryZIndex,
     placeIcons,
@@ -215,8 +215,12 @@ export function MapPlaces({
             // Use compact category dots at overview zooms to keep dense cities legible.
             const compact = view.zoom <= COMPACT_MARKER_MAX_ZOOM
             const iconSet = compact ? compactPlaceIcons : placeIcons
-            const visibleCompact: { marker: Marker; point: L.LatLngExpression; zOffset: number }[] =
-                []
+            const visiblePlaces: {
+                key: string
+                marker: Marker
+                point: L.LatLngExpression
+                zOffset: number
+            }[] = []
             for (const marker of markers) {
                 if (marker.id === selected?.id) continue
                 const visible = view.bounds.some(
@@ -227,61 +231,93 @@ export function MapPlaces({
                         marker.lng <= box.maxLng,
                 )
                 if (!visible) continue
+                const key = `place-${marker.id}`
                 const zOffset = placeCategoryZIndex[marker.category]
-                if (compact) {
-                    visibleCompact.push({
-                        marker,
-                        point: worldPoint({ lat: marker.lat, lng: marker.lng }),
-                        zOffset,
-                    })
-                }
-                const resolveCompactClick = (event: L.LeafletMouseEvent): Marker => {
+                visiblePlaces.push({
+                    key,
+                    marker,
+                    point: worldPoint({ lat: marker.lat, lng: marker.lng }),
+                    zOffset,
+                })
+                const resolvePointerClick = (event: L.LeafletMouseEvent): Marker => {
                     const orig = event.originalEvent
                     const hasPointerCoords =
                         orig instanceof MouseEvent &&
                         (orig.clientX !== 0 || orig.clientY !== 0 || orig.detail > 0)
-                    if (!compact || !hasPointerCoords) return marker
+                    if (!hasPointerCoords) return marker
                     // Leaflet sets `event.containerPoint` to the marker's own anchor for marker
                     // clicks, so compute the true pointer coordinates from `originalEvent`.
                     const click = map.mouseEventToContainerPoint(orig)
-                    let bestGlyph: { marker: Marker; zScore: number; distSq: number } | null = null
-                    let bestPadded: { marker: Marker; distSq: number; zScore: number } | null = null
-                    const maxDistSq = COMPACT_GLYPH_HIT_RADIUS_PX * COMPACT_GLYPH_HIT_RADIUS_PX
-                    for (const candidate of visibleCompact) {
+                    let bestGlyph: {
+                        marker: Marker
+                        zScore: number
+                        el: HTMLElement | undefined
+                        distSq: number
+                    } | null = null
+                    let bestPadded: {
+                        marker: Marker
+                        distSq: number
+                        zScore: number
+                        el: HTMLElement | undefined
+                    } | null = null
+                    const isPaintedAfter = (
+                        candidateEl: HTMLElement | undefined,
+                        currentEl: HTMLElement | undefined,
+                    ) =>
+                        Boolean(
+                            candidateEl &&
+                            currentEl &&
+                            (currentEl.compareDocumentPosition(candidateEl) &
+                                Node.DOCUMENT_POSITION_FOLLOWING) !==
+                                0,
+                        )
+                    for (const candidate of visiblePlaces) {
                         const pos = map.latLngToContainerPoint(candidate.point)
-                        const dx = pos.x - click.x
-                        const dy = pos.y - click.y
-                        if (Math.abs(dx) > 12 || Math.abs(dy) > 12) continue
+                        const dx = click.x - pos.x
+                        const dy = click.y - pos.y
+                        const inBox = compact
+                            ? Math.abs(dx) <= 12 && Math.abs(dy) <= 12
+                            : Math.abs(dx) <= 15 && dy >= -39 && dy <= 3
+                        if (!inBox) continue
                         const distSq = dx * dx + dy * dy
-                        // Match Leaflet's exact painted stacking order (`latLngToLayerPoint().round().y + zIndexOffset`)
-                        // when two glyphs physically overlap, breaking ties by proximity.
+                        // Match Leaflet's exact painted stacking order (`latLngToLayerPoint().round().y + zIndexOffset`),
+                        // breaking exact z-index ties by marker-pane DOM paint order.
                         const zScore =
                             map.latLngToLayerPoint(candidate.point).round().y + candidate.zOffset
-                        if (distSq <= maxDistSq) {
-                            if (
+                        const el = registry.current.get(candidate.key)?.getElement()
+                        if (hitsPaintedMarkerShape(candidate.marker.category, compact, dx, dy)) {
+                            const higherPaint =
                                 !bestGlyph ||
                                 zScore > bestGlyph.zScore ||
-                                (zScore === bestGlyph.zScore && distSq < bestGlyph.distSq)
-                            ) {
-                                bestGlyph = { marker: candidate.marker, zScore, distSq }
+                                (zScore === bestGlyph.zScore &&
+                                    (isPaintedAfter(el, bestGlyph.el) ||
+                                        (!isPaintedAfter(bestGlyph.el, el) &&
+                                            distSq < bestGlyph.distSq)))
+                            if (higherPaint) {
+                                bestGlyph = { marker: candidate.marker, zScore, el, distSq }
                             }
-                        } else if (
-                            !bestPadded ||
-                            distSq < bestPadded.distSq ||
-                            (distSq === bestPadded.distSq && zScore > bestPadded.zScore)
-                        ) {
-                            bestPadded = { marker: candidate.marker, distSq, zScore }
+                        } else if (compact) {
+                            const closer =
+                                !bestPadded ||
+                                distSq < bestPadded.distSq ||
+                                (distSq === bestPadded.distSq &&
+                                    (zScore > bestPadded.zScore ||
+                                        (zScore === bestPadded.zScore &&
+                                            isPaintedAfter(el, bestPadded.el))))
+                            if (closer) {
+                                bestPadded = { marker: candidate.marker, distSq, zScore, el }
+                            }
                         }
                     }
                     return bestGlyph?.marker ?? bestPadded?.marker ?? marker
                 }
                 upsert(
-                    `place-${marker.id}`,
+                    key,
                     { lat: marker.lat, lng: marker.lng },
                     iconSet[marker.category],
                     marker.title,
                     (event) => {
-                        const target = resolveCompactClick(event)
+                        const target = resolvePointerClick(event)
                         onSelect?.(target, `map-place-${target.id}`)
                     },
                     zOffset,

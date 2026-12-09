@@ -232,6 +232,40 @@ it('resolves compact dot clicks to the visible painted glyph when neighboring pa
             })
             expect(select).toHaveBeenCalledWith(nursing, 'map-place-31')
         }
+
+        // Coincident compact dots with tied zIndex break ties using marker-pane DOM paint order (topmost wins).
+        const toiletA = syntheticPlace({ id: 41, title: 'Toilet A', ...base })
+        const toiletB = syntheticPlace({ id: 42, title: 'Toilet B', ...base })
+        view.rerender(f.tree({ markers: [toiletA, toiletB], onSelect: select }))
+        vi.advanceTimersByTime(300)
+        select.mockClear()
+        const topToilet = view.container.querySelector<HTMLImageElement>('#map-place-42')!
+        fireEvent.click(topToilet, { clientX: basePx.x, clientY: basePx.y, detail: 1 })
+        expect(select).toHaveBeenCalledWith(toiletB, 'map-place-42')
+
+        // At zoom 11, clicking a toilet's painted head through a higher-stacked nursing pin's transparent
+        // lower-right corner (9px east, 20px south) opens the toilet rather than the nursing room.
+        act(() => map.setView(base, 11, { animate: false }))
+        const z11BasePx = map.latLngToContainerPoint(base)
+        const seLatLng = map.containerPointToLatLng([z11BasePx.x + 9, z11BasePx.y + 20])
+        const southEastToilet = syntheticPlace({
+            id: 43,
+            title: 'SE Toilet',
+            category: 'accessible_toilet',
+            lat: seLatLng.lat,
+            lng: seLatLng.lng,
+        })
+        view.rerender(f.tree({ markers: [nursing, southEastToilet], onSelect: select }))
+        vi.advanceTimersByTime(300)
+        select.mockClear()
+        const z11NursingPin = view.container.querySelector<HTMLImageElement>('#map-place-31')!
+        fireEvent.click(z11NursingPin, {
+            clientX: z11BasePx.x + 9,
+            clientY: z11BasePx.y - 4,
+            detail: 1,
+        })
+        expect(select).toHaveBeenCalledWith(southEastToilet, 'map-place-43')
+
         view.unmount()
     } finally {
         vi.useRealTimers()

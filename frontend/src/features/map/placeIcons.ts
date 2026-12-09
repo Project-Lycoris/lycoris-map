@@ -22,11 +22,44 @@ export const placeCategoryZIndex: Record<MarkerCategory, number> = {
 }
 
 /**
- * Painted visual radius (CSS px) of compact overview shapes inside the 24x24px
- * interactive hit box, used so direct taps on a visible neighboring glyph win
- * over a higher-stacked marker's transparent outer padding.
+ * Tests whether a pointer offset `(dx, dy)` in CSS pixels relative to a
+ * marker's Leaflet anchor falls on its painted SVG silhouette (rather than
+ * transparent outer padding or corners).
  */
-export const COMPACT_GLYPH_HIT_RADIUS_PX = 7
+export function hitsPaintedMarkerShape(
+    category: MarkerCategory,
+    compact: boolean,
+    dx: number,
+    dy: number,
+): boolean {
+    if (compact) {
+        switch (category) {
+            case 'accessible_toilet':
+                return dx * dx + dy * dy <= 7.2 * 7.2
+            case 'baby_room': {
+                const ax = Math.abs(dx)
+                const ay = Math.abs(dy)
+                if (ax > 7 || ay > 7) return false
+                const cx = Math.max(0, ax - 4)
+                const cy = Math.max(0, ay - 4)
+                return cx * cx + cy * cy <= 3 * 3
+            }
+            case 'friendly_clinic':
+                return dx * dx + dy * dy <= 7.7 * 7.7
+            case 'self_definition':
+                return Math.abs(dx) + Math.abs(dy) <= 8.3
+        }
+    }
+    // Full 30x42 teardrop anchored at (15, 39): head centered at (0, -24.5) r=13.5,
+    // tapering smoothly down to tip at (0, 1.5).
+    const headDy = dy + 24.5
+    if (dx * dx + headDy * headDy <= 13.5 * 13.5) return true
+    if (dy >= -24.5 && dy <= 1.5) {
+        const t = (dy + 24.5) / 26
+        return Math.abs(dx) <= 13.5 * (1 - t) + 1.5
+    }
+    return false
+}
 
 // High-contrast, colorblind-safe pin palette paired with distinct interior symbols
 // and compact overview shapes so facility categories never rely on hue alone (WCAG 1.4.1).
