@@ -1,11 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router'
-import { CategoryBadge, DesignButton } from '@/shared/ui/design-primitives'
+import { Dialog } from 'radix-ui'
+import { ArrowLeft, Check, Keyboard, MapPin, RefreshCw, Search, X } from 'lucide-react'
+import { CategoryBadge } from '@/shared/ui/design-primitives'
 import { categoryBadges, categoryLabels, publicImageUrl } from '@/features/places/model'
 import { ApiError } from '@/shared/api/ApiError'
 import { readAccountPlace } from '@/shared/api/privatePlaces'
 import type { MarkerText } from '@/shared/api/markerWrites'
+import { cn } from '@/shared/lib/cn'
+import { useAdminShellTheme } from './shadcn/AdminShell'
+import {
+    Badge,
+    Card,
+    Checkbox,
+    Input,
+    Kbd,
+    NativeSelect,
+    ShadcnButton,
+    Skeleton,
+} from './shadcn/primitives'
 import { useAdminUi } from './ui'
 import { useAdminWork } from './work'
 import * as api from './api'
@@ -37,6 +51,13 @@ const quickBatchReasons = [
 
 type SortOrder = 'oldest' | 'newest'
 type Filter = 'all' | ReviewKind
+
+function isWideViewport() {
+    if (typeof window === 'undefined') return true
+    return typeof window.matchMedia === 'function'
+        ? window.matchMedia('(min-width: 1024px)').matches
+        : window.innerWidth >= 1024
+}
 
 export function ReviewQueue() {
     const ui = useAdminUi(),
@@ -299,34 +320,31 @@ export function ReviewQueue() {
     const selectedRef = useRef(selected)
     selectedRef.current = selected
 
-    const restore = useCallback(
-        (items: ReviewItem[], options?: { select?: boolean }) => {
-            setRemoved((previous) => {
-                const next = new Set(previous)
-                for (const item of items) next.delete(item.key)
-                return next
-            })
-            setSelected((previous) => {
-                // Only take over selection on explicit user undo, or on desktop when nothing is
-                // selected (on narrow screens `null` means the reviewer is viewing the list pane).
-                if (!options?.select) {
-                    if (previous !== null) return previous
-                    const wide =
-                        typeof window.matchMedia === 'function'
-                            ? window.matchMedia('(min-width: 1024px)').matches
-                            : window.innerWidth >= 1024
-                    if (!wide) return previous
-                }
-                const firstVisible = items.find(
-                    (item) =>
-                        itemMatches(item, searchRef.current) &&
-                        (filterRef.current === 'all' || item.kind === filterRef.current),
-                )
-                return firstVisible ? firstVisible.key : previous
-            })
-        },
-        [],
-    )
+    const restore = useCallback((items: ReviewItem[], options?: { select?: boolean }) => {
+        setRemoved((previous) => {
+            const next = new Set(previous)
+            for (const item of items) next.delete(item.key)
+            return next
+        })
+        setSelected((previous) => {
+            // Only take over selection on explicit user undo, or on desktop when nothing is
+            // selected (on narrow screens `null` means the reviewer is viewing the list pane).
+            if (!options?.select) {
+                if (previous !== null) return previous
+                const wide =
+                    typeof window.matchMedia === 'function'
+                        ? window.matchMedia('(min-width: 1024px)').matches
+                        : window.innerWidth >= 1024
+                if (!wide) return previous
+            }
+            const firstVisible = items.find(
+                (item) =>
+                    itemMatches(item, searchRef.current) &&
+                    (filterRef.current === 'all' || item.kind === filterRef.current),
+            )
+            return firstVisible ? firstVisible.key : previous
+        })
+    }, [])
     const commit = useCallback(
         (items: ReviewItem[]) => {
             setChecked((previous) => {
@@ -353,7 +371,10 @@ export function ReviewQueue() {
                     const existing = batchEditMaxVersions.get(item.key)
                     if (existing === undefined) {
                         batchEditMaxVersions.set(item.key, seenVersion)
-                    } else if (seenVersion === null || (existing !== null && seenVersion > existing)) {
+                    } else if (
+                        seenVersion === null ||
+                        (existing !== null && seenVersion > existing)
+                    ) {
                         batchEditMaxVersions.set(item.key, seenVersion)
                     }
                 }
@@ -447,27 +468,62 @@ export function ReviewQueue() {
     })
     cancelConflictedRef.current = undo.cancelConflicted
 
+    const clearedItemRef = useRef<string | null>(null)
+    const manuallyClearedRef = useRef(false)
+    const lastUrlItemRef = useRef<string | null>(params.get('item'))
+    const lastSelectedRef = useRef<string | null>(selected)
+    const mobileBackRef = useRef<HTMLButtonElement | null>(null)
+
     useEffect(() => {
-        if (selected && filtered.some((item) => item.key === selected)) return
         const fromUrl = params.get('item')
-        const fromQuery = filtered.find((item) => item.key === fromUrl)
+        const urlChanged = fromUrl !== lastUrlItemRef.current
+        lastUrlItemRef.current = fromUrl
+
+        if (!fromUrl) clearedItemRef.current = null
+
+        if (urlChanged) {
+            if (fromUrl && fromUrl !== clearedItemRef.current) {
+                manuallyClearedRef.current = false
+                const match = filtered.find((item) => item.key === fromUrl)
+                if (match) {
+                    if (match.key !== selected) setSelected(match.key)
+                    return
+                }
+            } else if (!fromUrl && !isWideViewport()) {
+                if (selected !== null) setSelected(null)
+                return
+            }
+        }
+
+        if (selected && filtered.some((item) => item.key === selected)) return
+
+        const effectiveFromUrl = fromUrl && fromUrl !== clearedItemRef.current ? fromUrl : null
+        const fromQuery = filtered.find((item) => item.key === effectiveFromUrl)
         // Narrow screens start on the list so the first item is not opened
-        // before the reviewer chooses one; desktop master-detail selects it.
-        const wide =
-            typeof window.matchMedia === 'function'
-                ? window.matchMedia('(min-width: 1024px)').matches
-                : window.innerWidth >= 1024
-        const target = fromQuery ?? (wide ? filtered[0] : undefined)
+        // before the reviewer chooses one; desktop master-detail selects it
+        // unless the reviewer explicitly went back to the list.
+        const target =
+            fromQuery ?? (isWideViewport() && !manuallyClearedRef.current ? filtered[0] : undefined)
         setSelected(target?.key ?? null)
     }, [filtered, selected, params])
 
     useEffect(() => {
-        if (!selected) return
+        const selectedChanged = selected !== lastSelectedRef.current
+        lastSelectedRef.current = selected
+        if (!selectedChanged || !selected) return
         if (params.get('item') === selected) return
         const next = new URLSearchParams(params)
         next.set('item', selected)
+        lastUrlItemRef.current = selected
         setParams(next, { replace: true })
     }, [selected, params, setParams])
+
+    useEffect(() => {
+        if (checked.size === 0) {
+            setBatchReject(false)
+            setBatchReason('')
+        }
+    }, [checked.size])
 
     useEffect(() => {
         setChecked((previous) => {
@@ -486,10 +542,7 @@ export function ReviewQueue() {
 
     const selectedItem = filtered.find((item) => item.key === selected) ?? null
 
-    const removeAndSelectNext = (
-        items: ReviewItem[],
-        options?: { onlyIfSelected?: string },
-    ) => {
+    const removeAndSelectNext = (items: ReviewItem[], options?: { onlyIfSelected?: string }) => {
         const keys = new Set(items.map((item) => item.key))
         const currentFiltered = filteredRef.current
         const currentSelected = selectedRef.current
@@ -632,7 +685,14 @@ export function ReviewQueue() {
             }
             return next
         })
-    const select = (key: string) => setSelected(key)
+    const select = (key: string, options?: { focusBackOnNarrow?: boolean }) => {
+        clearedItemRef.current = null
+        manuallyClearedRef.current = false
+        setSelected(key)
+        if (options?.focusBackOnNarrow && !isWideViewport()) {
+            requestAnimationFrame(() => mobileBackRef.current?.focus())
+        }
+    }
     const allFilteredChecked =
         filtered.length > 0 && filtered.every((item) => checked.has(item.key))
 
@@ -645,6 +705,14 @@ export function ReviewQueue() {
                 target instanceof HTMLElement &&
                 (target.matches('input, textarea, select, [contenteditable="true"]') ||
                     target.closest('[contenteditable="true"]'))
+            )
+                return
+            // Never fire review shortcuts while any external dialog (such as Cmd+K,
+            // mobile navigation drawer, or confirmation alertdialog) is open.
+            if (
+                document.querySelector(
+                    '[role="dialog"]:not([data-shortcut-help]), [role="alertdialog"]',
+                )
             )
                 return
             const key = event.key
@@ -725,106 +793,197 @@ export function ReviewQueue() {
         row?.scrollIntoView?.({ block: 'nearest' })
     }, [selected])
 
+    const statusText = query.isError
+        ? 'The request failed. Refresh and try again.'
+        : query.isFetching
+          ? 'Loading places…'
+          : !queue.length
+            ? 'No items.'
+            : ''
+
     return (
-        <section className="admin-content review-queue">
-            <div className="review-toolbar">
-                <div className="review-tabs" role="group" aria-label={ui.message('Filter by type')}>
-                    {(
-                        [
-                            ['all', 'All', counts.all],
-                            ['marker', 'New place', counts.marker],
-                            ['edit', 'Content changes', counts.edit],
-                            ['image', 'Photo submission', counts.image],
-                        ] as const
-                    ).map(([value, label, count]) => (
-                        <button
-                            key={value}
-                            type="button"
-                            aria-pressed={filter === value}
-                            onClick={() => setFilter(value)}
-                        >
-                            {ui.message(label)} ({count})
-                        </button>
-                    ))}
+        <section className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                    <h2 className="text-xl font-bold tracking-tight sm:text-2xl">
+                        {ui.message('Review')}
+                    </h2>
+                    <p className="mt-0.5 text-sm text-[var(--sa-muted-foreground)]">
+                        {ui.message('Review pending places, edit proposals, and photos')}
+                    </p>
                 </div>
-                <div className="review-tools">
-                    <label className="admin-field review-search">
-                        {ui.message('Search')}
-                        <input
-                            type="search"
-                            value={search}
-                            maxLength={255}
-                            placeholder={ui.message('Search title, submitter or place ID')}
-                            onChange={(event) => setSearch(event.target.value)}
+                <div className="flex items-center gap-2">
+                    <ShadcnButton
+                        variant="outline"
+                        size="sm"
+                        className="hidden sm:inline-flex"
+                        aria-label={ui.message('Keyboard shortcuts')}
+                        onClick={() => setHelp((value) => !value)}
+                    >
+                        <Keyboard className="h-3.5 w-3.5" aria-hidden="true" />
+                        <Kbd aria-hidden="true">?</Kbd>
+                    </ShadcnButton>
+                    <ShadcnButton
+                        variant="outline"
+                        size="sm"
+                        disabled={query.isFetching}
+                        onClick={handleRefresh}
+                    >
+                        <RefreshCw
+                            className={cn('h-3.5 w-3.5', query.isFetching && 'animate-spin')}
+                            aria-hidden="true"
                         />
-                    </label>
-                    <label className="admin-field review-sort">
-                        {ui.message('Sort')}
-                        <select
-                            value={sort}
-                            onChange={(event) =>
-                                setSort(event.target.value === 'newest' ? 'newest' : 'oldest')
-                            }
-                        >
-                            <option value="oldest">{ui.message('Oldest first')}</option>
-                            <option value="newest">{ui.message('Newest first')}</option>
-                        </select>
-                    </label>
-                    <DesignButton disabled={query.isFetching} onClick={handleRefresh}>
-                        {ui.message('Refresh')}
-                    </DesignButton>
+                        <span>{ui.message('Refresh')}</span>
+                    </ShadcnButton>
                 </div>
             </div>
-            <p role="status">
-                {ui.message(
+
+            {/* Filter & Search Toolbar (satnaing/shadcn-admin DataTableToolbar style) */}
+            <Card className="p-3 sm:p-4">
+                <div className="flex flex-col gap-3 xl:flex-row xl:flex-wrap xl:items-center xl:justify-between">
+                    <div
+                        className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--sa-border)] bg-[var(--sa-muted)] p-1 sm:flex sm:flex-wrap sm:items-center"
+                        role="group"
+                        aria-label={ui.message('Filter by type')}
+                    >
+                        {(
+                            [
+                                ['all', 'All', counts.all],
+                                ['marker', 'New place', counts.marker],
+                                ['edit', 'Content changes', counts.edit],
+                                ['image', 'Photo submission', counts.image],
+                            ] as const
+                        ).map(([value, label, count]) => (
+                            <button
+                                key={value}
+                                type="button"
+                                aria-pressed={filter === value}
+                                onClick={() => setFilter(value)}
+                                className={cn(
+                                    'shrink-0 cursor-pointer rounded-md px-3 py-1.5 text-center text-xs font-medium whitespace-nowrap transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sa-ring)]',
+                                    filter === value
+                                        ? 'bg-[var(--sa-background)] text-[var(--sa-foreground)] shadow-xs'
+                                        : 'text-[var(--sa-muted-foreground)] hover:text-[var(--sa-foreground)]',
+                                )}
+                            >
+                                {ui.message(label)} ({count})
+                            </button>
+                        ))}
+                    </div>
+
+                    <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_168px] xl:min-w-[340px] xl:flex-1 xl:max-w-md">
+                        <label className="relative block">
+                            <span className="sr-only">{ui.message('Search')}</span>
+                            <Search
+                                className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[var(--sa-muted-foreground)]"
+                                aria-hidden="true"
+                            />
+                            <Input
+                                type="search"
+                                className="pl-9"
+                                value={search}
+                                maxLength={255}
+                                placeholder={ui.message('Search title, submitter or place ID')}
+                                onChange={(event) => setSearch(event.target.value)}
+                            />
+                        </label>
+                        <label className="block">
+                            <span className="sr-only">{ui.message('Sort')}</span>
+                            <NativeSelect
+                                value={sort}
+                                onChange={(event) =>
+                                    setSort(event.target.value === 'newest' ? 'newest' : 'oldest')
+                                }
+                            >
+                                <option value="oldest">{ui.message('Oldest first')}</option>
+                                <option value="newest">{ui.message('Newest first')}</option>
+                            </NativeSelect>
+                        </label>
+                    </div>
+                </div>
+            </Card>
+
+            <div
+                role="status"
+                aria-live="polite"
+                className={cn(
                     query.isError
-                        ? 'The request failed. Refresh and try again.'
-                        : query.isFetching
-                          ? 'Loading places…'
-                          : !queue.length
-                            ? 'No items.'
-                            : '',
+                        ? 'rounded-lg border border-[var(--sa-destructive-border)] bg-[var(--sa-destructive-soft)] px-4 py-3 text-sm text-[var(--sa-destructive-text)]'
+                        : 'text-sm text-[var(--sa-muted-foreground)]',
+                    !statusText && 'sr-only',
                 )}
-            </p>
+            >
+                {statusText ? ui.message(statusText) : ''}
+            </div>
+
             {checked.size > 0 && (
-                <div className="review-bulk" role="region" aria-label={ui.message('Bulk actions')}>
-                    <strong>
-                        {checked.size} {ui.message('selected')}
-                    </strong>
-                    <DesignButton onClick={() => bulk('approve')}>
-                        {ui.message('Approve')}
-                    </DesignButton>
-                    <DesignButton onClick={() => setBatchReject((value) => !value)}>
-                        {ui.message('Reject')}
-                    </DesignButton>
-                    <DesignButton onClick={() => setChecked(new Map())}>
-                        {ui.message('Clear selection')}
-                    </DesignButton>
-                    <label className="review-select-all">
-                        <input
-                            type="checkbox"
-                            checked={allFilteredChecked}
-                            onChange={toggleSelectAllFiltered}
-                        />
-                        {ui.message('Select all filtered')} ({filtered.length})
-                    </label>
+                <Card
+                    className="space-y-3 border-[var(--sa-primary)]/30 bg-[var(--sa-muted)]/40 p-3 sm:p-4"
+                    role="region"
+                    aria-label={ui.message('Bulk actions')}
+                >
+                    <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant="default" className="tabular-nums">
+                            {checked.size} {ui.message('selected')}
+                        </Badge>
+                        <ShadcnButton variant="default" size="sm" onClick={() => bulk('approve')}>
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{ui.message('Approve')}</span>
+                        </ShadcnButton>
+                        <ShadcnButton
+                            variant="destructive"
+                            size="sm"
+                            onClick={() => setBatchReject((value) => !value)}
+                        >
+                            <X className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{ui.message('Reject')}</span>
+                        </ShadcnButton>
+                        <ShadcnButton
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setChecked(new Map())}
+                        >
+                            {ui.message('Clear selection')}
+                        </ShadcnButton>
+                        <label className="ml-auto flex cursor-pointer items-center gap-2 text-xs text-[var(--sa-muted-foreground)]">
+                            <Checkbox
+                                checked={allFilteredChecked}
+                                onChange={toggleSelectAllFiltered}
+                            />
+                            <span>
+                                {ui.message('Select all filtered')} ({filtered.length})
+                            </span>
+                        </label>
+                    </div>
                     {batchReject && (
-                        <div className="review-bulk-reject">
-                            <label className="admin-field">
-                                {ui.message('Shared reason (optional)')}
-                                <input
-                                    value={batchReason}
-                                    maxLength={500}
-                                    onChange={(event) => setBatchReason(event.target.value)}
-                                />
-                            </label>
-                            <DesignButton onClick={() => bulk('reject', batchReason)}>
-                                {ui.message('Confirm reject')}
-                            </DesignButton>
-                            <DesignButton onClick={() => setBatchReject(false)}>
-                                {ui.message('Cancel')}
-                            </DesignButton>
-                            <div className="admin-actions">
+                        <div className="space-y-3 border-t border-[var(--sa-border)] pt-3">
+                            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                                <label className="grid flex-1 gap-1.5 text-xs font-medium text-[var(--sa-foreground)]">
+                                    <span>{ui.message('Shared reason (optional)')}</span>
+                                    <Input
+                                        value={batchReason}
+                                        maxLength={500}
+                                        onChange={(event) => setBatchReason(event.target.value)}
+                                    />
+                                </label>
+                                <div className="flex items-center gap-2">
+                                    <ShadcnButton
+                                        variant="destructive"
+                                        size="sm"
+                                        onClick={() => bulk('reject', batchReason)}
+                                    >
+                                        {ui.message('Confirm reject')}
+                                    </ShadcnButton>
+                                    <ShadcnButton
+                                        variant="outline"
+                                        size="sm"
+                                        onClick={() => setBatchReject(false)}
+                                    >
+                                        {ui.message('Cancel')}
+                                    </ShadcnButton>
+                                </div>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
                                 {quickBatchReasons
                                     .filter(
                                         (value) =>
@@ -832,141 +991,213 @@ export function ReviewQueue() {
                                             selectedItems.some((item) => item.kind === 'image'),
                                     )
                                     .map((value) => (
-                                        <DesignButton
+                                        <ShadcnButton
                                             key={value}
+                                            variant={batchReason === value ? 'default' : 'outline'}
+                                            size="xs"
                                             aria-pressed={batchReason === value}
                                             onClick={() =>
                                                 setBatchReason(batchReason === value ? '' : value)
                                             }
                                         >
                                             {ui.message(value)}
-                                        </DesignButton>
+                                        </ShadcnButton>
                                     ))}
                             </div>
                         </div>
                     )}
-                </div>
+                </Card>
             )}
-            {checked.size === 0 && (
-                <p className="review-select-all">
-                    <label>
-                        <input
-                            type="checkbox"
-                            checked={allFilteredChecked}
-                            disabled={!filtered.length}
-                            onChange={toggleSelectAllFiltered}
-                        />
-                        {ui.message('Select all filtered')} ({filtered.length})
-                    </label>
-                </p>
-            )}
-            <div className={`review-master ${selectedItem ? 'has-selection' : ''}`}>
-                <div className="review-list-pane">
-                    <ul
-                        className="review-list"
-                        ref={listRef}
-                        aria-label={ui.message('Review queue')}
-                    >
-                        {filtered.map((item) => {
-                            const title = item.kind === 'marker' ? item.marker.title : item.title
-                            const image =
-                                item.kind === 'image'
-                                    ? publicImageUrl(item.image.imageUrl)
-                                    : item.kind === 'marker'
-                                      ? publicImageUrl(item.marker.markImage)
-                                      : null
-                            const category =
-                                item.kind === 'marker'
-                                    ? item.marker.category
-                                    : item.kind === 'edit'
-                                      ? item.edit.category
-                                      : null
-                            const badge = category ? categoryBadges[category] : null
-                            return (
-                                <li
-                                    key={item.key}
-                                    aria-current={selected === item.key || undefined}
-                                >
-                                    <input
-                                        type="checkbox"
-                                        aria-label={`${ui.message('Select')} ${title}`}
-                                        checked={checked.has(item.key)}
-                                        onChange={() => toggleChecked(item)}
-                                    />
-                                    <button
-                                        type="button"
-                                        className="review-row"
-                                        data-key={item.key}
-                                        aria-current={selected === item.key || undefined}
-                                        onClick={() => select(item.key)}
+
+            {/* Responsive Master-Detail Grid (desktop 2-col, mobile list <-> detail) */}
+            <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(320px,390px)_minmax(0,1fr)]">
+                <Card className={cn('overflow-hidden', selectedItem ? 'hidden lg:block' : 'block')}>
+                    {checked.size === 0 && (
+                        <div className="flex items-center justify-between border-b border-[var(--sa-border)] bg-[var(--sa-muted)]/40 px-3.5 py-2.5">
+                            <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--sa-muted-foreground)]">
+                                <Checkbox
+                                    checked={allFilteredChecked}
+                                    disabled={!filtered.length}
+                                    onChange={toggleSelectAllFiltered}
+                                />
+                                <span>
+                                    {ui.message('Select all filtered')} ({filtered.length})
+                                </span>
+                            </label>
+                        </div>
+                    )}
+
+                    {query.isPending && !query.isError ? (
+                        <div className="divide-y divide-[var(--sa-border)]">
+                            {[0, 1, 2, 3].map((row) => (
+                                <div key={row} className="flex items-center gap-3 p-3.5">
+                                    <Skeleton className="h-4 w-4 rounded" />
+                                    <Skeleton className="h-11 w-11 shrink-0 rounded-lg" />
+                                    <div className="min-w-0 flex-1 space-y-1.5">
+                                        <Skeleton className="h-3.5 w-16" />
+                                        <Skeleton className="h-4 w-4/5" />
+                                        <Skeleton className="h-3 w-1/2" />
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    ) : (
+                        <ul
+                            className="divide-y divide-[var(--sa-border)] lg:max-h-[calc(100dvh-16rem)] lg:overflow-y-auto"
+                            ref={listRef}
+                            aria-label={ui.message('Review queue')}
+                        >
+                            {filtered.map((item) => {
+                                const title =
+                                    item.kind === 'marker' ? item.marker.title : item.title
+                                const image =
+                                    item.kind === 'image'
+                                        ? publicImageUrl(item.image.imageUrl)
+                                        : item.kind === 'marker'
+                                          ? publicImageUrl(item.marker.markImage)
+                                          : null
+                                const category =
+                                    item.kind === 'marker'
+                                        ? item.marker.category
+                                        : item.kind === 'edit'
+                                          ? item.edit.category
+                                          : null
+                                const badge = category ? categoryBadges[category] : null
+                                const isSelected = selected === item.key
+                                return (
+                                    <li
+                                        key={item.key}
+                                        aria-current={isSelected || undefined}
+                                        className={cn(
+                                            'flex items-start gap-2.5 px-3 py-3 transition-colors hover:bg-[var(--sa-muted)]/45',
+                                            isSelected &&
+                                                'bg-[var(--sa-accent)]/80 shadow-[inset_3px_0_0_var(--sa-primary)]',
+                                        )}
                                     >
-                                        {image ? (
-                                            <img
-                                                className="review-thumb"
-                                                src={image}
-                                                alt=""
-                                                loading="lazy"
+                                        <label className="-m-1.5 flex shrink-0 cursor-pointer items-center justify-center p-2 pt-2.5">
+                                            <Checkbox
+                                                aria-label={`${ui.message('Select')} ${title}`}
+                                                checked={checked.has(item.key)}
+                                                onChange={() => toggleChecked(item)}
                                             />
-                                        ) : badge ? (
-                                            <span className="review-thumb review-thumb-badge">
-                                                <CategoryBadge category={badge} />
-                                            </span>
-                                        ) : category ? (
-                                            <span className="review-thumb review-thumb-badge">
+                                        </label>
+                                        <button
+                                            type="button"
+                                            className="flex min-w-0 flex-1 cursor-pointer items-start gap-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sa-ring)] focus-visible:rounded-md"
+                                            data-key={item.key}
+                                            aria-current={isSelected || undefined}
+                                            onClick={() =>
+                                                select(item.key, { focusBackOnNarrow: true })
+                                            }
+                                        >
+                                            {image ? (
+                                                <img
+                                                    className="h-11 w-11 shrink-0 rounded-lg border border-[var(--sa-border)] object-cover"
+                                                    src={image}
+                                                    alt=""
+                                                    loading="lazy"
+                                                />
+                                            ) : badge ? (
+                                                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[var(--sa-border)] bg-[var(--sa-muted)]">
+                                                    <CategoryBadge category={badge} />
+                                                </span>
+                                            ) : category ? (
+                                                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[var(--sa-border)] bg-[var(--sa-muted)] px-1 text-center text-[10px] leading-tight text-[var(--sa-muted-foreground)]">
+                                                    <span aria-hidden="true">
+                                                        {ui.message(categoryLabels[category])}
+                                                    </span>
+                                                </span>
+                                            ) : (
                                                 <span
-                                                    className="review-thumb-text"
+                                                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[var(--sa-border)] bg-[var(--sa-muted)] text-[var(--sa-muted-foreground)]"
                                                     aria-hidden="true"
                                                 >
-                                                    {ui.message(categoryLabels[category])}
-                                                </span>
-                                            </span>
-                                        ) : (
-                                            <span
-                                                className="review-thumb review-thumb-empty"
-                                                aria-hidden="true"
-                                            />
-                                        )}
-                                        <span className="review-row-text">
-                                            <span className="review-kind">
-                                                {ui.message(kindLabel(item.kind))}
-                                            </span>
-                                            <span className="review-row-title">{title}</span>
-                                            <span className="review-row-meta">
-                                                {item.submitter} ·{' '}
-                                                <time
-                                                    dateTime={item.createdAt}
-                                                    title={fullTime(item.createdAt, ui.language)}
-                                                >
-                                                    {relativeTime(item.createdAt, ui.language)}
-                                                </time>
-                                            </span>
-                                            {staleKeys.has(item.key) && (
-                                                <span className="stale-badge">
-                                                    {ui.message('Out of date')}
+                                                    <MapPin className="h-4 w-4" />
                                                 </span>
                                             )}
-                                        </span>
-                                    </button>
-                                </li>
-                            )
-                        })}
-                    </ul>
-                    {!filtered.length && !query.isPending && !query.isError && (
-                        <p className="review-empty">{ui.message('No matching items.')}</p>
+                                            <span className="min-w-0 flex-1 space-y-1">
+                                                <span className="flex flex-wrap items-center gap-1.5">
+                                                    <Badge
+                                                        variant="outline"
+                                                        className="px-1.5 py-0 text-[10px]"
+                                                    >
+                                                        {ui.message(kindLabel(item.kind))}
+                                                    </Badge>
+                                                    {staleKeys.has(item.key) && (
+                                                        <Badge
+                                                            variant="warning"
+                                                            className="px-1.5 py-0 text-[10px]"
+                                                        >
+                                                            {ui.message('Out of date')}
+                                                        </Badge>
+                                                    )}
+                                                </span>
+                                                <span className="block truncate text-sm font-medium text-[var(--sa-foreground)]">
+                                                    {title}
+                                                </span>
+                                                <span className="block truncate text-xs text-[var(--sa-muted-foreground)]">
+                                                    {item.submitter} ·{' '}
+                                                    <time
+                                                        dateTime={item.createdAt}
+                                                        title={fullTime(
+                                                            item.createdAt,
+                                                            ui.language,
+                                                        )}
+                                                    >
+                                                        {relativeTime(item.createdAt, ui.language)}
+                                                    </time>
+                                                </span>
+                                            </span>
+                                        </button>
+                                    </li>
+                                )
+                            })}
+                        </ul>
                     )}
-                </div>
-                <div className="review-detail-pane">
-                    <DesignButton
-                        className="review-back"
-                        onClick={() => {
-                            setSelected(null)
-                            const next = new URLSearchParams(params)
-                            next.delete('item')
-                            setParams(next, { replace: true })
-                        }}
-                    >
-                        {ui.message('Back to list')}
-                    </DesignButton>
+
+                    {!filtered.length && !query.isPending && !query.isError && (
+                        <div className="flex flex-col items-center justify-center gap-1.5 px-4 py-12 text-center">
+                            <p className="text-sm font-medium text-[var(--sa-muted-foreground)]">
+                                {ui.message('No matching items.')}
+                            </p>
+                        </div>
+                    )}
+                </Card>
+
+                <div
+                    className={cn('min-w-0 space-y-3', selectedItem ? 'block' : 'hidden lg:block')}
+                >
+                    <div className="lg:hidden">
+                        <ShadcnButton
+                            ref={mobileBackRef}
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                                const previousKey = selected
+                                clearedItemRef.current = previousKey
+                                manuallyClearedRef.current = true
+                                setSelected(null)
+                                const next = new URLSearchParams(params)
+                                next.delete('item')
+                                lastUrlItemRef.current = null
+                                setParams(next, { replace: true })
+                                requestAnimationFrame(() => {
+                                    const row = previousKey
+                                        ? Array.from(
+                                              listRef.current?.querySelectorAll<HTMLButtonElement>(
+                                                  'button[data-key]',
+                                              ) ?? [],
+                                          ).find((button) => button.dataset.key === previousKey)
+                                        : null
+                                    if (row) row.focus()
+                                    else document.getElementById('admin-title')?.focus()
+                                })
+                            }}
+                        >
+                            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{ui.message('Back to list')}</span>
+                        </ShadcnButton>
+                    </div>
                     <ReviewDetail
                         item={selectedItem}
                         onApprove={approve}
@@ -987,14 +1218,22 @@ export function ReviewQueue() {
                     />
                 </div>
             </div>
+
             <UndoNotifications entries={undo.entries} undo={undo.undo} dismiss={undo.dismiss} />
-            {help && <ShortcutHelp close={() => setHelp(false)} />}
+            <ShortcutHelp open={help} onOpenChange={setHelp} />
         </section>
     )
 }
 
-function ShortcutHelp({ close }: { close: () => void }) {
+function ShortcutHelp({
+    open,
+    onOpenChange,
+}: {
+    open: boolean
+    onOpenChange: (open: boolean) => void
+}) {
     const ui = useAdminUi()
+    const theme = useAdminShellTheme()
     const shortcuts: [string, string][] = [
         ['J / ↓', 'Next item'],
         ['K / ↑', 'Previous item'],
@@ -1006,23 +1245,53 @@ function ShortcutHelp({ close }: { close: () => void }) {
         ['?', 'Keyboard shortcuts'],
     ]
     return (
-        <div
-            className="review-shortcuts"
-            role="dialog"
-            aria-label={ui.message('Keyboard shortcuts')}
-        >
-            <h2>{ui.message('Keyboard shortcuts')}</h2>
-            <dl>
-                {shortcuts.map(([key, label]) => (
-                    <div key={key}>
-                        <dt>
-                            <kbd>{key}</kbd>
-                        </dt>
-                        <dd>{ui.message(label)}</dd>
+        <Dialog.Root open={open} onOpenChange={onOpenChange}>
+            <Dialog.Portal>
+                <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px]" />
+                <Dialog.Content
+                    data-shortcut-help="true"
+                    aria-describedby={undefined}
+                    className={cn(
+                        'shadcn-admin fixed top-1/2 left-1/2 z-50 min-h-0 w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 space-y-4 rounded-xl border border-[var(--sa-border)] bg-[var(--sa-card)] p-5 text-[var(--sa-card-foreground)] shadow-xl outline-none',
+                        theme === 'dark' && 'dark',
+                    )}
+                    lang={ui.language}
+                >
+                    <div className="flex items-center justify-between gap-2">
+                        <Dialog.Title className="text-base font-semibold">
+                            {ui.message('Keyboard shortcuts')}
+                        </Dialog.Title>
+                        <Dialog.Close asChild>
+                            <ShadcnButton
+                                variant="ghost"
+                                size="icon"
+                                aria-label={ui.message('Close')}
+                            >
+                                <X className="h-4 w-4" />
+                            </ShadcnButton>
+                        </Dialog.Close>
                     </div>
-                ))}
-            </dl>
-            <DesignButton onClick={close}>{ui.message('Close')}</DesignButton>
-        </div>
+                    <dl className="divide-y divide-[var(--sa-border)] text-sm">
+                        {shortcuts.map(([key, label]) => (
+                            <div key={key} className="flex items-center justify-between gap-4 py-2">
+                                <dt>
+                                    <Kbd>{key}</Kbd>
+                                </dt>
+                                <dd className="text-[var(--sa-muted-foreground)]">
+                                    {ui.message(label)}
+                                </dd>
+                            </div>
+                        ))}
+                    </dl>
+                    <div className="flex justify-end">
+                        <Dialog.Close asChild>
+                            <ShadcnButton variant="outline" size="sm">
+                                {ui.message('Close')}
+                            </ShadcnButton>
+                        </Dialog.Close>
+                    </div>
+                </Dialog.Content>
+            </Dialog.Portal>
+        </Dialog.Root>
     )
 }

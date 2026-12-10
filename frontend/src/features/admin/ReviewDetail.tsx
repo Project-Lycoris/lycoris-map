@@ -1,13 +1,32 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, type UseQueryResult } from '@tanstack/react-query'
+import { Check, ClipboardCheck, ExternalLink, Pencil, X } from 'lucide-react'
 import { ApiError } from '@/shared/api/ApiError'
 import { markerTextSchema, type MarkerText } from '@/shared/api/markerWrites'
-import { DesignButton } from '@/shared/ui/design-primitives'
 import { readAccountPlace } from '@/shared/api/privatePlaces'
 import type { Marker } from '@/shared/api/markers'
 import { FacilityTags } from '@/features/places/FacilityTags'
 import { VenueTag } from '@/features/places/VenueTag'
 import { categoryLabels, openingHours, publicImageUrl } from '@/features/places/model'
+import { cn } from '@/shared/lib/cn'
+import {
+    Alert,
+    Badge,
+    Card,
+    CardContent,
+    CardFooter,
+    CardHeader,
+    Kbd,
+    NativeSelect,
+    ShadcnButton,
+    Table,
+    TableBody,
+    TableCell,
+    TableHead,
+    TableHeader,
+    TableRow,
+    Textarea,
+} from './shadcn/primitives'
 import { useAdminUi } from './ui'
 import { useAdminWork } from './work'
 import { draftFromMarker, MarkerFields } from './MarkerEditor'
@@ -60,7 +79,20 @@ export function ReviewDetail({
     versionConflicted?: boolean
     conflictedMarkerVersion?: number | undefined
 }) {
-    if (!item) return <aside className="review-detail review-detail-empty" aria-label="Details" />
+    const ui = useAdminUi()
+    if (!item)
+        return (
+            <aside aria-label={ui.message('Review details')}>
+                <Card className="flex min-h-72 flex-col items-center justify-center gap-2.5 p-8 text-center">
+                    <span className="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--sa-muted)] text-[var(--sa-muted-foreground)]">
+                        <ClipboardCheck className="h-5 w-5" aria-hidden="true" />
+                    </span>
+                    <p className="text-sm text-[var(--sa-muted-foreground)]">
+                        {ui.message('Select an item from the list to view details.')}
+                    </p>
+                </Card>
+            </aside>
+        )
     return (
         <DetailBody
             key={item.key}
@@ -158,91 +190,127 @@ function DetailBody({
     }
     return (
         <aside className="review-detail" aria-label={ui.message('Review details')}>
-            <header className="review-detail-header">
-                <p className="review-kind">{ui.message(kindLabelFor(item))}</p>
-                <h2>{title}</h2>
-                <p className="admin-meta">
-                    #{item.kind === 'marker' ? item.id : item.markerId} ·{' '}
-                    {ui.message('Submitted by')} {item.submitter}
-                </p>
-                <p className="admin-meta">
-                    <time dateTime={item.createdAt} title={fullTime(item.createdAt, ui.language)}>
-                        {relativeTime(item.createdAt, ui.language)}
-                    </time>
-                    {' · '}
-                    {fullTime(item.createdAt, ui.language)}
-                </p>
-            </header>
-            <div className="review-detail-body">
-                {stale && (
-                    <p className="review-stale" role="alert">
-                        {ui.message(
-                            'This place changed after the proposal was submitted. The proposal is out of date and can only be rejected.',
-                        )}
-                    </p>
-                )}
-                {item.kind === 'marker' && <NewPlaceDetail item={item} />}
-                {item.kind === 'edit' && <EditDetail item={item} current={current} />}
-                {item.kind === 'image' && <ImageDetail item={item} />}
-                <ModerationTimeline markerId={itemMarkerId(item)} />
-            </div>
-            <footer className="review-detail-actions">
-                <DesignButton
-                    onClick={() => onApprove(item)}
-                    disabled={approveDisabled}
-                    aria-keyshortcuts="a"
-                    aria-label={ui.message('Approve')}
-                >
-                    {ui.message('Approve')} <kbd aria-hidden="true">A</kbd>
-                </DesignButton>
-                <DesignButton
-                    ref={rejectTrigger}
-                    onClick={() => {
-                        setEditing(false)
-                        setRejecting(true)
-                    }}
-                    disabled={versionConflicted}
-                    aria-keyshortcuts="r"
-                    aria-label={ui.message('Reject')}
-                >
-                    {ui.message('Reject')} <kbd aria-hidden="true">R</kbd>
-                </DesignButton>
-                {item.kind !== 'image' && (
-                    <DesignButton
-                        onClick={() => {
-                            setRejecting(false)
-                            setEditing(true)
-                        }}
+            <Card className="overflow-clip">
+                <CardHeader className="space-y-2 border-b border-[var(--sa-border)] pb-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant="secondary">{ui.message(kindLabelFor(item))}</Badge>
+                    </div>
+                    <h2 className="text-lg font-semibold leading-snug tracking-tight break-words sm:text-xl">
+                        {title}
+                    </h2>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--sa-muted-foreground)]">
+                        <span className="font-mono">
+                            #{item.kind === 'marker' ? item.id : item.markerId}
+                        </span>
+                        <span>·</span>
+                        <span>
+                            {ui.message('Submitted by')} {item.submitter}
+                        </span>
+                        <span>·</span>
+                        <time
+                            dateTime={item.createdAt}
+                            title={fullTime(item.createdAt, ui.language)}
+                        >
+                            {relativeTime(item.createdAt, ui.language)}
+                        </time>
+                        <span className="hidden sm:inline">
+                            · {fullTime(item.createdAt, ui.language)}
+                        </span>
+                    </div>
+                </CardHeader>
+                <CardContent className="space-y-5 pt-5">
+                    {stale && (
+                        <Alert variant="warning" role="alert">
+                            {ui.message(
+                                'This place changed after the proposal was submitted. The proposal is out of date and can only be rejected.',
+                            )}
+                        </Alert>
+                    )}
+                    {item.kind === 'marker' && <NewPlaceDetail item={item} />}
+                    {item.kind === 'edit' && <EditDetail item={item} current={current} />}
+                    {item.kind === 'image' && <ImageDetail item={item} />}
+                    <ModerationTimeline markerId={itemMarkerId(item)} />
+                </CardContent>
+                <CardFooter className="sticky bottom-0 z-10 rounded-b-xl bg-[var(--sa-card)]/95 backdrop-blur-sm">
+                    <ShadcnButton
+                        variant="default"
+                        size="sm"
+                        onClick={() => onApprove(item)}
                         disabled={approveDisabled}
-                        aria-keyshortcuts="e"
-                        aria-label={ui.message('Modify and approve')}
+                        aria-keyshortcuts="a"
+                        aria-label={ui.message('Approve')}
                     >
-                        {ui.message('Modify and approve')} <kbd aria-hidden="true">E</kbd>
-                    </DesignButton>
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{ui.message('Approve')}</span>
+                        <Kbd aria-hidden="true" className="hidden sm:inline-flex">
+                            A
+                        </Kbd>
+                    </ShadcnButton>
+                    <ShadcnButton
+                        ref={rejectTrigger}
+                        variant="destructive"
+                        size="sm"
+                        onClick={() => {
+                            setEditing(false)
+                            setRejecting(true)
+                        }}
+                        disabled={versionConflicted}
+                        aria-keyshortcuts="r"
+                        aria-label={ui.message('Reject')}
+                    >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{ui.message('Reject')}</span>
+                        <Kbd aria-hidden="true" className="hidden sm:inline-flex">
+                            R
+                        </Kbd>
+                    </ShadcnButton>
+                    {item.kind !== 'image' && (
+                        <ShadcnButton
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                                setRejecting(false)
+                                setEditing(true)
+                            }}
+                            disabled={approveDisabled}
+                            aria-keyshortcuts="e"
+                            aria-label={ui.message('Modify and approve')}
+                        >
+                            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{ui.message('Modify and approve')}</span>
+                            <Kbd aria-hidden="true" className="hidden sm:inline-flex">
+                                E
+                            </Kbd>
+                        </ShadcnButton>
+                    )}
+                </CardFooter>
+                {rejecting && (
+                    <div className="border-t border-[var(--sa-border)] p-4 sm:p-5">
+                        <RejectPanel
+                            item={item}
+                            stale={stale}
+                            conflictedMarkerVersion={conflictedMarkerVersion}
+                            close={closeReject}
+                            submit={(reason, expectedVersion) => {
+                                setRejecting(false)
+                                onReject(item, reason, expectedVersion)
+                            }}
+                        />
+                    </div>
                 )}
-            </footer>
-            {rejecting && (
-                <RejectPanel
-                    item={item}
-                    stale={stale}
-                    conflictedMarkerVersion={conflictedMarkerVersion}
-                    close={closeReject}
-                    submit={(reason, expectedVersion) => {
-                        setRejecting(false)
-                        onReject(item, reason, expectedVersion)
-                    }}
-                />
-            )}
-            {editing && (
-                <ApproveWithChanges
-                    item={item}
-                    disabled={approveDisabled}
-                    close={() => setEditing(false)}
-                    submit={(changes, expectedVersion) =>
-                        onApproveWithChanges(item, changes, expectedVersion)
-                    }
-                />
-            )}
+                {editing && (
+                    <div className="border-t border-[var(--sa-border)] p-4 sm:p-5">
+                        <ApproveWithChanges
+                            item={item}
+                            disabled={approveDisabled}
+                            close={() => setEditing(false)}
+                            submit={(changes, expectedVersion) =>
+                                onApproveWithChanges(item, changes, expectedVersion)
+                            }
+                        />
+                    </div>
+                )}
+            </Card>
         </aside>
     )
 }
@@ -260,10 +328,17 @@ function SubmitterStats({ item }: { item: ReviewItem }) {
         stats = item.stats
     if (!stats) return null
     return (
-        <p className="review-stats">
-            {ui.message('Approved')} {stats.approved} / {ui.message('Rejected')} {stats.rejected} /{' '}
-            {ui.message('Pending')} {stats.pending}
-        </p>
+        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--sa-muted-foreground)]">
+            <Badge variant="success">
+                {ui.message('Approved')} {stats.approved}
+            </Badge>
+            <Badge variant="destructive">
+                {ui.message('Rejected')} {stats.rejected}
+            </Badge>
+            <Badge variant="warning">
+                {ui.message('Pending')} {stats.pending}
+            </Badge>
+        </div>
     )
 }
 
@@ -272,44 +347,75 @@ function NewPlaceDetail({ item }: { item: Extract<ReviewItem, { kind: 'marker' }
         marker = item.marker,
         image = publicImageUrl(marker.markImage)
     return (
-        <>
-            <div className="review-tags">
+        <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
                 <FacilityTags place={marker} />
                 <VenueTag place={marker} />
-                <span>{ui.message(categoryLabels[marker.category])}</span>
-                <span>{ui.message(marker.isPublic ? 'Public' : 'Private')}</span>
+                <Badge variant="outline">{ui.message(categoryLabels[marker.category])}</Badge>
+                <Badge variant="secondary">
+                    {ui.message(marker.isPublic ? 'Public' : 'Private')}
+                </Badge>
             </div>
-            {marker.description && <p className="admin-description">{marker.description}</p>}
-            <dl className="review-facts">
+            {marker.description && (
+                <p className="rounded-lg bg-[var(--sa-muted)]/50 p-3 text-sm leading-relaxed break-words whitespace-pre-wrap text-[var(--sa-foreground)] [overflow-wrap:anywhere]">
+                    {marker.description}
+                </p>
+            )}
+            <dl className="grid grid-cols-1 gap-3 rounded-lg border border-[var(--sa-border)] p-3.5 text-sm sm:grid-cols-2">
                 <div>
-                    <dt>{ui.message('Opening hours')}</dt>
-                    <dd>{openingHours(marker, ui.language)}</dd>
+                    <dt className="text-xs font-medium text-[var(--sa-muted-foreground)]">
+                        {ui.message('Opening hours')}
+                    </dt>
+                    <dd className="mt-0.5 font-medium">{openingHours(marker, ui.language)}</dd>
                 </div>
                 <div>
-                    <dt>{ui.message('Opening hours note')}</dt>
-                    <dd>{marker.openingHoursNote || '—'}</dd>
+                    <dt className="text-xs font-medium text-[var(--sa-muted-foreground)]">
+                        {ui.message('Opening hours note')}
+                    </dt>
+                    <dd className="mt-0.5 break-words">{marker.openingHoursNote || '—'}</dd>
                 </div>
-                <div>
-                    <dt>{ui.message('Coordinates')}</dt>
-                    <dd>
+                <div className="sm:col-span-2">
+                    <dt className="text-xs font-medium text-[var(--sa-muted-foreground)]">
+                        {ui.message('Coordinates')}
+                    </dt>
+                    <dd className="mt-0.5 font-mono text-xs text-[var(--sa-muted-foreground)]">
                         {marker.lat}, {marker.lng}
                     </dd>
                 </div>
             </dl>
-            <p className="admin-meta">
-                {ui.message('Submitted by')} {marker.username}
-            </p>
-            <SubmitterStats item={item} />
-            <PlaceMapPreview lat={marker.lat} lng={marker.lng} title={marker.title} />
-            <a href={`/maps?markerId=${marker.id}`} target="_blank" rel="noreferrer">
-                {ui.message('Open in map')}
-            </a>
+            <div className="space-y-2">
+                <p className="text-xs text-[var(--sa-muted-foreground)]">
+                    {ui.message('Submitted by')} {marker.username}
+                </p>
+                <SubmitterStats item={item} />
+            </div>
+            <div className="space-y-2">
+                <PlaceMapPreview lat={marker.lat} lng={marker.lng} title={marker.title} />
+                <a
+                    href={`/maps?markerId=${marker.id}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--sa-border)] bg-[var(--sa-background)] px-3 text-xs font-medium text-[var(--sa-foreground)] no-underline transition-colors hover:bg-[var(--sa-accent)]"
+                >
+                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{ui.message('Open in map')}</span>
+                </a>
+            </div>
             {image && (
-                <a href={image} target="_blank" rel="noreferrer">
-                    <img className="admin-photo" src={image} alt={ui.message('Photo')} />
+                <a
+                    href={image}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="block w-fit overflow-hidden rounded-lg border border-[var(--sa-border)]"
+                >
+                    <img
+                        className="max-h-72 max-w-full object-contain"
+                        src={image}
+                        alt={ui.message('Photo')}
+                    />
                 </a>
             )}
-        </>
+        </div>
     )
 }
 
@@ -326,80 +432,127 @@ function EditDetail({
     const changed = rows.filter((row) => row.changed)
     const unchanged = rows.filter((row) => !row.changed)
     return (
-        <>
-            <h3>{ui.message('Current place')}</h3>
-            {current.isPending && <p role="status">{ui.message('Loading places…')}</p>}
-            {current.isError && (
-                <p role="alert">
-                    {ui.message('This place is unavailable.')}{' '}
-                    <DesignButton onClick={() => void current.refetch()}>
-                        {ui.message('Retry')}
-                    </DesignButton>
+        <div className="space-y-4">
+            <h3 className="text-xs font-semibold tracking-wider text-[var(--sa-muted-foreground)] uppercase">
+                {ui.message('Current place')}
+            </h3>
+            {current.isPending && (
+                <p role="status" className="text-sm text-[var(--sa-muted-foreground)]">
+                    {ui.message('Loading places…')}
                 </p>
+            )}
+            {current.isError && (
+                <Alert
+                    variant="destructive"
+                    role="alert"
+                    className="flex items-center justify-between gap-2"
+                >
+                    <span>{ui.message('This place is unavailable.')}</span>
+                    <ShadcnButton
+                        variant="outline"
+                        size="xs"
+                        onClick={() => void current.refetch()}
+                    >
+                        {ui.message('Retry')}
+                    </ShadcnButton>
+                </Alert>
             )}
             {current.data && (
                 <>
-                    <p className="review-current-title">{current.data.title}</p>
+                    <p className="text-sm font-medium">{current.data.title}</p>
                     {current.data.contentLanguage !== edit.language && (
-                        <p className="admin-meta">
+                        <p className="text-xs text-[var(--sa-muted-foreground)]">
                             {ui.message(
                                 'Original content shown because this translation is unavailable.',
                             )}
                         </p>
                     )}
                     {changed.length ? (
-                        <table className="review-compare">
-                            <caption className="sr-only">{ui.message('Proposed changes')}</caption>
-                            <thead>
-                                <tr>
-                                    <th scope="col">{ui.message('Field')}</th>
-                                    <th scope="col">{ui.message('Current')}</th>
-                                    <th scope="col">{ui.message('Proposed')}</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {changed.map((row) => (
-                                    <tr key={row.key} className="review-changed">
-                                        <th scope="row">{ui.message(row.label)}</th>
-                                        <td>
-                                            <span className="review-old">{row.current}</span>
-                                            <span aria-hidden="true"> → </span>
-                                            <span className="sr-only">
-                                                {' '}
-                                                {ui.message('changed to')}{' '}
-                                            </span>
-                                        </td>
-                                        <td>
-                                            <span className="review-new">{row.proposed}</span>
-                                        </td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
+                        <div className="overflow-hidden rounded-lg border border-[var(--sa-border)]">
+                            <Table className="table-fixed">
+                                <caption className="sr-only">
+                                    {ui.message('Proposed changes')}
+                                </caption>
+                                <TableHeader>
+                                    <TableRow>
+                                        <TableHead scope="col" className="w-24 sm:w-32">
+                                            {ui.message('Field')}
+                                        </TableHead>
+                                        <TableHead scope="col">{ui.message('Current')}</TableHead>
+                                        <TableHead scope="col">{ui.message('Proposed')}</TableHead>
+                                    </TableRow>
+                                </TableHeader>
+                                <TableBody>
+                                    {changed.map((row) => (
+                                        <TableRow key={row.key}>
+                                            <th
+                                                scope="row"
+                                                className="bg-[var(--sa-warning-soft)]/60 p-3 text-left align-top text-xs font-medium break-words text-[var(--sa-warning-text)] [overflow-wrap:anywhere]"
+                                            >
+                                                {ui.message(row.label)}
+                                            </th>
+                                            <TableCell className="align-top break-words [overflow-wrap:anywhere]">
+                                                <span className="text-[var(--sa-destructive-text)] line-through">
+                                                    {row.current}
+                                                </span>
+                                                <span
+                                                    aria-hidden="true"
+                                                    className="mx-1 text-[var(--sa-muted-foreground)]"
+                                                >
+                                                    →
+                                                </span>
+                                                <span className="sr-only">
+                                                    {' '}
+                                                    {ui.message('changed to')}{' '}
+                                                </span>
+                                            </TableCell>
+                                            <TableCell className="align-top break-words [overflow-wrap:anywhere]">
+                                                <span className="inline-block max-w-full rounded bg-[var(--sa-success-soft)] px-1.5 py-0.5 text-[var(--sa-success-text)]">
+                                                    {row.proposed}
+                                                </span>
+                                            </TableCell>
+                                        </TableRow>
+                                    ))}
+                                </TableBody>
+                            </Table>
+                        </div>
                     ) : (
-                        <p>{ui.message('No changes in this proposal.')}</p>
+                        <p className="text-sm text-[var(--sa-muted-foreground)]">
+                            {ui.message('No changes in this proposal.')}
+                        </p>
                     )}
                     {unchanged.length > 0 && (
-                        <details className="review-unchanged">
-                            <summary>
+                        <details className="rounded-lg border border-[var(--sa-border)]">
+                            <summary className="cursor-pointer px-3.5 py-2.5 text-xs font-medium text-[var(--sa-muted-foreground)] hover:text-[var(--sa-foreground)]">
                                 {unchanged.length} {ui.message('other fields unchanged')}
                             </summary>
-                            <table className="review-compare">
-                                <tbody>
-                                    {unchanged.map((row) => (
-                                        <tr key={row.key}>
-                                            <th scope="row">{ui.message(row.label)}</th>
-                                            <td>{row.current}</td>
-                                            <td>{row.proposed}</td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
+                            <div className="border-t border-[var(--sa-border)]">
+                                <Table>
+                                    <TableBody>
+                                        {unchanged.map((row) => (
+                                            <TableRow key={row.key}>
+                                                <th
+                                                    scope="row"
+                                                    className="p-3 text-left text-xs font-medium whitespace-nowrap text-[var(--sa-muted-foreground)]"
+                                                >
+                                                    {ui.message(row.label)}
+                                                </th>
+                                                <TableCell className="text-xs break-words">
+                                                    {row.current}
+                                                </TableCell>
+                                                <TableCell className="text-xs break-words">
+                                                    {row.proposed}
+                                                </TableCell>
+                                            </TableRow>
+                                        ))}
+                                    </TableBody>
+                                </Table>
+                            </div>
                         </details>
                     )}
                 </>
             )}
-        </>
+        </div>
     )
 }
 
@@ -415,45 +568,71 @@ function ImageDetail({ item }: { item: Extract<ReviewItem, { kind: 'image' }> })
                 work.run((s) => readAccountPlace(String(item.markerId), 'zh', s), signal),
         })
     return (
-        <>
+        <div className="space-y-4">
             {image ? (
-                <a href={image} target="_blank" rel="noreferrer" className="review-image-link">
+                <a
+                    href={image}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="block w-fit overflow-hidden rounded-lg border border-[var(--sa-border)]"
+                >
                     <img
-                        className="admin-photo review-photo"
+                        className="max-h-80 max-w-full object-contain"
                         src={image}
                         alt={ui.message('Photo')}
                     />
                 </a>
             ) : (
-                <p>{ui.message('Image unavailable.')}</p>
+                <p className="text-sm text-[var(--sa-muted-foreground)]">
+                    {ui.message('Image unavailable.')}
+                </p>
             )}
             <p>
-                <a href={`/maps?markerId=${item.markerId}`} target="_blank" rel="noreferrer">
-                    {item.title}
+                <a
+                    href={`/maps?markerId=${item.markerId}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--sa-foreground)] underline underline-offset-4 hover:opacity-80"
+                >
+                    <span>{item.title}</span>
+                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                 </a>
             </p>
-            <p className="admin-meta">
-                {ui.message('Submitted by')} {item.submitter}
-            </p>
-            <SubmitterStats item={item} />
+            <div className="space-y-2">
+                <p className="text-xs text-[var(--sa-muted-foreground)]">
+                    {ui.message('Submitted by')} {item.submitter}
+                </p>
+                <SubmitterStats item={item} />
+            </div>
             {current.data && current.data.photos?.length ? (
-                <>
-                    <h3>{ui.message('Existing photos')}</h3>
-                    <ul className="review-album">
+                <div className="space-y-2">
+                    <h3 className="text-xs font-semibold tracking-wider text-[var(--sa-muted-foreground)] uppercase">
+                        {ui.message('Existing photos')}
+                    </h3>
+                    <ul className="grid grid-cols-3 gap-2 sm:grid-cols-4">
                         {current.data.photos.map((photo) => {
                             const src = publicImageUrl(photo.url)
                             return src ? (
                                 <li key={photo.id}>
-                                    <a href={src} target="_blank" rel="noreferrer">
-                                        <img src={src} alt={ui.message('Photo')} />
+                                    <a
+                                        href={src}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="block overflow-hidden rounded-lg border border-[var(--sa-border)]"
+                                    >
+                                        <img
+                                            className="aspect-square w-full object-cover"
+                                            src={src}
+                                            alt={ui.message('Photo')}
+                                        />
                                     </a>
                                 </li>
                             ) : null
                         })}
                     </ul>
-                </>
+                </div>
             ) : null}
-        </>
+        </div>
     )
 }
 
@@ -511,7 +690,7 @@ export function RejectPanel({
     const reasonLength = Array.from(reason).length
     return (
         <section
-            className="review-reject"
+            className="space-y-3 rounded-lg border border-[var(--sa-border)] bg-[var(--sa-muted)]/40 p-4"
             aria-label={ui.message('Reject reason')}
             onKeyDown={(event) => {
                 if (
@@ -526,39 +705,45 @@ export function RejectPanel({
                 }
             }}
         >
-            <h3>{ui.message('Reject reason')}</h3>
-            <div className="admin-actions">
+            <h3 className="text-sm font-semibold">{ui.message('Reject reason')}</h3>
+            <div className="flex flex-wrap gap-1.5">
                 {reasons.map((value, index) => (
-                    <DesignButton
+                    <ShadcnButton
                         key={value}
                         ref={index === 0 ? first : undefined}
+                        variant={activeQuick === value ? 'default' : 'outline'}
+                        size="xs"
                         aria-pressed={activeQuick === value}
                         onClick={() => setQuick(activeQuick === value ? '' : value)}
                     >
                         {ui.message(value)}
-                    </DesignButton>
+                    </ShadcnButton>
                 ))}
             </div>
-            <label className="admin-field">
-                {ui.message('Reason (optional)')}
-                <textarea
+            <label className="grid gap-1.5 text-xs font-medium text-[var(--sa-foreground)]">
+                <span>{ui.message('Reason (optional)')}</span>
+                <Textarea
                     rows={3}
                     maxLength={500}
                     value={text}
                     onChange={(event) => setText(event.target.value)}
                 />
             </label>
-            <p className="admin-meta">
+            <p className="text-xs text-[var(--sa-muted-foreground)]">
                 {ui.message('Enter confirms; Shift+Enter adds a line.')} {reasonLength}/500
             </p>
-            <div className="admin-actions">
-                <DesignButton
+            <div className="flex flex-wrap items-center gap-2">
+                <ShadcnButton
+                    variant="destructive"
+                    size="sm"
                     disabled={reasonLength > 500 || baseConflicted}
                     onClick={() => submit(reason, baseVersion)}
                 >
                     {ui.message('Confirm reject')}
-                </DesignButton>
-                <DesignButton onClick={close}>{ui.message('Cancel')}</DesignButton>
+                </ShadcnButton>
+                <ShadcnButton variant="outline" size="sm" onClick={close}>
+                    {ui.message('Cancel')}
+                </ShadcnButton>
             </div>
         </section>
     )
@@ -602,9 +787,13 @@ function ApproveWithChanges({
         setError('')
     }
     return (
-        <section className="review-editor" aria-label={ui.message('Modify and approve')}>
-            <h3>{ui.message('Modify and approve')}</h3>
+        <section
+            className="space-y-4 rounded-lg border border-[var(--sa-border)] bg-[var(--sa-muted)]/40 p-4"
+            aria-label={ui.message('Modify and approve')}
+        >
+            <h3 className="text-sm font-semibold">{ui.message('Modify and approve')}</h3>
             <form
+                className="space-y-4"
                 onSubmit={(event) => {
                     event.preventDefault()
                     if (disabled || sending || hasConflict) return
@@ -628,45 +817,57 @@ function ApproveWithChanges({
                 }}
             >
                 <MarkerFields draft={draft} setDraft={setDraft} disabled={sending} />
-                <label className="admin-field">
-                    {ui.message('Visibility')}
-                    <select
-                        value={draft.isPublic ? 'public' : 'private'}
-                        onChange={(event) =>
-                            setDraft({ ...draft, isPublic: event.target.value === 'public' })
-                        }
-                    >
-                        <option value="public">{ui.message('Public')}</option>
-                        <option value="private">{ui.message('Private')}</option>
-                    </select>
-                </label>
-                <label className="admin-field">
-                    {ui.message('Language')}
-                    <select
-                        value={draft.language}
-                        onChange={(event) =>
-                            setDraft({
-                                ...draft,
-                                language: event.target.value === 'en' ? 'en' : 'zh',
-                            })
-                        }
-                    >
-                        <option value="zh">中文</option>
-                        <option value="en">English</option>
-                    </select>
-                </label>
-                <div className="admin-actions">
-                    <DesignButton type="submit" disabled={sending || disabled || hasConflict}>
-                        {ui.message('Approve with changes')}
-                    </DesignButton>
-                    {canReloadLatest && (
-                        <DesignButton onClick={reloadLatest}>
-                            {ui.message('Load latest changes')}
-                        </DesignButton>
-                    )}
-                    <DesignButton onClick={close}>{ui.message('Cancel')}</DesignButton>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className="grid gap-1.5 text-xs font-medium text-[var(--sa-foreground)]">
+                        <span>{ui.message('Visibility')}</span>
+                        <NativeSelect
+                            value={draft.isPublic ? 'public' : 'private'}
+                            onChange={(event) =>
+                                setDraft({ ...draft, isPublic: event.target.value === 'public' })
+                            }
+                        >
+                            <option value="public">{ui.message('Public')}</option>
+                            <option value="private">{ui.message('Private')}</option>
+                        </NativeSelect>
+                    </label>
+                    <label className="grid gap-1.5 text-xs font-medium text-[var(--sa-foreground)]">
+                        <span>{ui.message('Language')}</span>
+                        <NativeSelect
+                            value={draft.language}
+                            onChange={(event) =>
+                                setDraft({
+                                    ...draft,
+                                    language: event.target.value === 'en' ? 'en' : 'zh',
+                                })
+                            }
+                        >
+                            <option value="zh">中文</option>
+                            <option value="en">English</option>
+                        </NativeSelect>
+                    </label>
                 </div>
-                {error && <p role="alert">{ui.message(error)}</p>}
+                <div className={cn('flex flex-wrap items-center gap-2 pt-1')}>
+                    <ShadcnButton
+                        type="submit"
+                        size="sm"
+                        disabled={sending || disabled || hasConflict}
+                    >
+                        {ui.message('Approve with changes')}
+                    </ShadcnButton>
+                    {canReloadLatest && (
+                        <ShadcnButton variant="outline" size="sm" onClick={reloadLatest}>
+                            {ui.message('Load latest changes')}
+                        </ShadcnButton>
+                    )}
+                    <ShadcnButton variant="outline" size="sm" onClick={close}>
+                        {ui.message('Cancel')}
+                    </ShadcnButton>
+                </div>
+                {error && (
+                    <Alert variant="destructive" role="alert">
+                        {ui.message(error)}
+                    </Alert>
+                )}
             </form>
         </section>
     )

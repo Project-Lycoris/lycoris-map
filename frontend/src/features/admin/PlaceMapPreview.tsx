@@ -8,7 +8,7 @@ export function PlaceMapPreview({ lat, lng, title }: { lat: number; lng: number;
     const ui = useAdminUi()
     return (
         <div
-            className="review-map"
+            className="admin-map-preview h-48 w-full overflow-hidden rounded-lg border border-[var(--sa-border)] bg-[var(--sa-muted)] sm:h-52"
             role="img"
             aria-label={`${ui.message('Location preview')}: ${title}`}
         >
@@ -22,7 +22,7 @@ export function PlaceMapPreview({ lat, lng, title }: { lat: number; lng: number;
                 keyboard={false}
                 zoomControl={false}
                 attributionControl={false}
-                className="review-map-canvas"
+                className="h-full w-full"
             >
                 <AttributionControl prefix={false} />
                 <TileLayer
@@ -32,7 +32,7 @@ export function PlaceMapPreview({ lat, lng, title }: { lat: number; lng: number;
                 <CircleMarker
                     center={[lat, lng]}
                     radius={9}
-                    pathOptions={{ color: '#65558f', fillColor: '#eaddff', fillOpacity: 1 }}
+                    pathOptions={{ color: '#2563eb', fillColor: '#dbeafe', fillOpacity: 1 }}
                 />
             </MapContainer>
         </div>

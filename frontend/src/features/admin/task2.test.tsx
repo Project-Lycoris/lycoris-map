@@ -319,9 +319,9 @@ it('paginates the audit log and links events to their target', async () => {
     })
     mount('/admin/log')
     await screen.findByText('Approved with changes')
-    expect(screen.getAllByRole('button', { name: /erin/ })).toHaveLength(2)
+    expect(screen.getAllByRole('link', { name: /erin/ })).toHaveLength(2)
     expect(screen.getByText('Account disabled')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /erin.*Approved with changes/s }))
+    fireEvent.click(screen.getByRole('link', { name: /erin.*Approved with changes/s }))
     await waitFor(() =>
         expect(screen.getByTestId('location')).toHaveTextContent('/admin/all?markerId=1'),
     )
@@ -336,7 +336,7 @@ it('links user events to the user page search and tolerates a missing log route'
         items: [events[1]!],
     })
     mount('/admin/log')
-    fireEvent.click(await screen.findByRole('button', { name: /erin/ }))
+    fireEvent.click(await screen.findByRole('link', { name: /erin/ }))
     await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/admin/usr?q=9'))
 
     cleanup()
@@ -357,7 +357,7 @@ it('jumps from the audit log to a place search in all places', async () => {
         items: [events[0]!],
     })
     mount('/admin/log')
-    fireEvent.click(await screen.findByRole('button', { name: /erin/ }))
+    fireEvent.click(await screen.findByRole('link', { name: /erin/ }))
     await waitFor(() => expect(api.searchMarkers).toHaveBeenCalled())
     expect(screen.getByTestId('location')).toHaveTextContent('/admin/all?markerId=1')
     expect(vi.mocked(api.searchMarkers).mock.calls.every(([filters]) => filters.q === '1')).toBe(
@@ -1002,9 +1002,9 @@ it('does not close a reopened marker A editor or discard its draft when an earli
         await Promise.resolve()
     })
     expect(screen.getByRole('region', { name: 'Edit place content' })).toBeInTheDocument()
-    expect(within(screen.getByRole('region', { name: 'Edit place content' })).getByLabelText(/Title/i)).toHaveValue(
-        'Fresh draft title',
-    )
+    expect(
+        within(screen.getByRole('region', { name: 'Edit place content' })).getByLabelText(/Title/i),
+    ).toHaveValue('Fresh draft title')
 })
 
 it('keeps a reopened editor draft intact when an earlier edit session returns 409', async () => {

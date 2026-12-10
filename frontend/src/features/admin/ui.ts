@@ -208,6 +208,19 @@ const messages = {
     'Loading analytics…': '正在加载统计数据…',
     'Traffic counters start accumulating after the upgraded backend is deployed.':
         '新版后端上线后将自动按日累计真实访问量数据。',
+    'Select an item from the list to view details.': '从列表中选择一条待审核内容查看详情。',
+    'Select a place from the list to view details.': '从列表中选择一个点位查看详情。',
+    'Manage accounts, review status, and reset credentials': '管理用户账号状态与密码重置',
+    'Browse, filter, and moderate all submitted places': '浏览、筛选并管理所有已提交的点位',
+    'Review pending places, edit proposals, and photos': '处理待审核的新增点位、内容修改与照片提交',
+    'Recent moderation actions across places and accounts': '查看近期针对点位与账号的管理操作记录',
+    Email: '邮箱',
+    Role: '角色',
+    Status: '状态',
+    Actor: '操作人',
+    Action: '操作',
+    Target: '对象',
+    Time: '时间',
 } as const
 export { messages as adminMessages }
 export function useAdminUi() {

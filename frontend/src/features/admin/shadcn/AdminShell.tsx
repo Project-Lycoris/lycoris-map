@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Link, NavLink, useLocation, useNavigate } from 'react-router'
 import { Dialog } from 'radix-ui'
 import {
@@ -24,6 +24,12 @@ import { Badge, Separator, ShadcnButton } from './primitives'
 
 const THEME_KEY = 'lycoris.admin.theme'
 const SIDEBAR_KEY = 'lycoris.admin.sidebar'
+
+const AdminThemeContext = createContext<'light' | 'dark'>('light')
+
+export function useAdminShellTheme() {
+    return useContext(AdminThemeContext)
+}
 
 type NavItem = {
     path: string
@@ -351,7 +357,7 @@ export function AdminShell({
 
             {/* Main content inset */}
             <div className="flex min-w-0 flex-1 flex-col bg-[var(--sa-background)]">
-                <header className="sticky top-0 z-30 flex h-16 shrink-0 items-center gap-3 border-b border-[var(--sa-border)] bg-[var(--sa-background)]/85 px-4 backdrop-blur-md sm:px-6">
+                <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-2 border-b border-[var(--sa-border)] bg-[var(--sa-background)]/90 px-3 backdrop-blur-md sm:h-16 sm:gap-3 sm:px-6">
                     <ShadcnButton
                         variant="outline"
                         size="icon"
@@ -379,7 +385,7 @@ export function AdminShell({
                         {currentSectionTitle}
                     </h1>
 
-                    <div className="ml-auto flex items-center gap-2">
+                    <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
                         <button
                             type="button"
                             onClick={() => {
@@ -387,13 +393,15 @@ export function AdminShell({
                                 setCommandOpen(true)
                             }}
                             aria-label={ui.message('Quick search')}
-                            className="hidden h-9 w-48 cursor-pointer items-center justify-between rounded-lg border border-[var(--sa-border)] bg-[var(--sa-muted)]/50 px-3 text-xs text-[var(--sa-muted-foreground)] transition-colors hover:bg-[var(--sa-accent)] sm:flex lg:w-64"
+                            className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-[var(--sa-border)] bg-[var(--sa-background)] text-xs text-[var(--sa-muted-foreground)] shadow-2xs transition-colors hover:bg-[var(--sa-accent)] hover:text-[var(--sa-accent-foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sa-ring)] sm:w-48 sm:justify-between sm:bg-[var(--sa-muted)]/50 sm:px-3 lg:w-64"
                         >
                             <span className="flex items-center gap-2 truncate">
-                                <Search className="h-3.5 w-3.5 shrink-0" />
-                                <span className="truncate">{ui.message('Quick search')}</span>
+                                <Search className="h-4 w-4 shrink-0 sm:h-3.5 sm:w-3.5" />
+                                <span className="hidden truncate sm:inline">
+                                    {ui.message('Quick search')}
+                                </span>
                             </span>
-                            <kbd className="pointer-events-none inline-flex h-5 items-center gap-0.5 rounded border border-[var(--sa-border)] bg-[var(--sa-background)] px-1.5 font-mono text-[10px] font-medium">
+                            <kbd className="pointer-events-none hidden h-5 items-center gap-0.5 rounded border border-[var(--sa-border)] bg-[var(--sa-background)] px-1.5 font-mono text-[10px] font-medium sm:inline-flex">
                                 <Command className="h-2.5 w-2.5" />K
                             </kbd>
                         </button>
@@ -423,7 +431,9 @@ export function AdminShell({
                     </div>
                 </header>
 
-                <main className="admin-page flex-1 px-4 py-6 sm:px-6">{children}</main>
+                <main className="flex-1 px-3 py-4 pb-24 sm:px-6 sm:py-6">
+                    <AdminThemeContext value={theme}>{children}</AdminThemeContext>
+                </main>
                 {footer}
             </div>
 
@@ -449,7 +459,7 @@ export function AdminShell({
                                 value={commandQuery}
                                 onChange={(event) => setCommandQuery(event.target.value)}
                                 placeholder={ui.message('Search commands or places…')}
-                                className="w-full border-0 bg-transparent text-sm text-[var(--sa-foreground)] outline-none placeholder:text-[var(--sa-muted-foreground)]"
+                                className="w-full border-0 bg-transparent text-base text-[var(--sa-foreground)] outline-none placeholder:text-[var(--sa-muted-foreground)] sm:text-sm"
                                 onKeyDown={(event) => {
                                     if (event.key === 'Enter' && commandQuery.trim()) {
                                         event.preventDefault()

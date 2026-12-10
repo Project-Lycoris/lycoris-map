@@ -10,13 +10,11 @@ import { Users } from './Users'
 import { AuditLog } from './AuditLog'
 import { OverviewDashboard } from './OverviewDashboard'
 import { AdminShell, useAdminTheme } from './shadcn/AdminShell'
-import { Card, CardContent, CardHeader, CardTitle } from './shadcn/primitives'
-import { DesignButton } from '@/shared/ui/design-primitives'
+import { Card, CardContent, CardHeader, CardTitle, ShadcnButton } from './shadcn/primitives'
 import { AuthForm } from '@/features/auth/AuthForm'
 import { useAccountFlow } from '@/features/auth/AccountFlow'
 import { cn } from '@/shared/lib/cn'
 import '@/features/auth/account.css'
-import './admin.css'
 import './shadcn/shadcn-admin.css'
 
 export default function AdminPage({ footer }: { footer?: ReactNode } = {}) {
@@ -140,7 +138,7 @@ export default function AdminPage({ footer }: { footer?: ReactNode } = {}) {
                                     )}
                                 </p>
                                 {state !== 'checking' && (
-                                    <DesignButton
+                                    <ShadcnButton
                                         onClick={() =>
                                             session.status === 'error'
                                                 ? void session.store?.refresh()
@@ -148,7 +146,7 @@ export default function AdminPage({ footer }: { footer?: ReactNode } = {}) {
                                         }
                                     >
                                         {ui.message('Try again')}
-                                    </DesignButton>
+                                    </ShadcnButton>
                                 )}
                             </CardContent>
                         )}

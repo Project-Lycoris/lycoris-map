@@ -1,4 +1,5 @@
-import { DesignButton } from '@/shared/ui/design-primitives'
+import { ChevronLeft, ChevronRight } from 'lucide-react'
+import { ShadcnButton } from './shadcn/primitives'
 import { useAdminUi } from './ui'
 
 export function Pagination({
@@ -14,16 +15,31 @@ export function Pagination({
 }) {
     const ui = useAdminUi()
     return (
-        <nav className="admin-pagination" aria-label={ui.message('Pages')}>
-            <DesignButton disabled={busy || page === 0} onClick={() => change(page - 1)}>
-                {ui.message('Previous')}
-            </DesignButton>
-            <span>
+        <nav
+            className="flex flex-wrap items-center justify-center gap-2"
+            aria-label={ui.message('Pages')}
+        >
+            <ShadcnButton
+                variant="outline"
+                size="sm"
+                disabled={busy || page === 0}
+                onClick={() => change(page - 1)}
+            >
+                <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{ui.message('Previous')}</span>
+            </ShadcnButton>
+            <span className="min-w-14 text-center text-xs font-medium text-[var(--sa-muted-foreground)] tabular-nums">
                 {page + 1} / {total}
             </span>
-            <DesignButton disabled={busy || page + 1 >= total} onClick={() => change(page + 1)}>
-                {ui.message('Next')}
-            </DesignButton>
+            <ShadcnButton
+                variant="outline"
+                size="sm"
+                disabled={busy || page + 1 >= total}
+                onClick={() => change(page + 1)}
+            >
+                <span>{ui.message('Next')}</span>
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </ShadcnButton>
         </nav>
     )
 }
