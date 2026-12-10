@@ -9,7 +9,7 @@ import {
     within,
 } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, useNavigate } from 'react-router'
 import { SessionProvider, useSessionStore } from '@/features/auth/SessionProvider'
 import type { SessionStore } from '@/features/auth/SessionStore'
 import { AccountFlowProvider } from '@/features/auth/AccountFlow'
@@ -21,11 +21,7 @@ import type { Marker } from '@/shared/api/markers'
 import { syntheticPlace } from '@/features/dev/placeFixtures'
 import * as api from './api'
 import { markerItem, type ReviewItem } from './reviewModel'
-import {
-    KEEPALIVE_BYTE_BUDGET,
-    KEEPALIVE_RESPONSE_TIMEOUT_MS,
-    useUndoQueue,
-} from './undoQueue'
+import { KEEPALIVE_BYTE_BUDGET, KEEPALIVE_RESPONSE_TIMEOUT_MS, useUndoQueue } from './undoQueue'
 import * as privatePlaces from '@/shared/api/privatePlaces'
 import AdminPage from './AdminPage'
 
@@ -1061,7 +1057,9 @@ it('keeps approval blocked without falsely labeling stale when a verdict refetch
     expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
     expect(screen.queryByText('Out of date')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
-    expect(screen.queryByRole('button', { name: /Proposal is out of date/ })).not.toBeInTheDocument()
+    expect(
+        screen.queryByRole('button', { name: /Proposal is out of date/ }),
+    ).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
 
     // Manual Refresh clears the failed check and retries cleanly, enabling Approve once v3 arrives.
@@ -1108,14 +1106,19 @@ it('does not preselect the stale rejection reason when a detail refetch fails wh
     // Advance the list query alone to v3 so ReviewQueue triggers a detail refetch, which fails
     // while React Query retains the cached v2 baseline data.
     await act(async () => {
-        await client.invalidateQueries({ queryKey: ['private'] , predicate: (q) => q.queryKey.includes('review') })
+        await client.invalidateQueries({
+            queryKey: ['private'],
+            predicate: (q) => q.queryKey.includes('review'),
+        })
     })
     await waitFor(() => expect(privatePlaces.readAccountPlace).toHaveBeenCalledTimes(2))
     await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled())
     expect(screen.getByRole('button', { name: 'Modify and approve' })).toBeDisabled()
     expect(screen.queryByText('Out of date')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
-    expect(screen.queryByRole('button', { name: /Proposal is out of date/ })).not.toBeInTheDocument()
+    expect(
+        screen.queryByRole('button', { name: /Proposal is out of date/ }),
+    ).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
 
     // Manual Refresh succeeds with v3 detail and re-enables approval cleanly.
@@ -1779,7 +1782,9 @@ it('does not cancel a queued bulk Reject for an edit when an in-flight Modify an
     mount('/admin?item=edit-70')
     await screen.findByRole('heading', { name: 'Place 9' })
     await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Edit reject survives approve 409' }))
+    fireEvent.click(
+        screen.getByRole('checkbox', { name: 'Select Edit reject survives approve 409' }),
+    )
 
     vi.useFakeTimers()
     try {
@@ -2006,7 +2011,9 @@ it('stays under Fetch keepalive byte budget on pagehide for oversized 50-item Ch
         await Promise.resolve()
     })
     const encoder = new TextEncoder()
-    const byteSizes = fetcher.mock.calls.map(([, init]) => encoder.encode(String(init.body)).byteLength)
+    const byteSizes = fetcher.mock.calls.map(
+        ([, init]) => encoder.encode(String(init.body)).byteLength,
+    )
     const totalKeepaliveBytes = byteSizes.reduce((sum, n) => sum + n, 0)
     const flushedCount = fetcher.mock.calls
         .map(([, init]) => JSON.parse(String(init.body)).items.length as number)
@@ -2311,10 +2318,20 @@ it('disables an already-open Modify and approve form if a refresh reports the un
         ])
     vi.mocked(privatePlaces.readAccountPlace)
         .mockResolvedValueOnce(
-            syntheticPlace({ id: 9, title: 'Open editor place', version: 1, reviewStatus: 'APPROVED' }),
+            syntheticPlace({
+                id: 9,
+                title: 'Open editor place',
+                version: 1,
+                reviewStatus: 'APPROVED',
+            }),
         )
         .mockResolvedValue(
-            syntheticPlace({ id: 9, title: 'Open editor place', version: 2, reviewStatus: 'REJECTED' }),
+            syntheticPlace({
+                id: 9,
+                title: 'Open editor place',
+                version: 2,
+                reviewStatus: 'REJECTED',
+            }),
         )
     mount('/admin?item=edit-54')
     await screen.findByRole('heading', { name: 'Open editor place' })
@@ -2344,12 +2361,16 @@ it('loads and enables approval for an edit targeting imported marker ID 0 throug
         }),
     ])
     vi.mocked(privatePlaces.readAccountPlace).mockRestore()
-    const fetcher = vi.fn().mockResolvedValue(
-        new Response(
-            JSON.stringify(syntheticPlace({ id: 0, title: 'Imported marker zero', version: 1 })),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-        ),
-    )
+    const fetcher = vi
+        .fn()
+        .mockResolvedValue(
+            new Response(
+                JSON.stringify(
+                    syntheticPlace({ id: 0, title: 'Imported marker zero', version: 1 }),
+                ),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        )
     vi.stubGlobal('fetch', fetcher)
     try {
         mount('/admin?item=edit-55')
@@ -2612,9 +2633,9 @@ it('aggregates unsent bytes across overlapping unmounted and mounted queues in b
 
 it('immediately reconciles a failed keepalive for a lock-waiting single decision without waiting for the session lock', async () => {
     const singleItem = markerItem(pendingMarker({ id: 77, title: 'Locked single', version: 5 }))
-    const fetcher = vi.fn().mockResolvedValueOnce(
-        new Response('service unavailable', { status: 503 }),
-    )
+    const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce(new Response('service unavailable', { status: 503 }))
     vi.stubGlobal('fetch', fetcher)
     let releaseLock!: () => void
     const lock = new Promise<void>((resolve) => {
@@ -3429,7 +3450,9 @@ it('acts on all checked items across filters during bulk approval instead of sil
         pendingMarker({ id: 1, title: 'Marker one', version: 2 }),
         pendingMarker({ id: 2, title: 'Marker two', version: 3 }),
     ])
-    vi.mocked(api.readImages).mockResolvedValue([imageProposal({ id: 5, markerTitle: 'Photo five' })])
+    vi.mocked(api.readImages).mockResolvedValue([
+        imageProposal({ id: 5, markerTitle: 'Photo five' }),
+    ])
     vi.mocked(api.batchModerate).mockImplementation(async (items) => ({
         results: items.map(({ id, kind }) => ({ id, kind, ok: true })),
     }))
@@ -3636,4 +3659,164 @@ it('accepts nullable baseContentCurrent in editSchema', () => {
         editProposal({ id: 99, baseMarkerVersion: null, baseContentCurrent: null }),
     )
     expect(parsed.baseContentCurrent).toBeNull()
+})
+
+it('returns cleanly to the list on narrow viewports when Back to list is clicked', async () => {
+    const originalMatchMedia = window.matchMedia
+    Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: vi.fn((query: string) => ({
+            matches: false,
+            media: query,
+            onchange: null,
+            addListener: vi.fn(),
+            removeListener: vi.fn(),
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+            dispatchEvent: vi.fn(),
+        })),
+    })
+    try {
+        vi.mocked(api.readPendingMarkers).mockResolvedValue([
+            syntheticPlace({ id: 901, title: 'Mobile place A', reviewStatus: 'PENDING' }),
+        ])
+        mount()
+        const row = await screen.findByRole('button', { name: /Mobile place A/ })
+        expect(screen.queryByRole('heading', { name: 'Mobile place A' })).not.toBeInTheDocument()
+        fireEvent.click(row)
+        await screen.findByRole('heading', { name: 'Mobile place A' })
+        fireEvent.click(screen.getByRole('button', { name: 'Back to list' }))
+        await waitFor(() =>
+            expect(
+                screen.queryByRole('heading', { name: 'Mobile place A' }),
+            ).not.toBeInTheDocument(),
+        )
+        // Re-selecting the same item opens its detail again.
+        fireEvent.click(screen.getByRole('button', { name: /Mobile place A/ }))
+        await screen.findByRole('heading', { name: 'Mobile place A' })
+    } finally {
+        Object.defineProperty(window, 'matchMedia', {
+            configurable: true,
+            writable: true,
+            value: originalMatchMedia,
+        })
+    }
+})
+
+it('does not trigger review shortcuts while the quick-search dialog is open', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        syntheticPlace({ id: 910, title: 'Protected place', reviewStatus: 'PENDING' }),
+    ])
+    mount('/admin/review')
+    await screen.findByRole('heading', { name: 'Protected place' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Quick search' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Quick search' })
+    // Move focus onto a button inside the dialog (not the search input) and press 'a'.
+    const closeBtn = within(dialog).getByRole('button', { name: 'Close' })
+    closeBtn.focus()
+    fireEvent.keyDown(closeBtn, { key: 'a' })
+
+    expect(screen.queryByText(/Approved/)).not.toBeInTheDocument()
+    fireEvent.click(closeBtn)
+    await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: 'Quick search' })).not.toBeInTheDocument(),
+    )
+    expect(screen.getByRole('heading', { name: 'Protected place' })).toBeInTheDocument()
+})
+
+it('does not overwrite URL navigation to a different review item', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        syntheticPlace({ id: 950, title: 'Nav place A', reviewStatus: 'PENDING' }),
+        syntheticPlace({ id: 951, title: 'Nav place B', reviewStatus: 'PENDING' }),
+    ])
+    let navigateFn: ReturnType<typeof useNavigate> | null = null
+    function NavProbe() {
+        navigateFn = useNavigate()
+        return null
+    }
+    client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+    render(
+        <MemoryRouter initialEntries={['/admin/review?item=marker-950']}>
+            <QueryClientProvider client={client}>
+                <LanguageProvider initialPreference="en">
+                    <SessionProvider>
+                        <StoreProbe />
+                        <NavProbe />
+                        <AccountFlowProvider>
+                            <AdminPage />
+                        </AccountFlowProvider>
+                    </SessionProvider>
+                </LanguageProvider>
+            </QueryClientProvider>
+        </MemoryRouter>,
+    )
+    await screen.findByRole('heading', { name: 'Nav place A' })
+
+    act(() => {
+        void navigateFn?.('/admin/review?item=marker-951')
+    })
+    await screen.findByRole('heading', { name: 'Nav place B' })
+})
+
+it('clears stale batch rejection reason when selection is cleared', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        syntheticPlace({ id: 920, title: 'Batch A', reviewStatus: 'PENDING' }),
+        syntheticPlace({ id: 921, title: 'Batch B', reviewStatus: 'PENDING' }),
+    ])
+    mount('/admin/review')
+    await screen.findByRole('heading', { name: 'Batch A' })
+
+    fireEvent.click(screen.getByLabelText('Select Batch A'))
+    const bulk = screen.getByRole('region', { name: 'Bulk actions' })
+    fireEvent.click(within(bulk).getByRole('button', { name: 'Reject' }))
+    fireEvent.change(within(bulk).getByLabelText('Shared reason (optional)'), {
+        target: { value: 'Old stale reason' },
+    })
+    fireEvent.click(within(bulk).getByRole('button', { name: 'Clear selection' }))
+
+    // Re-selecting a different item should not reopen the reject panel with the old reason.
+    fireEvent.click(screen.getByLabelText('Select Batch B'))
+    const bulkAgain = screen.getByRole('region', { name: 'Bulk actions' })
+    expect(within(bulkAgain).queryByLabelText('Shared reason (optional)')).not.toBeInTheDocument()
+    fireEvent.click(within(bulkAgain).getByRole('button', { name: 'Reject' }))
+    expect(within(bulkAgain).getByLabelText('Shared reason (optional)')).toHaveValue('')
+})
+
+it('respects Back to list without immediately reopening on wide viewports', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        syntheticPlace({ id: 930, title: 'Wide place A', reviewStatus: 'PENDING' }),
+    ])
+    mount('/admin/review')
+    await screen.findByRole('heading', { name: 'Wide place A' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Back to list' }))
+    await waitFor(() =>
+        expect(screen.queryByRole('heading', { name: 'Wide place A' })).not.toBeInTheDocument(),
+    )
+})
+
+it('opens keyboard shortcuts in a modal dialog and closes via Escape or Close', async () => {
+    vi.mocked(api.readPendingMarkers).mockResolvedValue([
+        syntheticPlace({ id: 940, title: 'Dialog place', reviewStatus: 'PENDING' }),
+    ])
+    mount('/admin/review')
+    await screen.findByRole('heading', { name: 'Dialog place' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Keyboard shortcuts' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Keyboard shortcuts' })
+    expect(dialog).toBeInTheDocument()
+
+    // Pressing 'a' while shortcuts dialog is open must not approve the item behind it.
+    const closeButtons = within(dialog).getAllByRole('button', { name: 'Close' })
+    fireEvent.keyDown(closeButtons[0]!, { key: 'a' })
+    expect(screen.queryByText(/Approved/)).not.toBeInTheDocument()
+
+    fireEvent.click(closeButtons[0]!)
+    await waitFor(() =>
+        expect(
+            screen.queryByRole('dialog', { name: 'Keyboard shortcuts' }),
+        ).not.toBeInTheDocument(),
+    )
 })

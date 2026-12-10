@@ -2,13 +2,15 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { useQueryClient } from '@tanstack/react-query'
 import { ApiError } from '@/shared/api/ApiError'
 import { privateKeys, publicKeys } from '@/shared/query/keys'
-import { DesignButton } from '@/shared/ui/design-primitives'
+import { AlertTriangle, Info } from 'lucide-react'
+import { Alert, Card, CardFooter, CardHeader, CardTitle, ShadcnButton } from './shadcn/primitives'
 import { useAdminAccess } from './useAdminAccess'
 import { useAdminUi } from './ui'
 type Admin = ReturnType<typeof useAdminAccess>
 type Confirmation = {
     label: string
     detail: string
+    destructive?: boolean
     action: (signal: AbortSignal) => Promise<unknown>
     onSuccess?: () => void
 }
@@ -141,36 +143,66 @@ export function AdminWork({ admin, children }: { admin: Admin; children: ReactNo
         >
             {confirmation && (
                 <section
-                    className="admin-confirm"
+                    className="mb-4"
                     role="alertdialog"
                     aria-modal="false"
                     aria-labelledby="admin-confirm-title"
                     aria-describedby="admin-confirm-detail"
                 >
-                    <h2 id="admin-confirm-title">{confirmation.label}</h2>
-                    <p id="admin-confirm-detail">{confirmation.detail}</p>
-                    <div className="admin-actions">
-                        <DesignButton
-                            onClick={() => void mutate(confirmation.action, confirmation.onSuccess)}
-                        >
-                            {ui.message('Confirm')}
-                        </DesignButton>
-                        <DesignButton
-                            autoFocus
-                            onClick={() => {
-                                setConfirmation(null)
-                                restore()
-                            }}
-                        >
-                            {ui.message('Cancel')}
-                        </DesignButton>
-                    </div>
+                    <Card className="border-[var(--sa-warning-border)] shadow-sm">
+                        <CardHeader className="flex-row items-start gap-2.5 space-y-0 pb-2">
+                            <AlertTriangle
+                                className="mt-0.5 h-4 w-4 shrink-0 text-[var(--sa-warning-text)]"
+                                aria-hidden="true"
+                            />
+                            <div className="min-w-0 space-y-1">
+                                <CardTitle
+                                    id="admin-confirm-title"
+                                    className="text-sm font-semibold"
+                                >
+                                    {confirmation.label}
+                                </CardTitle>
+                                <p
+                                    id="admin-confirm-detail"
+                                    className="text-sm text-[var(--sa-muted-foreground)]"
+                                >
+                                    {confirmation.detail}
+                                </p>
+                            </div>
+                        </CardHeader>
+                        <CardFooter className="justify-end border-t-0 pt-1">
+                            <ShadcnButton
+                                variant={confirmation.destructive ? 'destructive' : 'default'}
+                                size="sm"
+                                onClick={() =>
+                                    void mutate(confirmation.action, confirmation.onSuccess)
+                                }
+                            >
+                                {ui.message('Confirm')}
+                            </ShadcnButton>
+                            <ShadcnButton
+                                variant="outline"
+                                size="sm"
+                                autoFocus
+                                onClick={() => {
+                                    setConfirmation(null)
+                                    restore()
+                                }}
+                            >
+                                {ui.message('Cancel')}
+                            </ShadcnButton>
+                        </CardFooter>
+                    </Card>
                 </section>
             )}
             {message && (
-                <p role="status" className="admin-message">
-                    {ui.message(message)}
-                </p>
+                <Alert role="status" className="mb-4 flex items-center gap-2">
+                    <Info
+                        className="h-4 w-4 shrink-0 text-[var(--sa-muted-foreground)]"
+                        aria-hidden="true"
+                    />
+                    <span>{ui.message(message)}</span>
+                </Alert>
             )}
             {children}
         </Context>

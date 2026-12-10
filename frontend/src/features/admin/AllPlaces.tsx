@@ -1,13 +1,37 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router'
-import { DesignButton } from '@/shared/ui/design-primitives'
+import {
+    ArrowLeft,
+    Ban,
+    Check,
+    ExternalLink,
+    MapPin,
+    Pencil,
+    RefreshCw,
+    RotateCcw,
+    Search,
+    X,
+} from 'lucide-react'
 import { ApiError } from '@/shared/api/ApiError'
 import type { Marker } from '@/shared/api/markers'
 import { markerTextSchema, type MarkerText } from '@/shared/api/markerWrites'
 import { FacilityTags } from '@/features/places/FacilityTags'
 import { VenueTag } from '@/features/places/VenueTag'
 import { categoryLabels, openingHours, publicImageUrl } from '@/features/places/model'
+import { cn } from '@/shared/lib/cn'
+import {
+    Alert,
+    Badge,
+    Card,
+    CardContent,
+    CardFooter,
+    CardHeader,
+    Input,
+    NativeSelect,
+    ShadcnButton,
+    Skeleton,
+} from './shadcn/primitives'
 import { useAdminUi } from './ui'
 import { useAdminWork } from './work'
 import * as api from './api'
@@ -62,6 +86,8 @@ export function AllPlaces() {
     } | null>(null)
     editSessionRef.current = editSession
     const [toggling, setToggling] = useState(false)
+    const listRef = useRef<HTMLUListElement | null>(null)
+    const mobileBackRef = useRef<HTMLButtonElement | null>(null)
     const [savingMarkers, setSavingMarkers] = useState<Map<number, number>>(() => new Map())
     const changeSavingCount = useCallback((markerId: number, delta: 1 | -1) => {
         setSavingMarkers((previous) => {
@@ -299,154 +325,263 @@ export function AllPlaces() {
         setRejecting(false)
     }, [selectedId])
 
+    const statusText = missing
+        ? 'Server update required to browse all places'
+        : query.isError
+          ? 'The request failed. Refresh and try again.'
+          : query.isFetching
+            ? 'Loading places…'
+            : !visible.length
+              ? 'No items.'
+              : ''
+
     return (
-        <section className="admin-content all-places">
-            <div className="admin-toolbar all-places-filters">
-                <label className="admin-field all-search">
-                    {ui.message('Search')}
-                    <input
-                        type="search"
-                        value={search}
-                        maxLength={255}
-                        placeholder={ui.message('Search title, submitter or place ID')}
-                        onChange={(event) => setSearch(event.target.value)}
+        <section className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                    <h2 className="text-xl font-bold tracking-tight sm:text-2xl">
+                        {ui.message('All places')}
+                    </h2>
+                    <p className="mt-0.5 text-sm text-[var(--sa-muted-foreground)]">
+                        {ui.message('Browse, filter, and moderate all submitted places')}
+                    </p>
+                </div>
+                <ShadcnButton
+                    variant="outline"
+                    size="sm"
+                    disabled={query.isFetching}
+                    onClick={() => void query.refetch()}
+                >
+                    <RefreshCw
+                        className={cn('h-3.5 w-3.5', query.isFetching && 'animate-spin')}
+                        aria-hidden="true"
                     />
-                </label>
-                <label className="admin-field">
-                    {ui.message('Review status')}
-                    <select
-                        value={status}
-                        onChange={(e) => setParam({ status: e.target.value, page: '' })}
-                    >
-                        {statusOptions.map(([value, label]) => (
-                            <option key={value} value={value}>
-                                {ui.message(label)}
-                            </option>
-                        ))}
-                    </select>
-                </label>
-                <label className="admin-field">
-                    {ui.message('Category')}
-                    <select
-                        value={category}
-                        onChange={(e) => setParam({ category: e.target.value, page: '' })}
-                    >
-                        <option value="">{ui.message('All categories')}</option>
-                        {categories.map((value) => (
-                            <option key={value} value={value}>
-                                {ui.message(categoryLabels[value])}
-                            </option>
-                        ))}
-                    </select>
-                </label>
-                <label className="admin-field">
-                    {ui.message('Disable state')}
-                    <select
-                        value={deactivated}
-                        onChange={(e) => setParam({ deactivated: e.target.value, page: '' })}
-                    >
-                        {deactivatedOptions.map(([value, label]) => (
-                            <option key={value} value={value}>
-                                {ui.message(label)}
-                            </option>
-                        ))}
-                    </select>
-                </label>
-                <label className="admin-field">
-                    {ui.message('Sort')}
-                    <select
-                        value={sort}
-                        onChange={(e) => setParam({ sort: e.target.value, page: '' })}
-                    >
-                        {sortOptions.map(([value, label]) => (
-                            <option key={value} value={value}>
-                                {ui.message(label)}
-                            </option>
-                        ))}
-                    </select>
-                </label>
-                <DesignButton disabled={query.isFetching} onClick={() => void query.refetch()}>
-                    {ui.message('Refresh')}
-                </DesignButton>
+                    <span>{ui.message('Refresh')}</span>
+                </ShadcnButton>
             </div>
-            <p role="status">
-                {ui.message(
+
+            <Card className="p-3 sm:p-4">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12">
+                    <label className="grid gap-1 text-xs font-medium text-[var(--sa-muted-foreground)] sm:col-span-2 lg:col-span-4">
+                        <span>{ui.message('Search')}</span>
+                        <div className="relative">
+                            <Search
+                                className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[var(--sa-muted-foreground)]"
+                                aria-hidden="true"
+                            />
+                            <Input
+                                type="search"
+                                className="pl-9"
+                                value={search}
+                                maxLength={255}
+                                placeholder={ui.message('Search title, submitter or place ID')}
+                                onChange={(event) => setSearch(event.target.value)}
+                            />
+                        </div>
+                    </label>
+                    <label className="grid gap-1 text-xs font-medium text-[var(--sa-muted-foreground)] lg:col-span-2">
+                        <span>{ui.message('Review status')}</span>
+                        <NativeSelect
+                            value={status}
+                            onChange={(e) => setParam({ status: e.target.value, page: '' })}
+                        >
+                            {statusOptions.map(([value, label]) => (
+                                <option key={value} value={value}>
+                                    {ui.message(label)}
+                                </option>
+                            ))}
+                        </NativeSelect>
+                    </label>
+                    <label className="grid gap-1 text-xs font-medium text-[var(--sa-muted-foreground)] lg:col-span-2">
+                        <span>{ui.message('Category')}</span>
+                        <NativeSelect
+                            value={category}
+                            onChange={(e) => setParam({ category: e.target.value, page: '' })}
+                        >
+                            <option value="">{ui.message('All categories')}</option>
+                            {categories.map((value) => (
+                                <option key={value} value={value}>
+                                    {ui.message(categoryLabels[value])}
+                                </option>
+                            ))}
+                        </NativeSelect>
+                    </label>
+                    <label className="grid gap-1 text-xs font-medium text-[var(--sa-muted-foreground)] lg:col-span-2">
+                        <span>{ui.message('Disable state')}</span>
+                        <NativeSelect
+                            value={deactivated}
+                            onChange={(e) => setParam({ deactivated: e.target.value, page: '' })}
+                        >
+                            {deactivatedOptions.map(([value, label]) => (
+                                <option key={value} value={value}>
+                                    {ui.message(label)}
+                                </option>
+                            ))}
+                        </NativeSelect>
+                    </label>
+                    <label className="grid gap-1 text-xs font-medium text-[var(--sa-muted-foreground)] lg:col-span-2">
+                        <span>{ui.message('Sort')}</span>
+                        <NativeSelect
+                            value={sort}
+                            onChange={(e) => setParam({ sort: e.target.value, page: '' })}
+                        >
+                            {sortOptions.map(([value, label]) => (
+                                <option key={value} value={value}>
+                                    {ui.message(label)}
+                                </option>
+                            ))}
+                        </NativeSelect>
+                    </label>
+                </div>
+            </Card>
+
+            <div
+                role="status"
+                aria-live="polite"
+                className={cn(
                     missing
-                        ? 'Server update required to browse all places'
+                        ? 'rounded-lg border border-[var(--sa-warning-border)] bg-[var(--sa-warning-soft)] px-4 py-3 text-sm text-[var(--sa-warning-text)]'
                         : query.isError
-                          ? 'The request failed. Refresh and try again.'
-                          : query.isFetching
-                            ? 'Loading places…'
-                            : !visible.length
-                              ? 'No items.'
-                              : '',
+                          ? 'rounded-lg border border-[var(--sa-destructive-border)] bg-[var(--sa-destructive-soft)] px-4 py-3 text-sm text-[var(--sa-destructive-text)]'
+                          : 'text-sm text-[var(--sa-muted-foreground)]',
+                    !statusText && 'sr-only',
                 )}
-            </p>
-            <div className={`review-master ${selected ? 'has-selection' : ''}`}>
-                <div className="review-list-pane">
-                    <ul className="review-list" aria-label={ui.message('All places')}>
-                        {visible.map((marker) => {
-                            const image = publicImageUrl(marker.markImage)
-                            return (
-                                <li
-                                    key={marker.id}
-                                    aria-current={selected?.id === marker.id || undefined}
-                                >
-                                    <button
-                                        type="button"
-                                        className="review-row"
-                                        data-key={marker.id}
-                                        aria-current={selected?.id === marker.id || undefined}
-                                        onClick={() => setParam({ markerId: String(marker.id) })}
+            >
+                {statusText ? ui.message(statusText) : ''}
+            </div>
+
+            <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(320px,390px)_minmax(0,1fr)]">
+                <Card className={cn('overflow-hidden', selected ? 'hidden lg:block' : 'block')}>
+                    {query.isPending && !query.isError ? (
+                        <div className="divide-y divide-[var(--sa-border)]">
+                            {[0, 1, 2, 3, 4].map((row) => (
+                                <div key={row} className="flex items-center gap-3 p-3.5">
+                                    <Skeleton className="h-11 w-11 shrink-0 rounded-lg" />
+                                    <div className="min-w-0 flex-1 space-y-1.5">
+                                        <Skeleton className="h-4 w-4/5" />
+                                        <Skeleton className="h-3 w-3/5" />
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    ) : (
+                        <ul
+                            ref={listRef}
+                            className="divide-y divide-[var(--sa-border)] lg:max-h-[calc(100dvh-18rem)] lg:overflow-y-auto"
+                            aria-label={ui.message('All places')}
+                        >
+                            {visible.map((marker) => {
+                                const image = publicImageUrl(marker.markImage)
+                                const isSelected = selected?.id === marker.id
+                                return (
+                                    <li
+                                        key={marker.id}
+                                        aria-current={isSelected || undefined}
+                                        className={cn(
+                                            'transition-colors hover:bg-[var(--sa-muted)]/45',
+                                            isSelected &&
+                                                'bg-[var(--sa-accent)]/80 shadow-[inset_3px_0_0_var(--sa-primary)]',
+                                        )}
                                     >
-                                        {image ? (
-                                            <img
-                                                className="review-thumb"
-                                                src={image}
-                                                alt=""
-                                                loading="lazy"
-                                            />
-                                        ) : (
-                                            <span className="review-thumb review-thumb-badge">
-                                                <span
-                                                    className="review-thumb-text"
-                                                    aria-hidden="true"
-                                                >
-                                                    {ui.message(categoryLabels[marker.category])}
+                                        <button
+                                            type="button"
+                                            className="flex w-full cursor-pointer items-start gap-3 px-3.5 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--sa-ring)]"
+                                            data-key={marker.id}
+                                            aria-current={isSelected || undefined}
+                                            onClick={() => {
+                                                setParam({ markerId: String(marker.id) })
+                                                const narrow =
+                                                    typeof window.matchMedia === 'function'
+                                                        ? !window.matchMedia('(min-width: 1024px)')
+                                                              .matches
+                                                        : window.innerWidth < 1024
+                                                if (narrow) {
+                                                    requestAnimationFrame(() =>
+                                                        mobileBackRef.current?.focus(),
+                                                    )
+                                                }
+                                            }}
+                                        >
+                                            {image ? (
+                                                <img
+                                                    className="h-11 w-11 shrink-0 rounded-lg border border-[var(--sa-border)] object-cover"
+                                                    src={image}
+                                                    alt=""
+                                                    loading="lazy"
+                                                />
+                                            ) : (
+                                                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[var(--sa-border)] bg-[var(--sa-muted)] px-1 text-center text-[10px] leading-tight text-[var(--sa-muted-foreground)]">
+                                                    <span aria-hidden="true">
+                                                        {ui.message(
+                                                            categoryLabels[marker.category],
+                                                        )}
+                                                    </span>
+                                                </span>
+                                            )}
+                                            <span className="min-w-0 flex-1 space-y-1">
+                                                <span className="block truncate text-sm font-medium text-[var(--sa-foreground)]">
+                                                    {marker.title}
+                                                </span>
+                                                <span className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--sa-muted-foreground)]">
+                                                    <span>
+                                                        {ui.message(
+                                                            categoryLabels[marker.category],
+                                                        )}
+                                                    </span>
+                                                    <span>·</span>
+                                                    <MarkerStatus marker={marker} />
+                                                    <span>·</span>
+                                                    <time
+                                                        dateTime={marker.updatedAt}
+                                                        title={fullTime(
+                                                            marker.updatedAt,
+                                                            ui.language,
+                                                        )}
+                                                    >
+                                                        {relativeTime(
+                                                            marker.updatedAt,
+                                                            ui.language,
+                                                        )}
+                                                    </time>
                                                 </span>
                                             </span>
-                                        )}
-                                        <span className="review-row-text">
-                                            <span className="review-row-title">{marker.title}</span>
-                                            <span className="review-row-meta">
-                                                {ui.message(categoryLabels[marker.category])}
-                                                {' · '}
-                                                <MarkerStatus marker={marker} />
-                                                {' · '}
-                                                <time
-                                                    dateTime={marker.updatedAt}
-                                                    title={fullTime(marker.updatedAt, ui.language)}
-                                                >
-                                                    {relativeTime(marker.updatedAt, ui.language)}
-                                                </time>
-                                            </span>
-                                        </span>
-                                    </button>
-                                </li>
-                            )
-                        })}
-                    </ul>
-                    {!visible.length && !query.isPending && !query.isError && (
-                        <p className="review-empty">{ui.message('No items.')}</p>
+                                        </button>
+                                    </li>
+                                )
+                            })}
+                        </ul>
                     )}
-                </div>
-                <div className="review-detail-pane">
-                    <DesignButton
-                        className="review-back"
-                        onClick={() => setParam({ markerId: '' })}
-                    >
-                        {ui.message('Back to list')}
-                    </DesignButton>
+                    {!visible.length && !query.isPending && !query.isError && (
+                        <div className="px-4 py-12 text-center text-sm text-[var(--sa-muted-foreground)]">
+                            {ui.message('No items.')}
+                        </div>
+                    )}
+                </Card>
+
+                <div className={cn('min-w-0 space-y-3', selected ? 'block' : 'hidden lg:block')}>
+                    <div className="lg:hidden">
+                        <ShadcnButton
+                            ref={mobileBackRef}
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                                const previousId = selected?.id
+                                setParam({ markerId: '' })
+                                requestAnimationFrame(() => {
+                                    const row = previousId
+                                        ? listRef.current?.querySelector<HTMLButtonElement>(
+                                              `button[data-key="${previousId}"]`,
+                                          )
+                                        : null
+                                    if (row) row.focus()
+                                    else document.getElementById('admin-title')?.focus()
+                                })
+                            }}
+                        >
+                            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{ui.message('Back to list')}</span>
+                        </ShadcnButton>
+                    </div>
                     {selected ? (
                         <AllPlaceDetail
                             key={selected.id}
@@ -533,21 +668,30 @@ export function AllPlaces() {
                             onToggleActive={toggleActive}
                         />
                     ) : (
-                        <aside className="review-detail review-detail-empty" aria-label="Details" />
+                        <aside aria-label={ui.message('Details')}>
+                            <Card className="flex min-h-72 flex-col items-center justify-center gap-2.5 p-8 text-center">
+                                <span className="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--sa-muted)] text-[var(--sa-muted-foreground)]">
+                                    <MapPin className="h-5 w-5" aria-hidden="true" />
+                                </span>
+                                <p className="text-sm text-[var(--sa-muted-foreground)]">
+                                    {ui.message('Select a place from the list to view details.')}
+                                </p>
+                            </Card>
+                        </aside>
                     )}
                 </div>
             </div>
-            <div className="all-places-pager">
+
+            <div className="flex flex-col items-center justify-between gap-2 pt-1 sm:flex-row">
+                <p className="text-xs text-[var(--sa-muted-foreground)] tabular-nums">
+                    {(query.data?.totalElements ?? 0).toLocaleString()} {ui.message('places')}
+                </p>
                 <Pagination
                     page={Math.min(page, totalPages - 1)}
                     total={totalPages}
                     busy={query.isFetching}
                     change={(value) => setParam({ page: value <= 0 ? '' : String(value) })}
                 />
-                <p>
-                    {Math.min(page, totalPages - 1) + 1} / {totalPages} ·{' '}
-                    {query.data?.totalElements ?? 0} {ui.message('places')}
-                </p>
             </div>
             <UndoNotifications entries={undo.entries} undo={undo.undo} dismiss={undo.dismiss} />
         </section>
@@ -557,17 +701,27 @@ export function AllPlaces() {
 function MarkerStatus({ marker }: { marker: api.AdminMarker }) {
     const ui = useAdminUi()
     if (marker.deactivated)
-        return <span className="marker-status status-disabled">{ui.message('Disabled')}</span>
+        return (
+            <Badge variant="outline" className="px-1.5 py-0 text-[11px]">
+                {ui.message('Disabled')}
+            </Badge>
+        )
     const label =
         marker.reviewStatus === 'PENDING'
             ? 'Pending'
             : marker.reviewStatus === 'APPROVED'
               ? 'Approved'
               : 'Rejected'
+    const variant =
+        marker.reviewStatus === 'APPROVED'
+            ? 'success'
+            : marker.reviewStatus === 'PENDING'
+              ? 'warning'
+              : 'destructive'
     return (
-        <span className={`marker-status status-${marker.reviewStatus.toLowerCase()}`}>
+        <Badge variant={variant} className="px-1.5 py-0 text-[11px]">
             {ui.message(label)}
-        </span>
+        </Badge>
     )
 }
 
@@ -628,177 +782,263 @@ function AllPlaceDetail({
     const image = publicImageUrl(marker.markImage)
     return (
         <aside className="review-detail" aria-label={ui.message('Details')}>
-            <header className="review-detail-header">
-                <p className="review-kind">
-                    <MarkerStatus marker={marker} />
-                </p>
-                <h2>{marker.title}</h2>
-                <p className="admin-meta">
-                    #{marker.id} · {ui.message('Submitted by')} {marker.username}
-                </p>
-                <p className="admin-meta">
-                    <time
-                        dateTime={marker.updatedAt}
-                        title={fullTime(marker.updatedAt, ui.language)}
-                    >
-                        {relativeTime(marker.updatedAt, ui.language)}
-                    </time>
-                </p>
-            </header>
-            <div className="review-detail-body">
-                {marker.reviewNote && (
-                    <p className="review-note">
-                        {ui.message('Rejection reason')}:{' '}
-                        {localizedReason(marker.reviewNote, ui.message)}
-                    </p>
-                )}
-                <div className="review-tags">
-                    <FacilityTags place={marker} />
-                    <VenueTag place={marker} />
-                    <span>{ui.message(categoryLabels[marker.category])}</span>
-                    <span>{ui.message(marker.isPublic ? 'Public' : 'Private')}</span>
-                </div>
-                {marker.description && <p className="admin-description">{marker.description}</p>}
-                <dl className="review-facts">
-                    <div>
-                        <dt>{ui.message('Opening hours')}</dt>
-                        <dd>{openingHours(marker, ui.language)}</dd>
+            <Card className="overflow-clip">
+                <CardHeader className="space-y-2 border-b border-[var(--sa-border)] pb-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <MarkerStatus marker={marker} />
                     </div>
-                    <div>
-                        <dt>{ui.message('Opening hours note')}</dt>
-                        <dd>{marker.openingHoursNote || '—'}</dd>
-                    </div>
-                    <div>
-                        <dt>{ui.message('Coordinates')}</dt>
-                        <dd>
-                            {marker.lat}, {marker.lng}
-                        </dd>
-                    </div>
-                </dl>
-                <PlaceMapPreview lat={marker.lat} lng={marker.lng} title={marker.title} />
-                <a href={`/maps?markerId=${marker.id}`} target="_blank" rel="noreferrer">
-                    {ui.message('Open in map')}
-                </a>
-                {image && (
-                    <a href={image} target="_blank" rel="noreferrer">
-                        <img className="admin-photo" src={image} alt={ui.message('Photo')} />
-                    </a>
-                )}
-                <ModerationTimeline markerId={marker.id} />
-            </div>
-            <footer className="review-detail-actions">
-                {!marker.deactivated && marker.reviewStatus !== 'APPROVED' && (
-                    <DesignButton
-                        onClick={() => {
-                            setError('')
-                            onApprove()
-                        }}
-                        disabled={versionConflicted || savingEdit}
-                    >
-                        {ui.message('Approve')}
-                    </DesignButton>
-                )}
-                {!marker.deactivated && marker.reviewStatus === 'PENDING' && (
-                    <DesignButton
-                        onClick={() => {
-                            setError('')
-                            onReject()
-                        }}
-                        disabled={versionConflicted}
-                    >
-                        {ui.message('Reject')}
-                    </DesignButton>
-                )}
-                <DesignButton
-                    onClick={() => {
-                        setError('')
-                        onEdit()
-                    }}
-                    disabled={!!marker.deactivated || versionConflicted}
-                >
-                    {ui.message('Edit')}
-                </DesignButton>
-                <DesignButton
-                    disabled={busy || marker.deactivated === undefined}
-                    onClick={() => {
-                        setError('')
-                        setConfirmAction(marker.deactivated ? 'restore' : 'disable')
-                    }}
-                >
-                    {ui.message(
-                        marker.deactivated === undefined
-                            ? 'Server update required'
-                            : marker.deactivated
-                              ? 'Restore'
-                              : 'Disable',
-                    )}
-                </DesignButton>
-            </footer>
-            {rejecting && !versionConflicted && (
-                <RejectPanel
-                    item={markerItem(marker)}
-                    conflictedMarkerVersion={conflictedMarkerVersion}
-                    close={onCancelReject}
-                    submit={onRejectConfirm}
-                />
-            )}
-            {editSession !== null && editSession.markerId === marker.id && !marker.deactivated && (
-                <AllPlaceEditor
-                    key={editSession.id}
-                    marker={marker}
-                    conflictedMarkerVersion={conflictedMarkerVersion}
-                    isVersionConflicted={isVersionConflicted}
-                    onConflictSync={onVersionConflictSync}
-                    onSaveStart={() => onSaveStart(marker.id)}
-                    onSaveEnd={() => onSaveEnd(marker.id)}
-                    close={() => onCloseEdit(marker.id, editSession.id)}
-                    saved={(updated) => onSaved(marker.id, updated)}
-                    onConflict={(message, baseVersion) => {
-                        if (editSessionIdRef.current === editSession.id) {
-                            setConfirmAction(null)
-                            setError(message)
-                        }
-                        onEditConflict({ ...marker, version: baseVersion }, editSession.id)
-                    }}
-                />
-            )}
-            {confirmValid && confirmAction && (
-                <section
-                    className="review-reject"
-                    role="alertdialog"
-                    aria-modal="false"
-                    aria-labelledby="disable-title"
-                >
-                    <h3 id="disable-title">
-                        {ui.message(confirmAction === 'restore' ? 'Restore' : 'Disable')}
-                    </h3>
-                    <p>
-                        {ui.message(
-                            confirmAction === 'restore'
-                                ? 'Restore this place with its previous visibility and review status?'
-                                : 'This hides the place from the map. All data is kept and can be restored.',
-                        )}
-                    </p>
-                    <div className="admin-actions">
-                        <DesignButton
-                            disabled={busy}
-                            onClick={() => {
-                                const intended = confirmAction
-                                setConfirmAction(null)
-                                onToggleActive(marker, intended).catch((reason: unknown) =>
-                                    setError(moderationError(reason)),
-                                )
-                            }}
+                    <h2 className="text-lg font-semibold leading-snug tracking-tight break-words sm:text-xl">
+                        {marker.title}
+                    </h2>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--sa-muted-foreground)]">
+                        <span className="font-mono">#{marker.id}</span>
+                        <span>·</span>
+                        <span>
+                            {ui.message('Submitted by')} {marker.username}
+                        </span>
+                        <span>·</span>
+                        <time
+                            dateTime={marker.updatedAt}
+                            title={fullTime(marker.updatedAt, ui.language)}
                         >
-                            {ui.message('Confirm')}
-                        </DesignButton>
-                        <DesignButton onClick={() => setConfirmAction(null)}>
-                            {ui.message('Cancel')}
-                        </DesignButton>
+                            {relativeTime(marker.updatedAt, ui.language)}
+                        </time>
                     </div>
-                </section>
-            )}
-            {error && <p role="alert">{ui.message(error)}</p>}
+                </CardHeader>
+                <CardContent className="space-y-4 pt-5">
+                    {marker.reviewNote && (
+                        <Alert
+                            variant="destructive"
+                            className="break-words [overflow-wrap:anywhere]"
+                        >
+                            {ui.message('Rejection reason')}:{' '}
+                            {localizedReason(marker.reviewNote, ui.message)}
+                        </Alert>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                        <FacilityTags place={marker} />
+                        <VenueTag place={marker} />
+                        <Badge variant="outline">
+                            {ui.message(categoryLabels[marker.category])}
+                        </Badge>
+                        <Badge variant="secondary">
+                            {ui.message(marker.isPublic ? 'Public' : 'Private')}
+                        </Badge>
+                    </div>
+                    {marker.description && (
+                        <p className="rounded-lg bg-[var(--sa-muted)]/50 p-3 text-sm leading-relaxed break-words whitespace-pre-wrap text-[var(--sa-foreground)] [overflow-wrap:anywhere]">
+                            {marker.description}
+                        </p>
+                    )}
+                    <dl className="grid grid-cols-1 gap-3 rounded-lg border border-[var(--sa-border)] p-3.5 text-sm sm:grid-cols-2">
+                        <div>
+                            <dt className="text-xs font-medium text-[var(--sa-muted-foreground)]">
+                                {ui.message('Opening hours')}
+                            </dt>
+                            <dd className="mt-0.5 font-medium">
+                                {openingHours(marker, ui.language)}
+                            </dd>
+                        </div>
+                        <div>
+                            <dt className="text-xs font-medium text-[var(--sa-muted-foreground)]">
+                                {ui.message('Opening hours note')}
+                            </dt>
+                            <dd className="mt-0.5 break-words">{marker.openingHoursNote || '—'}</dd>
+                        </div>
+                        <div className="sm:col-span-2">
+                            <dt className="text-xs font-medium text-[var(--sa-muted-foreground)]">
+                                {ui.message('Coordinates')}
+                            </dt>
+                            <dd className="mt-0.5 font-mono text-xs text-[var(--sa-muted-foreground)]">
+                                {marker.lat}, {marker.lng}
+                            </dd>
+                        </div>
+                    </dl>
+                    <div className="space-y-2">
+                        <PlaceMapPreview lat={marker.lat} lng={marker.lng} title={marker.title} />
+                        <a
+                            href={`/maps?markerId=${marker.id}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--sa-border)] bg-[var(--sa-background)] px-3 text-xs font-medium text-[var(--sa-foreground)] no-underline transition-colors hover:bg-[var(--sa-accent)]"
+                        >
+                            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{ui.message('Open in map')}</span>
+                        </a>
+                    </div>
+                    {image && (
+                        <a
+                            href={image}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="block w-fit overflow-hidden rounded-lg border border-[var(--sa-border)]"
+                        >
+                            <img
+                                className="max-h-72 max-w-full object-contain"
+                                src={image}
+                                alt={ui.message('Photo')}
+                            />
+                        </a>
+                    )}
+                    <ModerationTimeline markerId={marker.id} />
+                </CardContent>
+                <CardFooter className="sticky bottom-0 z-10 rounded-b-xl bg-[var(--sa-card)]/95 backdrop-blur-sm">
+                    {!marker.deactivated && marker.reviewStatus !== 'APPROVED' && (
+                        <ShadcnButton
+                            variant="default"
+                            size="sm"
+                            onClick={() => {
+                                setError('')
+                                onApprove()
+                            }}
+                            disabled={versionConflicted || savingEdit}
+                        >
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{ui.message('Approve')}</span>
+                        </ShadcnButton>
+                    )}
+                    {!marker.deactivated && marker.reviewStatus === 'PENDING' && (
+                        <ShadcnButton
+                            variant="destructive"
+                            size="sm"
+                            onClick={() => {
+                                setError('')
+                                onReject()
+                            }}
+                            disabled={versionConflicted}
+                        >
+                            <X className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{ui.message('Reject')}</span>
+                        </ShadcnButton>
+                    )}
+                    <ShadcnButton
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                            setError('')
+                            onEdit()
+                        }}
+                        disabled={!!marker.deactivated || versionConflicted}
+                    >
+                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{ui.message('Edit')}</span>
+                    </ShadcnButton>
+                    <ShadcnButton
+                        variant={marker.deactivated ? 'outline' : 'secondary'}
+                        size="sm"
+                        disabled={busy || marker.deactivated === undefined}
+                        onClick={() => {
+                            setError('')
+                            setConfirmAction(marker.deactivated ? 'restore' : 'disable')
+                        }}
+                    >
+                        {marker.deactivated ? (
+                            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                        ) : (
+                            <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>
+                            {ui.message(
+                                marker.deactivated === undefined
+                                    ? 'Server update required'
+                                    : marker.deactivated
+                                      ? 'Restore'
+                                      : 'Disable',
+                            )}
+                        </span>
+                    </ShadcnButton>
+                </CardFooter>
+                {rejecting && !versionConflicted && (
+                    <div className="border-t border-[var(--sa-border)] p-4 sm:p-5">
+                        <RejectPanel
+                            item={markerItem(marker)}
+                            conflictedMarkerVersion={conflictedMarkerVersion}
+                            close={onCancelReject}
+                            submit={onRejectConfirm}
+                        />
+                    </div>
+                )}
+                {editSession !== null &&
+                    editSession.markerId === marker.id &&
+                    !marker.deactivated && (
+                        <div className="border-t border-[var(--sa-border)] p-4 sm:p-5">
+                            <AllPlaceEditor
+                                key={editSession.id}
+                                marker={marker}
+                                conflictedMarkerVersion={conflictedMarkerVersion}
+                                isVersionConflicted={isVersionConflicted}
+                                onConflictSync={onVersionConflictSync}
+                                onSaveStart={() => onSaveStart(marker.id)}
+                                onSaveEnd={() => onSaveEnd(marker.id)}
+                                close={() => onCloseEdit(marker.id, editSession.id)}
+                                saved={(updated) => onSaved(marker.id, updated)}
+                                onConflict={(message, baseVersion) => {
+                                    if (editSessionIdRef.current === editSession.id) {
+                                        setConfirmAction(null)
+                                        setError(message)
+                                    }
+                                    onEditConflict(
+                                        { ...marker, version: baseVersion },
+                                        editSession.id,
+                                    )
+                                }}
+                            />
+                        </div>
+                    )}
+                {confirmValid && confirmAction && (
+                    <div className="border-t border-[var(--sa-border)] p-4 sm:p-5">
+                        <section
+                            className="space-y-3 rounded-lg border border-[var(--sa-warning-border)] bg-[var(--sa-warning-soft)]/50 p-4"
+                            role="alertdialog"
+                            aria-modal="false"
+                            aria-labelledby="disable-title"
+                        >
+                            <h3 id="disable-title" className="text-sm font-semibold">
+                                {ui.message(confirmAction === 'restore' ? 'Restore' : 'Disable')}
+                            </h3>
+                            <p className="text-sm text-[var(--sa-muted-foreground)]">
+                                {ui.message(
+                                    confirmAction === 'restore'
+                                        ? 'Restore this place with its previous visibility and review status?'
+                                        : 'This hides the place from the map. All data is kept and can be restored.',
+                                )}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <ShadcnButton
+                                    variant={
+                                        confirmAction === 'disable' ? 'destructive' : 'default'
+                                    }
+                                    size="sm"
+                                    disabled={busy}
+                                    onClick={() => {
+                                        const intended = confirmAction
+                                        setConfirmAction(null)
+                                        onToggleActive(marker, intended).catch((reason: unknown) =>
+                                            setError(moderationError(reason)),
+                                        )
+                                    }}
+                                >
+                                    {ui.message('Confirm')}
+                                </ShadcnButton>
+                                <ShadcnButton
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => setConfirmAction(null)}
+                                >
+                                    {ui.message('Cancel')}
+                                </ShadcnButton>
+                            </div>
+                        </section>
+                    </div>
+                )}
+                {error && (
+                    <div className="border-t border-[var(--sa-border)] p-4 sm:p-5">
+                        <Alert variant="destructive" role="alert">
+                            {ui.message(error)}
+                        </Alert>
+                    </div>
+                )}
+            </Card>
         </aside>
     )
 }
@@ -845,11 +1085,15 @@ export function AllPlaceEditor({
         if (baseConflicted) setPending(null)
     }, [baseConflicted])
     return (
-        <section className="review-editor" aria-label={ui.message('Edit place content')}>
-            <h3>
+        <section
+            className="space-y-4 rounded-lg border border-[var(--sa-border)] bg-[var(--sa-muted)]/40 p-4"
+            aria-label={ui.message('Edit place content')}
+        >
+            <h3 className="text-sm font-semibold">
                 {ui.message('Edit place content')} · #{marker.id}
             </h3>
             <form
+                className="space-y-4"
                 onSubmit={(event) => {
                     event.preventDefault()
                     if (baseConflicted) return
@@ -863,32 +1107,41 @@ export function AllPlaceEditor({
                 }}
             >
                 <MarkerFields draft={draft} setDraft={setDraft} disabled={saving} />
-                <div className="admin-actions">
-                    <DesignButton type="submit" disabled={saving || baseConflicted}>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <ShadcnButton type="submit" size="sm" disabled={saving || baseConflicted}>
                         {ui.message('Save')}
-                    </DesignButton>
-                    <DesignButton onClick={close}>{ui.message('Cancel')}</DesignButton>
+                    </ShadcnButton>
+                    <ShadcnButton variant="outline" size="sm" onClick={close}>
+                        {ui.message('Cancel')}
+                    </ShadcnButton>
                 </div>
                 {baseConflicted && (
-                    <p role="alert">{ui.message('The item changed. Review the refreshed list.')}</p>
+                    <Alert variant="destructive" role="alert">
+                        {ui.message('The item changed. Review the refreshed list.')}
+                    </Alert>
                 )}
-                {!baseConflicted && error && <p role="alert">{ui.message(error)}</p>}
+                {!baseConflicted && error && (
+                    <Alert variant="destructive" role="alert">
+                        {ui.message(error)}
+                    </Alert>
+                )}
             </form>
             {pending && !baseConflicted && (
                 <section
-                    className="review-inline-confirm"
+                    className="space-y-3 rounded-lg border border-[var(--sa-warning-border)] bg-[var(--sa-background)] p-4 shadow-xs"
                     role="alertdialog"
                     aria-modal="false"
                     aria-labelledby="edit-confirm-title"
                 >
-                    <h4 id="edit-confirm-title">
+                    <h4 id="edit-confirm-title" className="text-sm font-semibold">
                         {ui.message('Edit place content')} · {pending.title}
                     </h4>
-                    <p>
+                    <p className="text-sm text-[var(--sa-muted-foreground)]">
                         {ui.message('This saves changes while keeping the current review status.')}
                     </p>
-                    <div className="admin-actions">
-                        <DesignButton
+                    <div className="flex flex-wrap items-center gap-2">
+                        <ShadcnButton
+                            size="sm"
                             disabled={saving || baseConflicted}
                             onClick={() => {
                                 if (baseConflicted || isVersionConflictedRef.current?.(baseVersion))
@@ -949,10 +1202,10 @@ export function AllPlaceEditor({
                             }}
                         >
                             {ui.message('Confirm')}
-                        </DesignButton>
-                        <DesignButton onClick={() => setPending(null)}>
+                        </ShadcnButton>
+                        <ShadcnButton variant="outline" size="sm" onClick={() => setPending(null)}>
                             {ui.message('Cancel')}
-                        </DesignButton>
+                        </ShadcnButton>
                     </div>
                 </section>
             )}
