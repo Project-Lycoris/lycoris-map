@@ -241,6 +241,7 @@ pub struct AdminStatsSummary {
     pub deactivated_markers: i64,
     pub pending_edits: i64,
     pub pending_images: i64,
+    pub pending_reports: i64,
     pub total_pending: i64,
     pub total_users: i64,
     pub active_users: i64,
@@ -321,6 +322,11 @@ pub async fn query_admin_stats_for_day(
     )
     .fetch_one(pool)
     .await?;
+
+    let pending_reports: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM marker_reports WHERE status = 'PENDING'")
+            .fetch_one(pool)
+            .await?;
 
     let user_row = sqlx::query(
         "SELECT
@@ -494,6 +500,7 @@ pub async fn query_admin_stats_for_day(
             deactivated_markers: marker_row.get("deactivated_markers"),
             pending_edits,
             pending_images,
+            pending_reports,
             total_pending: pending_markers + pending_edits + pending_images,
             total_users: user_row.get("total_users"),
             active_users: user_row.get("active_users"),
@@ -553,6 +560,7 @@ mod tests {
                 deactivated_markers: 0,
                 pending_edits: 1,
                 pending_images: 0,
+                pending_reports: 2,
                 total_pending: 3,
                 total_users: 5,
                 active_users: 4,
@@ -583,6 +591,7 @@ mod tests {
         let json = serde_json::to_value(&payload).expect("serialize AdminStatsResponse");
         assert_eq!(json["days"], 30);
         assert_eq!(json["summary"]["totalPending"], 3);
+        assert_eq!(json["summary"]["pendingReports"], 2);
         assert_eq!(json["summary"]["last7DaysViews"], 180);
         assert_eq!(json["summary"]["last30DaysViews"], 650);
         assert_eq!(

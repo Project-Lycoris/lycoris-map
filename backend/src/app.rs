@@ -25,8 +25,9 @@ use uuid::Uuid;
 
 use crate::config::{
     ACCOUNT_DELETE_RATE_LIMIT_MAX, ACCOUNT_DELETE_RATE_LIMIT_WINDOW, Config,
-    PASSWORD_CHANGE_RATE_LIMIT_MAX, PASSWORD_CHANGE_RATE_LIMIT_WINDOW, REQUEST_BODY_LIMIT_BYTES,
-    RESET_PASSWORD_RATE_LIMIT_MAX, RESET_PASSWORD_RATE_LIMIT_WINDOW,
+    MARKER_REPORT_RATE_LIMIT_MAX, MARKER_REPORT_RATE_LIMIT_WINDOW, PASSWORD_CHANGE_RATE_LIMIT_MAX,
+    PASSWORD_CHANGE_RATE_LIMIT_WINDOW, REQUEST_BODY_LIMIT_BYTES, RESET_PASSWORD_RATE_LIMIT_MAX,
+    RESET_PASSWORD_RATE_LIMIT_WINDOW,
 };
 use crate::error::AppError;
 use crate::media::{ImageStore, MediaService};
@@ -76,6 +77,8 @@ pub struct AppState {
     pub marker_edit_rate_limiter: RegisterRateLimiter,
     /// UGC 图片提交/续传建单限流（按登录账号，管理员豁免）。
     pub marker_image_rate_limiter: RegisterRateLimiter,
+    /// 点位举报限流（按登录账号，管理员豁免）。
+    pub marker_report_rate_limiter: RegisterRateLimiter,
     /// 图片存储核心（头像/点位图片共用）。
     pub images: ImageStore,
     /// 媒体业务编排（头像、受控 `/uploads` 读取、点位图片提案）。
@@ -171,6 +174,13 @@ impl AppState {
             config.ugc_marker_image_rate_limit_window,
             config.redis_command_timeout,
         );
+        let marker_report_rate_limiter = RegisterRateLimiter::new(
+            redis.clone(),
+            format!("{}:ugc:marker-report", config.rate_limit_namespace),
+            MARKER_REPORT_RATE_LIMIT_MAX,
+            MARKER_REPORT_RATE_LIMIT_WINDOW,
+            config.redis_command_timeout,
+        );
         let images = ImageStore::new(&config.upload_dir, config.media_max_concurrency)?;
         let media = MediaService::new(db.clone(), images.clone(), marker_cache);
         let traffic = crate::analytics::TrafficRecorder::new();
@@ -191,6 +201,7 @@ impl AppState {
             marker_create_rate_limiter,
             marker_edit_rate_limiter,
             marker_image_rate_limiter,
+            marker_report_rate_limiter,
             images,
             media,
             traffic,
@@ -260,6 +271,20 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/admin/users/{id}/restore",
             axum::routing::post(routes::admin::restore_user),
+        )
+        // Place reports (authenticated submission + admin moderation queue).
+        .route(
+            "/api/markers/{id}/reports",
+            axum::routing::post(routes::reports::create_report),
+        )
+        .route("/api/admin/reports", get(routes::reports::list_reports))
+        .route(
+            "/api/admin/reports/{id}/dismiss",
+            axum::routing::post(routes::reports::dismiss_report),
+        )
+        .route(
+            "/api/admin/reports/{id}/resolve",
+            axum::routing::post(routes::reports::resolve_report),
         )
         // Image moderation and the retired cleanup endpoint require AdminUser.
         .route(

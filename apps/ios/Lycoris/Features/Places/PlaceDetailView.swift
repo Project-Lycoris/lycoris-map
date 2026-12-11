@@ -16,6 +16,8 @@ struct PlaceDetailView: View {
   var canDelete = false
   var deleteBusy = false
   var onDelete: (() -> Void)? = nil
+  var canReport = false
+  var onReport: (() -> Void)? = nil
   var isBookmarked = false
   var bookmarkBusy = false
   var onBookmark: (() -> Void)? = nil
@@ -201,6 +203,20 @@ struct PlaceDetailView: View {
               isBookmarked ? "Remove bookmark" : "Bookmark place"
             )
             .accessibilityIdentifier("place.bookmark").disabled(bookmarkBusy)
+          }
+          if canReport, let onReport {
+            Button(action: onReport) {
+              Label(
+                String(appLocalized: "Report an issue", language: appLanguage),
+                systemImage: "flag"
+              )
+              .font(.subheadline.weight(.medium))
+              .foregroundStyle(.secondary)
+              .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("place.report")
           }
           if canDelete, let onDelete {
             Button(role: .destructive) {

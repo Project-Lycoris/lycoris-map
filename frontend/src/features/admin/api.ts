@@ -9,6 +9,7 @@ import {
     reviewStatusSchema,
 } from '@/shared/api/markers'
 import { markerTextSchema, type MarkerText } from '@/shared/api/markerWrites'
+import { reportReasonSchema } from '@/shared/api/reports'
 import type { Language } from '@/shared/i18n'
 // Match `markerSchema.id` (Rust `i64` safe integers), allowing explicitly imported ID `0`
 // while still rejecting unsafe integers (> Number.MAX_SAFE_INTEGER).
@@ -308,6 +309,9 @@ export const moderationActionSchema = z.enum([
     'user_disable',
     'user_restore',
     'user_reset_password',
+    'report_dismiss',
+    'report_resolve',
+    'report_deactivate_marker',
 ])
 export type ModerationAction = z.infer<typeof moderationActionSchema>
 export const moderationEventSchema = z.object({
@@ -316,7 +320,7 @@ export const moderationEventSchema = z.object({
     actorUsername: z.string(),
     actorPublicId: z.string(),
     action: moderationActionSchema,
-    targetKind: z.enum(['marker', 'edit', 'image', 'user']),
+    targetKind: z.enum(['marker', 'edit', 'image', 'user', 'report']),
     targetId: id,
     markerId: id.nullable(),
     markerTitle: z.string().nullable().optional(),
@@ -358,6 +362,7 @@ export const adminStatsSchema = z.object({
         deactivatedMarkers: z.number().int().nonnegative(),
         pendingEdits: z.number().int().nonnegative(),
         pendingImages: z.number().int().nonnegative(),
+        pendingReports: z.number().int().nonnegative().optional(),
         totalPending: z.number().int().nonnegative(),
         totalUsers: z.number().int().nonnegative(),
         activeUsers: z.number().int().nonnegative(),
@@ -402,6 +407,106 @@ export async function readAdminStats(days: number, signal: AbortSignal) {
         }),
     )
 }
+
+export const adminReportStatusSchema = z.enum(['PENDING', 'RESOLVED', 'DISMISSED'])
+export type AdminReportStatus = z.infer<typeof adminReportStatusSchema>
+export const adminReportItemSchema = z.object({
+    id,
+    markerId: id,
+    markerTitle: z.string(),
+    markerCategory: markerCategoryReadSchema,
+    markerLat: z.number(),
+    markerLng: z.number(),
+    markerIsPublic: z.boolean(),
+    markerReviewStatus: reviewStatusSchema,
+    markerDeactivated: z.boolean(),
+    reporterPublicId: z.string().nullable(),
+    reporterUsername: z.string(),
+    reason: reportReasonSchema,
+    detail: z.string().nullable(),
+    status: adminReportStatusSchema,
+    reviewNote: z.string().nullable(),
+    reviewedBy: z.string().nullable(),
+    createdAt: z.string(),
+    reviewedAt: z.string().nullable(),
+    openReportCountForMarker: z.number().int().nonnegative(),
+})
+export type AdminReportItem = z.infer<typeof adminReportItemSchema>
+
+export const adminReportsPageSchema = z.object({
+    page: z.number().int().nonnegative(),
+    size: z.number().int().positive(),
+    totalPages: z.number().int().nonnegative(),
+    totalElements: z.number().int().nonnegative(),
+    pendingCount: z.number().int().nonnegative(),
+    items: z.array(adminReportItemSchema),
+})
+export type AdminReportsPage = z.infer<typeof adminReportsPageSchema>
+
+export const resolveReportOutcomeSchema = z.object({
+    report: adminReportItemSchema,
+    resolvedCount: z.number().int().nonnegative(),
+    markerDeactivated: z.boolean(),
+})
+export type ResolveReportOutcome = z.infer<typeof resolveReportOutcomeSchema>
+
+export async function readAdminReports(
+    params: {
+        status?: AdminReportStatus | 'ALL' | undefined
+        q?: string | undefined
+        page?: number | undefined
+        size?: number | undefined
+    },
+    signal: AbortSignal,
+) {
+    return adminReportsPageSchema.parse(
+        await request('/api/admin/reports', {
+            query: {
+                status: params.status ?? 'PENDING',
+                q: params.q || undefined,
+                page: params.page ?? 0,
+                size: params.size ?? 20,
+            },
+            signal,
+            cache: 'no-store',
+        }),
+    )
+}
+
+export async function dismissAdminReport(
+    reportId: number,
+    note: string | undefined,
+    signal: AbortSignal,
+) {
+    const trimmed = note?.trim()
+    return adminReportItemSchema.parse(
+        await request(`/api/admin/reports/${id.parse(reportId)}/dismiss`, {
+            method: 'POST',
+            ...(trimmed ? { json: { note: trimmed } } : {}),
+            signal,
+            cache: 'no-store',
+        }),
+    )
+}
+
+export async function resolveAdminReport(
+    reportId: number,
+    options: { note?: string | undefined; deactivateMarker: boolean },
+    signal: AbortSignal,
+) {
+    const trimmed = options.note?.trim()
+    return resolveReportOutcomeSchema.parse(
+        await request(`/api/admin/reports/${id.parse(reportId)}/resolve`, {
+            method: 'POST',
+            json: {
+                deactivateMarker: options.deactivateMarker,
+                ...(trimmed ? { note: trimmed } : {}),
+            },
+            signal,
+            cache: 'no-store',
+        }),
+    )
+}
 /**
  * True while the backend has not shipped a new route yet. `/markers/search`
  * currently collides with `/markers/{id}` and answers 405 (method not allowed)
@@ -421,6 +526,9 @@ const actionLabels: Record<ModerationAction, string> = {
     user_disable: 'Account disabled',
     user_restore: 'Account restored',
     user_reset_password: 'Password reset',
+    report_dismiss: 'Report dismissed',
+    report_resolve: 'Report resolved',
+    report_deactivate_marker: 'Place disabled from report',
 }
 export function moderationActionLabel(action: ModerationAction): string {
     return actionLabels[action]
@@ -431,6 +539,7 @@ const targetLabels: Record<ModerationEvent['targetKind'], string> = {
     edit: 'Content changes',
     image: 'Photo submission',
     user: 'Account',
+    report: 'Report',
 }
 export function moderationTargetLabel(kind: ModerationEvent['targetKind']): string {
     return targetLabels[kind]

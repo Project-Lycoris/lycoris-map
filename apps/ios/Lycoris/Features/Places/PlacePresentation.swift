@@ -31,9 +31,16 @@ struct PlacePresentation: Identifiable, Equatable, Sendable {
   var userPublicId: String? = nil
   var isPublic: Bool? = nil
   var reviewStatus: String? = nil
+  var deactivated: Bool? = nil
 
   var point: GeoPoint? { GeoPoint(latitude: latitude, longitude: longitude) }
   var hasPhoto: Bool { photoAsset != nil || imageURL != nil || !imageURLs.isEmpty }
+  var isReportable: Bool {
+    guard Int64(id) != nil else { return false }
+    return isPublic != false
+      && (reviewStatus == nil || reviewStatus == "APPROVED")
+      && deactivated != true
+  }
 
   /// The real-time status for the given instant, computed from the server zone.
   func openingStatus(at now: Date) -> OpeningStatus {
@@ -87,6 +94,7 @@ struct PlacePresentation: Identifiable, Equatable, Sendable {
     userPublicId = marker.userPublicId
     isPublic = marker.isPublic
     reviewStatus = marker.reviewStatus
+    deactivated = marker.deactivated
     openingHours =
       marker.openingHoursNote?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
       ? String(appLocalized: "See opening hours note")

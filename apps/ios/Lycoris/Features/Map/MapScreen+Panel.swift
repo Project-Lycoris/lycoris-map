@@ -154,6 +154,8 @@ extension MapScreen {
             }
           }
         },
+        canReport: selectedPlace.isReportable && !store.isPreview,
+        onReport: { report(selectedPlace) },
         isBookmarked: selectedID.map(account.isBookmarked) ?? false,
         bookmarkBusy: account.isBusy || account.bookmarkStatusLoading,
         onBookmark: { bookmark(selectedPlace) },

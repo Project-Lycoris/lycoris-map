@@ -3,16 +3,20 @@ package com.lycoris.maps.core.data
 import com.lycoris.maps.core.data.cache.OfflineReadCache
 import com.lycoris.maps.core.model.Language
 import com.lycoris.maps.core.model.Marker
+import com.lycoris.maps.core.model.ReportReason
 import com.lycoris.maps.core.model.Submission
 import com.lycoris.maps.core.model.User
 import com.lycoris.maps.core.model.validMarkers
 import com.lycoris.maps.core.network.ApiClients
 import com.lycoris.maps.core.network.ApiFailure
 import com.lycoris.maps.core.network.ChangePasswordRequest
+import com.lycoris.maps.core.network.CreatedReportReceipt
 import com.lycoris.maps.core.network.DeleteAccountRequest
 import com.lycoris.maps.core.network.LoginRequest
 import com.lycoris.maps.core.network.LycorisApi
+import com.lycoris.maps.core.network.LycorisJson
 import com.lycoris.maps.core.network.RegisterRequest
+import com.lycoris.maps.core.network.ReportPlaceRequest
 import com.lycoris.maps.core.network.EmailCodeRequest
 import com.lycoris.maps.core.network.ResetPasswordRequest
 import com.lycoris.maps.core.network.SessionCookieJar
@@ -386,6 +390,46 @@ class AccountRepository(
         val draftsCleared = runCatching { onAccountDeleted?.invoke(pending.origin, pending.owner) }.isSuccess
         if (draftsCleared) {
             pendingDeletion.clear(pending.origin, pending.owner)
+        }
+    }
+
+    suspend fun reportPlace(
+        markerId: Long,
+        reason: ReportReason,
+        detail: String?,
+        expectedIdentity: SessionIdentity? = null,
+    ): CreatedReportReceipt {
+        if (detail != null && '\u0000' in detail) throw ApiFailure.InvalidInput("detail")
+        val normalizedDetail = detail?.trim()?.takeIf { it.isNotEmpty() }
+        if (normalizedDetail != null && normalizedDetail.scalarCount() > ReportReason.DETAIL_MAX_CHARS) {
+            throw ApiFailure.InvalidInput("detailLength")
+        }
+        if (reason == ReportReason.OTHER && normalizedDetail == null) {
+            throw ApiFailure.InvalidInput("detailRequired")
+        }
+        return withContext(io) {
+            gate.withLock {
+                val identity = identity() ?: throw ApiFailure.SessionRequired()
+                if (expectedIdentity != null && expectedIdentity != identity) throw ApiFailure.SessionChanged()
+                try {
+                    val receipt = apiCall {
+                        val envelope = apiForEpoch(identity.epoch)
+                            .reportMarker(markerId, ReportPlaceRequest(reason.wireValue, normalizedDetail))
+                            .requireEnvelope()
+                        val data = envelope.data ?: throw ApiFailure.InvalidResponse()
+                        val parsed = LycorisJson.decodeFromJsonElement(CreatedReportReceipt.serializer(), data)
+                        if (parsed.id <= 0L || parsed.markerId != markerId) throw ApiFailure.InvalidResponse()
+                        parsed
+                    }
+                    ensureIdentity(identity)
+                    receipt
+                } catch (failure: ApiFailure) {
+                    if (failure is ApiFailure.Http && failure.status == 401) {
+                        expire(identity.epoch)
+                    }
+                    throw failure
+                }
+            }
         }
     }
 

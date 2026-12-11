@@ -391,10 +391,30 @@ extension MapScreen {
     }
   }
 
+  func report(_ place: PlacePresentation) {
+    cancelVoiceSearch()
+    guard !store.isPreview else {
+      showsUnavailableAction = true
+      return
+    }
+    guard place.isReportable else { return }
+    guard account.user != nil else {
+      pendingReport = place
+      modal = .account(.profile)
+      return
+    }
+    isSearchFocused = false
+    modal = .report(place)
+  }
+
   func resumeAuthenticatedAction() {
     contribution.synchronize()
     if let intent = contributionIntent {
       queuedContribution = intent
+      modal = nil
+    } else if let place = pendingReport {
+      pendingReport = nil
+      queuedReport = place
       modal = nil
     } else {
       resumeBookmark()

@@ -9,6 +9,7 @@ import { Moderation } from './Moderation'
 import { Users } from './Users'
 import { AuditLog } from './AuditLog'
 import { OverviewDashboard } from './OverviewDashboard'
+import { ReportsQueue } from './ReportsQueue'
 import { AdminShell, useAdminTheme } from './shadcn/AdminShell'
 import { Card, CardContent, CardHeader, CardTitle, ShadcnButton } from './shadcn/primitives'
 import { AuthForm } from '@/features/auth/AuthForm'
@@ -58,6 +59,41 @@ export default function AdminPage({ footer }: { footer?: ReactNode } = {}) {
                 }
             }
             return undefined
+        },
+    )
+
+    const pendingReportsCount = useSyncExternalStore(
+        (onStoreChange) => client.getQueryCache().subscribe(onStoreChange),
+        () => {
+            if (state !== 'ready') return undefined
+            let bestCount: number | undefined
+            let bestUpdatedAt = -1
+            for (const query of client
+                .getQueryCache()
+                .findAll({ queryKey: [...admin.prefix, 'reports'] })) {
+                const data = query.state.data as { pendingCount?: unknown } | undefined
+                if (
+                    typeof data?.pendingCount === 'number' &&
+                    query.state.dataUpdatedAt >= bestUpdatedAt
+                ) {
+                    bestCount = data.pendingCount
+                    bestUpdatedAt = query.state.dataUpdatedAt
+                }
+            }
+            for (const query of client
+                .getQueryCache()
+                .findAll({ queryKey: [...admin.prefix, 'stats'] })) {
+                const data = query.state.data as
+                    { summary?: { pendingReports?: unknown } } | undefined
+                if (
+                    typeof data?.summary?.pendingReports === 'number' &&
+                    query.state.dataUpdatedAt > bestUpdatedAt
+                ) {
+                    bestCount = data.summary.pendingReports
+                    bestUpdatedAt = query.state.dataUpdatedAt
+                }
+            }
+            return bestCount
         },
     )
 
@@ -161,6 +197,7 @@ export default function AdminPage({ footer }: { footer?: ReactNode } = {}) {
         <AdminShell
             user={session.user}
             pendingCount={pendingCount}
+            pendingReportsCount={pendingReportsCount}
             theme={theme}
             onToggleTheme={toggleTheme}
             onBackToMap={() => flow.close()}
@@ -172,6 +209,8 @@ export default function AdminPage({ footer }: { footer?: ReactNode } = {}) {
             >
                 {route.pathname === '/admin/overview' ? (
                     <OverviewDashboard />
+                ) : route.pathname === '/admin/reports' ? (
+                    <ReportsQueue />
                 ) : route.pathname === '/admin/usr' ? (
                     <Users />
                 ) : route.pathname === '/admin/log' ? (

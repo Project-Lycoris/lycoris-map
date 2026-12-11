@@ -59,7 +59,25 @@ fun <T : Any> Response<T>.requireBody(): T {
 
 fun <T> Response<AuthEnvelope<T>>.requireEnvelope(): AuthEnvelope<T> {
     val envelope = requireBody()
-    if (envelope.code != 0) throw ApiFailure.Http(code(), envelope.code, headers()["X-Request-ID"], envelope.message.take(300))
+    if (envelope.code != 0) {
+        val bodyRetryAfter = runCatching {
+            (envelope.data as? kotlinx.serialization.json.JsonObject)
+                ?.get("retryAfterSeconds")?.jsonPrimitive?.intOrNull
+        }.getOrNull()
+        val inferredStatus = when (envelope.code) {
+            42931, 42932, 42933, 42935, 42936 -> 429
+            4091 -> 409
+            4031 -> 403
+            else -> code()
+        }
+        throw ApiFailure.Http(
+            status = inferredStatus,
+            serviceCode = envelope.code,
+            requestId = headers()["X-Request-ID"],
+            serviceMessage = envelope.message.take(300),
+            retryAfterSeconds = headers()["Retry-After"]?.toIntOrNull() ?: bodyRetryAfter,
+        )
+    }
     return envelope
 }
 

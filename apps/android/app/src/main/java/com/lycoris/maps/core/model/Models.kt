@@ -16,6 +16,19 @@ enum class PlaceCategory(val wireValue: String) {
     }
 }
 
+enum class ReportReason(val wireValue: String) {
+    PERMANENTLY_CLOSED("permanently_closed"),
+    WRONG_LOCATION("wrong_location"),
+    INACCURATE_INFO("inaccurate_info"),
+    DUPLICATE("duplicate"),
+    INAPPROPRIATE("inappropriate"),
+    OTHER("other");
+
+    companion object {
+        const val DETAIL_MAX_CHARS: Int = 500
+    }
+}
+
 @Serializable
 data class Marker(
     val id: Long,

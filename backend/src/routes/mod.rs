@@ -6,6 +6,7 @@ pub mod admin_markers;
 pub mod auth;
 pub mod avatar;
 pub mod email;
+pub mod reports;
 pub mod uploads;
 
 use std::net::{IpAddr, SocketAddr};

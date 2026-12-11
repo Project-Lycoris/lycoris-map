@@ -644,6 +644,22 @@ pub async fn self_delete_account(
     .fetch_all(&mut *tx)
     .await?;
 
+    let _locked_reports: Vec<i64> = sqlx::query_scalar(
+        r#"
+        SELECT id
+        FROM public.marker_reports
+        WHERE reporter_public_id = $1
+           OR marker_id IN (SELECT id FROM public.map_markers WHERE user_public_id = $1)
+           OR ($2::text IS NOT NULL AND (reviewed_by = $2 OR (reporter_public_id IS NULL AND reporter_username = $2)))
+        ORDER BY id ASC
+        FOR UPDATE
+        "#,
+    )
+    .bind(&public_id_str)
+    .bind(old_username.as_deref())
+    .fetch_all(&mut *tx)
+    .await?;
+
     // 锁定该用户拥有的全部点位以及记录了其最近编辑归属的点位，再在锁内分类。
     #[derive(sqlx::FromRow)]
     struct LockedMarkerRow {
@@ -742,6 +758,10 @@ pub async fn self_delete_account(
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM public.marker_image_uploads WHERE marker_id = ANY($1)")
+            .bind(&removable_ids)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM public.marker_reports WHERE marker_id = ANY($1)")
             .bind(&removable_ids)
             .execute(&mut *tx)
             .await?;
@@ -864,6 +884,28 @@ pub async fn self_delete_account(
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query(
+        "DELETE FROM public.marker_reports WHERE reporter_public_id = $1 AND status = 'PENDING'",
+    )
+    .bind(&public_id_str)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE public.marker_reports
+        SET reporter_public_id = NULL,
+            reporter_username = $2
+        WHERE reporter_public_id = $1
+           OR ($3::text IS NOT NULL AND reporter_public_id IS NULL AND reporter_username = $3)
+        "#,
+    )
+    .bind(&public_id_str)
+    .bind(DELETED_ACCOUNT_LABEL)
+    .bind(old_username.as_deref())
+    .execute(&mut *tx)
+    .await?;
+
     if let Some(username) = old_username.as_deref() {
         sqlx::query(
             "UPDATE public.marker_edit_proposals SET reviewed_by = $2 WHERE reviewed_by = $1",
@@ -879,6 +921,11 @@ pub async fn self_delete_account(
         .bind(DELETED_ACCOUNT_LABEL)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("UPDATE public.marker_reports SET reviewed_by = $2 WHERE reviewed_by = $1")
+            .bind(username)
+            .bind(DELETED_ACCOUNT_LABEL)
+            .execute(&mut *tx)
+            .await?;
     }
 
     sqlx::query(

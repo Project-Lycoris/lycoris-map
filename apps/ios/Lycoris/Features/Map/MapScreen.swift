@@ -40,6 +40,9 @@ struct MapScreen: View {
   @State var filterBarHeight: CGFloat = 0
   @State var pendingBookmark: Int64?
   @State var bookmarkIntent = UUID()
+  @State var pendingReport: PlacePresentation?
+  @State var queuedReport: PlacePresentation?
+  @State var reportConfirmationMessage: String?
   @State var showsAccountError = false
   @State var dismissedBannerFailures: Set<MapBannerFailure> = []
   @Environment(\.scenePhase) var scenePhase
@@ -435,10 +438,16 @@ struct MapScreen: View {
           dismissingModalForLink = false
           pendingBookmark = nil
           bookmarkIntent = UUID()
+          pendingReport = nil
           contributionIntent = nil
           if let intent = queuedContribution {
             queuedContribution = nil
             beginContribution(intent)
+          } else if let reportPlace = queuedReport {
+            queuedReport = nil
+            if account.user != nil {
+              modal = .report(reportPlace)
+            }
           } else if let pending = queuedLink {
             queuedLink = nil
             modal = .link(pending)
@@ -500,6 +509,22 @@ struct MapScreen: View {
               chooseLocationAfterDismiss = true
               modal = nil
             }
+          case .report(let place):
+            ReportPlaceSheet(
+              place: place,
+              account: account,
+              onSubmitted: {
+                let text = String(
+                  appLocalized:
+                    "Report submitted. Thank you for helping keep the map accurate.",
+                  language: preferences.language)
+                reportConfirmationMessage = text
+                AccessibilityNotification.Announcement(text).post()
+              },
+              onSessionExpired: { text in
+                account.message = text
+                showsAccountError = true
+              })
           }
         }
         .onAppear { presentedModalID = item.id }
@@ -517,6 +542,19 @@ struct MapScreen: View {
         Button("OK", role: .cancel) {}
       } message: {
         Text(account.message ?? "")
+      }
+      .alert(
+        String(appLocalized: "Report an issue", language: preferences.language),
+        isPresented: Binding(
+          get: { reportConfirmationMessage != nil },
+          set: { if !$0 { reportConfirmationMessage = nil } }
+        )
+      ) {
+        Button(String(appLocalized: "OK", language: preferences.language), role: .cancel) {
+          reportConfirmationMessage = nil
+        }
+      } message: {
+        Text(reportConfirmationMessage ?? "")
       }
       .alert(
         "Contribute",
@@ -617,7 +655,11 @@ struct MapScreen: View {
         pickedLocation = nil
         chooseLocationAfterDismiss = false
         queuedContribution = nil
+        if account.user == nil {
+          queuedReport = nil
+        }
         if case .contribution = modal { dismissModalForTransition() }
+        if case .report = modal { dismissModalForTransition() }
         if let pending = queuedLink, pending.ownerPublicId != nil {
           queuedLink = nil
         }
@@ -642,7 +684,15 @@ struct MapScreen: View {
           locationDraftID = nil
           pickedLocation = nil
           chooseLocationAfterDismiss = false
+          // authenticate() advances epoch while user is still nil; keep pendingReport
+          // while the requested login sheet is active (sheet onDismiss clears it on cancel).
+          if case .account = modal {
+          } else {
+            pendingReport = nil
+          }
+          queuedReport = nil
           if case .contribution = modal { dismissModalForTransition() }
+          if case .report = modal { dismissModalForTransition() }
         }
       }
       .onChange(of: account.user?.publicId) { old, new in
@@ -659,7 +709,10 @@ struct MapScreen: View {
           pickedLocation = nil
           chooseLocationAfterDismiss = false
           queuedContribution = nil
+          pendingReport = nil
+          queuedReport = nil
           if case .contribution = modal { dismissModalForTransition() }
+          if case .report = modal { dismissModalForTransition() }
         }
       }
       .onChange(of: account.detailState) { _, state in

@@ -1,13 +1,17 @@
 import { useUi } from '@/shared/i18n/ui'
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { Flag } from 'lucide-react'
 import { DesignButton } from '@/shared/ui/design-primitives'
 import { EditIcon } from '@/shared/ui/icons'
+import { useAccountFlow } from '@/features/auth/AccountFlow'
+import { useSession } from '@/features/auth/SessionProvider'
 import { useOpeningStatus, hoursStatusLabel } from './openingStatus'
 import { VenueTag } from './VenueTag'
 import { distanceLabel, openingHours } from './model'
 import type { PlaceBrowse } from './usePlaceBrowse'
 import { ReadMessage } from './PlaceResults'
 import { PlaceActions } from './PlaceActions'
+import { ReportPlaceDialog } from './ReportPlaceDialog'
 import { BookmarkButton } from '@/features/bookmarks/BookmarkButton'
 import { PlaceGallery } from './PlaceGallery'
 import { FacilityTags } from './FacilityTags'
@@ -37,14 +41,38 @@ export function PlaceDetails({
     onEdit?: (() => void) | undefined
 }) {
     const ui = useUi()
+    const flow = useAccountFlow()
+    const session = useSession()
     const { detail: place, detailState } = browse
     const hours = useOpeningStatus(place)
     const heading = useRef<HTMLHeadingElement>(null)
+    const reportTrigger = useRef<HTMLButtonElement>(null)
+    const [reportPlaceId, setReportPlaceId] = useState<number | null>(null)
+    const [reportedPlaceId, setReportedPlaceId] = useState<number | null>(null)
     useEffect(() => {
         heading.current?.focus({ preventScroll: true })
     }, [place?.id])
+    useEffect(() => {
+        // Only dismiss an open report dialog when switching to a different loaded place.
+        // Do not drop a pending report intent if `place` briefly turns undefined during login refetch.
+        if (
+            place?.id !== undefined &&
+            reportPlaceId !== null &&
+            !Object.is(reportPlaceId, place.id)
+        ) {
+            setReportPlaceId(null)
+        }
+    }, [place?.id, reportPlaceId])
     const distance = place ? distanceLabel(place, browse.location.position) : null
     const updatedDate = formatUpdatedDate(place?.updatedAt ?? place?.createdAt, browse.language)
+    const reportable =
+        !!place &&
+        Number.isSafeInteger(place.id) &&
+        place.isPublic &&
+        place.reviewStatus === 'APPROVED' &&
+        place.deactivated !== true &&
+        !!flow &&
+        !!session.store
     return (
         <div
             className={
@@ -139,6 +167,46 @@ export function PlaceDetails({
                             <BookmarkButton place={place} language={browse.language} mobile />
                         )}
                     </PlaceActions>
+                    {reportable && (
+                        <div className="place-report-row">
+                            <DesignButton
+                                ref={reportTrigger}
+                                className="place-report-trigger"
+                                onClick={() => {
+                                    const targetId = place.id
+                                    flow.requireLogin(() => {
+                                        setReportedPlaceId(null)
+                                        setReportPlaceId(targetId)
+                                    })
+                                }}
+                            >
+                                <Flag size={16} aria-hidden="true" />
+                                <span>{ui.text('Report an issue')}</span>
+                            </DesignButton>
+                            <p
+                                className={
+                                    reportedPlaceId === place.id ? 'place-report-status' : 'sr-only'
+                                }
+                                role="status"
+                                aria-live="polite"
+                            >
+                                {reportedPlaceId === place.id
+                                    ? ui.text(
+                                          'Report submitted. Thank you for helping keep the map accurate.',
+                                      )
+                                    : ''}
+                            </p>
+                            <ReportPlaceDialog
+                                place={place}
+                                open={reportPlaceId === place.id}
+                                returnFocusRef={reportTrigger}
+                                onOpenChange={(next) => {
+                                    if (!next) setReportPlaceId(null)
+                                }}
+                                onSubmitted={() => setReportedPlaceId(place.id)}
+                            />
+                        </div>
+                    )}
                 </>
             )}
         </div>

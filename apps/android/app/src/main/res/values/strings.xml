@@ -217,4 +217,31 @@
     <string name="location_unavailable">Location is currently unavailable. Retry or move the map.</string>
     <string name="voice_unavailable">On-device speech input is unavailable on this device. Use text search.</string>
     <string name="voice_perm_required">Microphone access is unavailable. Check permissions or use text search.</string>
+
+    <!-- Place Reporting -->
+    <string name="action_report_place">Report an issue</string>
+    <string name="report_place_title">Report an issue</string>
+    <string name="report_place_subtitle">Report “%1$s” for administrator review.</string>
+    <string name="report_place_prompt">What is wrong with this place?</string>
+    <string name="report_reason_permanently_closed">Permanently closed or gone</string>
+    <string name="report_reason_wrong_location">Wrong location on map</string>
+    <string name="report_reason_inaccurate_info">Inaccurate or outdated details</string>
+    <string name="report_reason_duplicate">Duplicate place</string>
+    <string name="report_reason_inappropriate">Inappropriate or unsafe content</string>
+    <string name="report_reason_other">Other issue</string>
+    <string name="report_detail_optional">Additional details (optional)</string>
+    <string name="report_detail_required">Details (required)</string>
+    <string name="report_detail_placeholder">Share what changed or what needs correction…</string>
+    <string name="report_submit">Submit report</string>
+    <string name="report_submitting">Submitting…</string>
+    <string name="report_submitted_notice">Report submitted. Thank you for helping keep the map accurate.</string>
+    <string name="report_error_select_reason">Please select a reason for your report.</string>
+    <string name="report_error_detail_required">Please describe the issue when selecting Other.</string>
+    <string name="report_error_detail_too_long">Details must be 500 characters or fewer.</string>
+    <string name="report_error_duplicate">You have already reported this place. An administrator is reviewing it.</string>
+    <string name="report_error_rate_limited">Too many reports submitted. Try again later.</string>
+    <string name="report_error_unavailable">This place is no longer available to report.</string>
+    <string name="report_error_session_expired">Your session expired. Please sign in again.</string>
+    <string name="report_error_generic">Could not submit your report. Try again.</string>
+    <string name="report_retry_in">Try again in %1$ds</string>
 </resources>
