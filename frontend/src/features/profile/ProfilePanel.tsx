@@ -1,6 +1,8 @@
 import { DraftList } from '@/features/contributions/DraftList'
+import { useContributions } from '@/features/contributions/ContributionsProvider'
 import { MySubmissions } from './MySubmissions'
 import { AdminEntry } from '@/features/admin/AdminEntry'
+import { useAdminAccess } from '@/features/admin/useAdminAccess'
 import { useUi } from '@/shared/i18n/ui'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -25,10 +27,28 @@ import { ReadMessage } from '@/features/places/PlaceResults'
 import { SavedPlaceRow } from '@/features/bookmarks/BookmarksPanel'
 import { useMobileLayout } from '@/layouts/useMobileLayout'
 
-export function ProfilePanel({ password = false }: { password?: boolean }) {
+export function ProfilePanel({
+    password = false,
+    deleting = false,
+}: {
+    password?: boolean
+    deleting?: boolean
+}) {
     const ui = useUi()
     const session = useSession(),
         flow = useAccountFlow()!
+    const [deleteLock, setDeleteLock] = useState<{ publicId: string; until: number }>({
+        publicId: '',
+        until: 0,
+    })
+    if (deleting && session.busyAction === 'delete')
+        return (
+            <div className="profile-content">
+                <p className="account-status" role="status">
+                    {ui.text('Deleting your account…')}
+                </p>
+            </div>
+        )
     if (!session.user || !session.scope || !session.store)
         return (
             <div className="profile-content">
@@ -50,11 +70,19 @@ export function ProfilePanel({ password = false }: { password?: boolean }) {
                 </DesignButton>
             </div>
         )
-    return password ? (
-        <PasswordForm key={`${session.scope.publicId}:${session.scope.authEpoch}`} />
-    ) : (
-        <ProfileForm key={`${session.scope.publicId}:${session.scope.authEpoch}`} />
-    )
+    const ownerPublicId = session.scope.publicId
+    const key = `${ownerPublicId}:${session.scope.authEpoch}`
+    if (deleting)
+        return (
+            <DeleteAccountForm
+                key={key}
+                lockUntil={deleteLock.publicId === ownerPublicId ? deleteLock.until : 0}
+                onLockUntil={(until) => {
+                    setDeleteLock({ publicId: ownerPublicId, until })
+                }}
+            />
+        )
+    return password ? <PasswordForm key={key} /> : <ProfileForm key={key} />
 }
 function ProfileForm() {
     const ui = useUi()
@@ -224,6 +252,21 @@ function ProfileForm() {
                 <span>{ui.text('Logout')}</span>
                 <FigmaIcon name="authLogin" />
             </DesignButton>
+            <div className="profile-danger-zone">
+                <DesignButton
+                    className="profile-delete-account setting-card"
+                    disabled={busy || session.busy}
+                    onClick={() => {
+                        flow.notify(null)
+                        flow.setView('delete')
+                    }}
+                >
+                    <span>{ui.text('Delete Account')}</span>
+                    <span className="chevron-slot">
+                        <FigmaIcon name={mobile ? 'mobileChevronBlue' : 'chevron'} />
+                    </span>
+                </DesignButton>
+            </div>
         </div>
     )
 }
@@ -323,6 +366,135 @@ function PasswordForm() {
                       ? 'Saving…'
                       : 'Save'}
             </AccountSubmit>
+        </form>
+    )
+}
+function DeleteAccountForm({
+    lockUntil,
+    onLockUntil,
+}: {
+    lockUntil: number
+    onLockUntil: (until: number) => void
+}) {
+    const ui = useUi()
+    const session = useSession(),
+        flow = useAccountFlow()!,
+        contributions = useContributions(),
+        { access } = useAdminAccess()
+    const isAdmin = access.data === 'ready'
+    const [password, setPassword] = useState(''),
+        [message, setMessage] = useState<string | null>(null),
+        [now, setNow] = useState(Date.now)
+    useEffect(() => {
+        if (lockUntil <= Date.now()) return
+        setNow(Date.now())
+        const timer = window.setInterval(() => {
+            const current = Date.now()
+            setNow(current)
+            if (current >= lockUntil) window.clearInterval(timer)
+        }, 1000)
+        return () => window.clearInterval(timer)
+    }, [lockUntil])
+    const remaining = Math.max(0, Math.ceil((lockUntil - now) / 1000))
+    const locked = lockUntil > now
+    const submit = async (event: FormEvent) => {
+        event.preventDefault()
+        if (!session.store || !session.scope || session.busy || locked || isAdmin) return
+        if (!password) {
+            setMessage('Enter your current password to continue.')
+            return
+        }
+        const startedRound = flow.round
+        setMessage(null)
+        flow.notify(null)
+        try {
+            const result = await session.store.deleteAccount(
+                { password },
+                contributions.store
+                    ? (ownerPublicId) => contributions.store!.purgeOwner(ownerPublicId)
+                    : undefined,
+            )
+            setPassword('')
+            onLockUntil(0)
+            if (!flow.isCurrent(startedRound)) return
+            flow.setView('login')
+            flow.notify(
+                result === 'confirmed_after_disconnect'
+                    ? 'Your account deletion was confirmed after reconnecting, and local data has been cleared.'
+                    : 'Your account has been permanently deleted.',
+            )
+        } catch (error) {
+            setPassword('')
+            if (flow.isCurrent(startedRound)) {
+                flow.notify(accountError(error))
+                const delay = retryDelaySeconds(error)
+                if (delay) {
+                    const time = Date.now()
+                    const until = time + delay * 1000
+                    setNow(time)
+                    onLockUntil(until)
+                }
+            }
+        }
+    }
+    return (
+        <form className="profile-content" onSubmit={(event) => void submit(event)}>
+            <div className="account-danger-box" role="note">
+                <p className="account-danger-title">
+                    {ui.text('This action is permanent and cannot be undone')}
+                </p>
+                <ul className="account-danger-list">
+                    <li>
+                        {ui.text(
+                            'Permanently deleted: your profile, avatar, email, bookmarks, drafts, and private, pending, rejected, or deactivated places will be erased immediately, and your username and email will be released.',
+                        )}
+                    </li>
+                    <li>
+                        {ui.text(
+                            'Community places kept: active, approved public places you published will remain on the map anonymously, no longer linked to your account.',
+                        )}
+                    </li>
+                </ul>
+            </div>
+            {isAdmin ? (
+                <p className="account-status" role="status">
+                    {ui.text(
+                        'Admin accounts cannot be self-deleted. Contact another administrator if changes are needed.',
+                    )}
+                </p>
+            ) : (
+                <>
+                    <div className="account-fields">
+                        <AccountField
+                            label="Current Password"
+                            type="password"
+                            autoComplete="current-password"
+                            required
+                            value={password}
+                            onChange={(event) => setPassword(event.target.value)}
+                            disabled={session.busy || locked}
+                        />
+                    </div>
+                    {(message || flow.message) && (
+                        <p className="account-status" role="alert">
+                            {ui.message(message ?? flow.message)}
+                        </p>
+                    )}
+                    <DesignButton
+                        type="submit"
+                        className="account-submit account-submit-danger"
+                        disabled={session.busy || locked || !password}
+                    >
+                        <span>
+                            {locked
+                                ? ui.text('Try again in {seconds}s', { seconds: remaining })
+                                : session.busy
+                                  ? ui.text('Deleting…')
+                                  : ui.text('Delete Account Permanently')}
+                        </span>
+                    </DesignButton>
+                </>
+            )}
         </form>
     )
 }

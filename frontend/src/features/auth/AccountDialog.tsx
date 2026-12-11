@@ -1,6 +1,7 @@
 import { useUi } from '@/shared/i18n/ui'
 import { Dialog } from 'radix-ui'
 import { useAccountFlow } from './AccountFlow'
+import { useSession } from './SessionProvider'
 import { useMobileLayout } from '@/layouts/useMobileLayout'
 import { DesignButton } from '@/shared/ui/design-primitives'
 import { BackIcon, CloseIcon } from '@/shared/ui/icons'
@@ -19,10 +20,12 @@ export function AccountDialog({
 }) {
     const ui = useUi()
     const flow = useAccountFlow(),
+        session = useSession(),
         mobile = useMobileLayout()
     if (!flow) return null
     const view = flow.view
-    const showBack = view === 'password' || view === 'created'
+    const deletingBusy = session.busyAction === 'delete'
+    const showBack = view === 'password' || view === 'created' || view === 'delete'
     const title =
         view === 'reset'
             ? 'Reset Password'
@@ -32,14 +35,16 @@ export function AccountDialog({
                 ? 'Login'
                 : view === 'password'
                   ? 'Change Password'
-                  : view === 'created'
-                    ? 'My Places'
-                    : 'Account'
+                  : view === 'delete'
+                    ? 'Delete Account'
+                    : view === 'created'
+                      ? 'My Places'
+                      : 'Account'
     return (
         <Dialog.Root
             open={view !== null}
             onOpenChange={(open) => {
-                if (!open) flow.close()
+                if (!open && !deletingBusy) flow.close()
             }}
         >
             <Dialog.Portal>
@@ -57,13 +62,20 @@ export function AccountDialog({
                         event.preventDefault()
                         flow.restoreFocus()
                     }}
-                    onEscapeKeyDown={(event) => event.stopPropagation()}
+                    onEscapeKeyDown={(event) => {
+                        event.stopPropagation()
+                        if (deletingBusy) event.preventDefault()
+                    }}
+                    onPointerDownOutside={(event) => {
+                        if (deletingBusy) event.preventDefault()
+                    }}
                 >
                     {mobile && (
                         <Dialog.Close asChild>
                             <DesignButton
                                 className="account-sheet-handle"
                                 aria-label={ui.text('Close panel')}
+                                disabled={deletingBusy}
                             >
                                 <span />
                             </DesignButton>
@@ -73,6 +85,7 @@ export function AccountDialog({
                         <DesignButton
                             className="account-back"
                             aria-label={ui.text('Back to account')}
+                            disabled={deletingBusy}
                             onClick={() => {
                                 flow.notify(null)
                                 flow.setView('profile')
@@ -85,6 +98,7 @@ export function AccountDialog({
                         <DesignButton
                             className="account-close"
                             aria-label={ui.text('Close account window')}
+                            disabled={deletingBusy}
                         >
                             <CloseIcon size={22} />
                         </DesignButton>
@@ -101,8 +115,11 @@ export function AccountDialog({
                                     reset={view === 'reset'}
                                 />
                             )}
-                            {(view === 'profile' || view === 'password') && (
-                                <ProfilePanel password={view === 'password'} />
+                            {(view === 'profile' || view === 'password' || view === 'delete') && (
+                                <ProfilePanel
+                                    password={view === 'password'}
+                                    deleting={view === 'delete'}
+                                />
                             )}
                             {view === 'created' && (
                                 <MyPlacesPanel

@@ -16,6 +16,7 @@ import { inspectPhoto } from './photo'
 import { resumePhoto } from './resumePhoto'
 import { draftPhotos } from './draft'
 import type { DraftJournal, SavedDraft, DraftSummary } from './DraftJournal'
+import { readPendingAccountDeletion } from '@/features/auth/pendingDeletion'
 
 export type ContributionPhase =
     | 'draft'
@@ -84,6 +85,7 @@ export class ContributionStore {
     private saveQueue: Promise<void> = Promise.resolve()
     private libraryRound = 0
     private uploadController: AbortController | null = null
+    private readonly blockedOwners = new Set<string>()
     constructor(
         private readonly client: QueryClient,
         private readonly session: Session,
@@ -108,11 +110,47 @@ export class ContributionStore {
     }
     clearStale = () => {
         if (this.snapshot.owner && !this.session.isCurrent(this.snapshot.owner)) {
-            this.persist()
+            const ownerId = this.snapshot.owner.publicId
+            if (!this.isOwnerBlocked(ownerId)) {
+                this.persist()
+            }
             this.reset(this.snapshot.language)
         } else if (!this.snapshot.owner && this.session.getSnapshot().scope)
             this.publish({ owner: this.session.getSnapshot().scope })
         void this.refreshDrafts()
+    }
+    private isOwnerBlocked(owner: string) {
+        return this.blockedOwners.has(owner) || readPendingAccountDeletion() === owner
+    }
+    /** Abort active uploads, drop in-memory draft state, and serialize journal erasure behind saveQueue. */
+    purgeOwner = async (ownerPublicId: string): Promise<void> => {
+        if (!ownerPublicId) return
+        this.blockedOwners.add(ownerPublicId)
+        if (this.snapshot.owner?.publicId === ownerPublicId) {
+            this.reset(this.snapshot.language)
+        }
+        const erase = async () => {
+            if (!this.journal) return
+            if (this.journal.clearOwner) {
+                await this.journal.clearOwner(ownerPublicId)
+            } else {
+                const rows = await this.journal.list(ownerPublicId)
+                for (const row of rows) {
+                    await this.journal.remove(row.id, ownerPublicId)
+                }
+            }
+        }
+        const pending = this.saveQueue.catch(() => undefined).then(erase)
+        this.saveQueue = pending.catch(() => undefined)
+        try {
+            await pending
+        } finally {
+            this.blockedOwners.delete(ownerPublicId)
+        }
+        if (this.snapshot.owner?.publicId === ownerPublicId || !this.snapshot.owner) {
+            this.snapshot = { ...this.snapshot, drafts: [] }
+            this.listeners.forEach((fn) => fn())
+        }
     }
     private reset(language: Language) {
         this.uploadController?.abort()
@@ -211,7 +249,7 @@ export class ContributionStore {
     private persist() {
         const value = this.snapshot,
             owner = value.owner?.publicId
-        if (!this.journal || !owner) return
+        if (!this.journal || !owner || this.isOwnerBlocked(owner)) return
         if (!value.point && !value.draft.title && !draftPhotos(value.draft).length) return
         const row: SavedDraft = {
             id: value.requestId,

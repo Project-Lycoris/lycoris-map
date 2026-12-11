@@ -95,10 +95,15 @@ async fn run(command: Command) -> Result<(), AppError> {
 
     let redis = connect_redis(&config.redis_url).await?;
     let state = AppState::new(pool.clone(), redis.clone(), config.clone())?;
-    let (traffic_shutdown_tx, traffic_shutdown_rx) = tokio::sync::watch::channel(false);
+    let (bg_shutdown_tx, bg_shutdown_rx) = tokio::sync::watch::channel(false);
     let traffic_flush_task = state
         .traffic
-        .spawn_flush_loop(pool.clone(), traffic_shutdown_rx);
+        .spawn_flush_loop(pool.clone(), bg_shutdown_rx.clone());
+    let media_sweep_task = lycoris_backend::users::spawn_media_deletion_sweeper(
+        pool.clone(),
+        state.images.clone(),
+        bg_shutdown_rx,
+    );
     let router = build_router(state);
 
     let listener = tokio::net::TcpListener::bind((config.server_host, config.server_port))
@@ -137,8 +142,9 @@ async fn run(command: Command) -> Result<(), AppError> {
     .await?;
 
     tracing::info!("收到关闭信号，释放连接");
-    let _ = traffic_shutdown_tx.send(true);
+    let _ = bg_shutdown_tx.send(true);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), traffic_flush_task).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), media_sweep_task).await;
     let _ = redis.quit().await;
     pool.close().await;
     tracing::info!("已退出");

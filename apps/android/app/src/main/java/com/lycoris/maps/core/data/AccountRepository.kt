@@ -9,6 +9,7 @@ import com.lycoris.maps.core.model.validMarkers
 import com.lycoris.maps.core.network.ApiClients
 import com.lycoris.maps.core.network.ApiFailure
 import com.lycoris.maps.core.network.ChangePasswordRequest
+import com.lycoris.maps.core.network.DeleteAccountRequest
 import com.lycoris.maps.core.network.LoginRequest
 import com.lycoris.maps.core.network.LycorisApi
 import com.lycoris.maps.core.network.RegisterRequest
@@ -47,6 +48,8 @@ import okhttp3.RequestBody.Companion.asRequestBody
 // after logout/login or a service change.
 data class SessionIdentity(val origin: String, val publicId: String, val epoch: Long)
 
+enum class DeleteAccountOutcome { DELETED, CONFIRMED_AFTER_DISCONNECT }
+
 data class AccountState(
     val initialized: Boolean = false,
     val user: User? = null,
@@ -65,6 +68,7 @@ data class AccountState(
     val submissionsLoading: Boolean = false,
     val pendingFavoriteIds: Set<Long> = emptySet(),
     val loginLockedUntilMs: Long = 0L,
+    val deleteAccountLockedUntilMs: Long = 0L,
     /** Non-null when read-only offline favorites are available for a persisted cookie whose `/me` failed offline. */
     val offlineCachedOwner: String? = null,
 )
@@ -76,13 +80,15 @@ class AccountRepository(
     private val scope: CoroutineScope,
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val offlineCache: OfflineReadCache? = null,
+    private val pendingDeletion: PendingDeletionStore = InMemoryPendingDeletionStore(),
 ) {
     constructor(
         clients: ApiClients,
         scope: CoroutineScope,
         io: CoroutineDispatcher = Dispatchers.IO,
         offlineCache: OfflineReadCache? = null,
-    ) : this(clients.cookies, clients::authenticatedApi, scope, io, offlineCache)
+        pendingDeletion: PendingDeletionStore = InMemoryPendingDeletionStore(),
+    ) : this(clients.cookies, clients::authenticatedApi, scope, io, offlineCache, pendingDeletion)
 
     private val mutable = MutableStateFlow(AccountState(epoch = cookies.epoch()))
     val state: StateFlow<AccountState> = mutable.asStateFlow()
@@ -93,6 +99,7 @@ class AccountRepository(
     private var createdRead = 0L
     private var submissionsRead = 0L
     private val inaccessiblePlaces = mutableSetOf<Long>()
+    @Volatile var onAccountDeleted: (suspend (origin: String, owner: String) -> Unit)? = null
 
     private fun newPrivateScope(): CoroutineScope = CoroutineScope(
         scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]),
@@ -120,15 +127,18 @@ class AccountRepository(
             val epoch = transition(clearCookies = false, initialized = false, busy = true, clearPrivateCache = false)
             if (!cookies.hasCookies()) {
                 clearOfflinePrivateCache()
+                reconcilePendingDeletion(activeOwner = null)
                 mutable.update { it.copy(initialized = true, busy = false) }
                 return@withLock
             }
             try {
                 val user = apiCall { apiForEpoch(epoch).me().requireUserData().validUser() }
                 publishUser(epoch, user)
+                reconcilePendingDeletion(activeOwner = user.publicId)
             } catch (failure: ApiFailure) {
                 if (failure is ApiFailure.Http && failure.status == 401) {
                     expire(epoch)
+                    reconcilePendingDeletion(activeOwner = null)
                 } else {
                     val cachedOwner = if (failure is ApiFailure.Network) cookies.persistedOwner() else null
                     mutable.update {
@@ -301,6 +311,81 @@ class AccountRepository(
             } catch (failure: ApiFailure.Http) {
                 if (failure.status == 401) expire(identity.epoch) else throw failure
             }
+        }
+    }
+
+    suspend fun deleteAccount(password: String, expectedIdentity: SessionIdentity? = null): DeleteAccountOutcome {
+        if (password.isEmpty()) throw ApiFailure.InvalidInput("password")
+        // Run on the repository scope so dismissing the account panel cannot cancel an in-flight deletion.
+        return scope.async(io) {
+            gate.withLock {
+                val identity = identity() ?: throw ApiFailure.SessionRequired()
+                if (expectedIdentity != null && expectedIdentity != identity) throw ApiFailure.SessionChanged()
+                mutable.update { it.copy(busy = true, failure = null) }
+                pendingDeletion.mark(identity.origin, identity.publicId)
+                try {
+                    apiCall { apiForEpoch(identity.epoch).deleteAccount(DeleteAccountRequest(password)).requireEnvelope() }
+                    finalizeConfirmedDeletion(identity)
+                    DeleteAccountOutcome.DELETED
+                } catch (failure: ApiFailure) {
+                    if (failure is ApiFailure.Http && failure.status == 401) {
+                        pendingDeletion.clear(identity.origin, identity.publicId)
+                        expire(identity.epoch)
+                    } else if (failure is ApiFailure.Http && failure.serviceCode == 42935) {
+                        pendingDeletion.clear(identity.origin, identity.publicId)
+                        val lockUntil = System.currentTimeMillis() + (failure.retryAfterSeconds ?: 60).coerceIn(1, 86400) * 1000L
+                        mutable.update { if (it.epoch == identity.epoch) it.copy(failure = failure, deleteAccountLockedUntilMs = lockUntil) else it }
+                    } else if (failure is ApiFailure.Network || (failure is ApiFailure.Http && failure.status >= 500)) {
+                        // A dropped response may mean the server already committed deletion. Probe /api/me once
+                        // to confirm whether the session was revoked so local drafts and caches are not stranded.
+                        val probe = runCatching {
+                            apiCall { apiForEpoch(identity.epoch).me().requireUserData().validUser() }
+                        }
+                        val probeError = probe.exceptionOrNull()
+                        if (probeError is ApiFailure.Http && probeError.status == 401) {
+                            finalizeConfirmedDeletion(identity)
+                            return@withLock DeleteAccountOutcome.CONFIRMED_AFTER_DISCONNECT
+                        }
+                        if (probe.isSuccess) {
+                            // Server confirmed the account is still alive; clear pending marker.
+                            pendingDeletion.clear(identity.origin, identity.publicId)
+                        }
+                        mutable.update { if (it.epoch == identity.epoch) it.copy(failure = failure) else it }
+                    } else {
+                        pendingDeletion.clear(identity.origin, identity.publicId)
+                        mutable.update { if (it.epoch == identity.epoch) it.copy(failure = failure) else it }
+                    }
+                    throw failure
+                } finally {
+                    mutable.update { it.copy(busy = false) }
+                }
+            }
+        }.await()
+    }
+
+    private suspend fun finalizeConfirmedDeletion(identity: SessionIdentity) {
+        // Server has permanently deleted the account: local Keystore errors must not report deletion failure.
+        runCatching { transition(clearCookies = true) }
+        mutable.update { it.copy(user = null, failure = null, deleteAccountLockedUntilMs = 0L, offlineCachedOwner = null) }
+        runCatching { offlineCache?.clearPublic(identity.origin) }
+        val draftsCleared = runCatching { onAccountDeleted?.invoke(identity.origin, identity.publicId) }.isSuccess
+        if (draftsCleared) {
+            pendingDeletion.clear(identity.origin, identity.publicId)
+        }
+    }
+
+    private suspend fun reconcilePendingDeletion(activeOwner: String?) {
+        val pending = pendingDeletion.read() ?: return
+        if (pending.origin != cookies.origin.toString()) return
+        if (activeOwner == pending.owner) {
+            // The user is still signed in as that owner, so the previous deletion attempt did not commit.
+            pendingDeletion.clear(pending.origin, pending.owner)
+            return
+        }
+        runCatching { offlineCache?.clearPublic(pending.origin) }
+        val draftsCleared = runCatching { onAccountDeleted?.invoke(pending.origin, pending.owner) }.isSuccess
+        if (draftsCleared) {
+            pendingDeletion.clear(pending.origin, pending.owner)
         }
     }
 

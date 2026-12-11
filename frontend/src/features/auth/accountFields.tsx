@@ -83,6 +83,9 @@ export function retryDelaySeconds(error: unknown): number {
 export function accountError(error: unknown): string {
     if (error instanceof ApiError) {
         if (error.code === 4005) return "Usernames can't contain @."
+        if (error.code === 4006) return 'Current password is incorrect. Please try again.'
+        if (error.code === 4031) return 'Admin accounts cannot be self-deleted.'
+        if (error.code === 42935) return 'Too many account deletion attempts. Try again later.'
         if (error.code === 42934) return 'Too many password change attempts. Try again later.'
         if (error.code === 42933) return 'Too many sign-in attempts. Try again later.'
         if (error.code === 42931) return 'Too many incorrect codes. Try again in one hour.'

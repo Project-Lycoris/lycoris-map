@@ -22,7 +22,7 @@ use lycoris_backend::migrate;
 use lycoris_backend::password::PasswordHasher;
 use lycoris_backend::session::{NewSession, SessionStore, TransitionState};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{ConnectOptions, PgPool};
+use sqlx::{ConnectOptions, PgPool, Row};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -2295,4 +2295,844 @@ async fn role_sync_cas_loses_to_concurrent_advance() {
     let record = store.read(&token).await.unwrap().unwrap();
     assert_eq!(record.role, "USER");
     assert_eq!(record.session_version, 1);
+}
+
+#[tokio::test]
+async fn self_delete_account_erases_pii_frees_identity_and_preserves_public_places() {
+    let env = TestEnv::new().await;
+    let hasher = PasswordHasher::new(4, 1);
+    let hash = hasher.hash("test-password".to_string()).await.unwrap();
+    insert_user(
+        &env.pool,
+        "alice_del",
+        "alice_del@example.com",
+        &hash,
+        "USER",
+    )
+    .await;
+    let first_login = login(&env, "alice_del", "test-password").await;
+    assert_eq!(first_login.status, StatusCode::OK);
+    let token1 = first_login.session_cookie().unwrap();
+    let alice_public_id: Uuid = first_login.json()["data"]["publicId"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let alice_public_id_str = alice_public_id.to_string();
+    let alice_id: i32 = sqlx::query_scalar("SELECT id FROM users WHERE public_id = $1")
+        .bind(alice_public_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+
+    // 更新资料并建立第二个设备会话。
+    let patch = env
+        .send(
+            TestRequest::json(
+                Method::PATCH,
+                "/api/me",
+                serde_json::json!({
+                    "nickname": "Alice N",
+                    "pronouns": "she/her",
+                    "signature": "hello world",
+                }),
+            )
+            .cookie(token1.clone()),
+        )
+        .await;
+    assert_eq!(patch.status, StatusCode::OK);
+    let token2 = login(&env, "alice_del", "test-password")
+        .await
+        .session_cookie()
+        .unwrap();
+
+    // 准备各类数据：公开已通过点位（保留并匿名）、私有/待审核点位（删除）、他人点位（清除编辑者）、
+    // 收藏（删除）、待审核提案（删除）、历史已通过提案（匿名化）、断点续传记录（删除）。
+    let pub_marker_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO map_markers
+            (category, created_at, is_active, is_public, last_edited_by, last_edited_by_owner,
+             last_edited_by_public_id, lat, lng, review_status, title, updated_at,
+             user_public_id, username, deactivated)
+        VALUES
+            ('accessible_toilet', now(), true, true, 'alice_del', true,
+             $1, 31.23, 121.47, 'APPROVED', 'Public Toilet', now(),
+             $1, 'alice_del', false)
+        RETURNING id
+        "#,
+    )
+    .bind(&alice_public_id_str)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let priv_marker_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO map_markers
+            (category, created_at, is_active, is_public, last_edited_by_owner,
+             lat, lng, review_status, title, updated_at, user_public_id, username, deactivated)
+        VALUES
+            ('accessible_toilet', now(), true, false, false,
+             31.24, 121.48, 'APPROVED', 'Private Place', now(), $1, 'alice_del', false)
+        RETURNING id
+        "#,
+    )
+    .bind(&alice_public_id_str)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let pending_marker_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO map_markers
+            (category, created_at, is_active, is_public, last_edited_by_owner,
+             lat, lng, review_status, title, updated_at, user_public_id, username, deactivated)
+        VALUES
+            ('baby_room', now(), true, true, false,
+             31.25, 121.49, 'PENDING', 'Pending Place', now(), $1, 'alice_del', false)
+        RETURNING id
+        "#,
+    )
+    .bind(&alice_public_id_str)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let bob_public_id = Uuid::new_v4().to_string();
+    let bob_marker_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO map_markers
+            (category, created_at, is_active, is_public, last_edited_by, last_edited_by_owner,
+             last_edited_by_public_id, lat, lng, review_status, title, updated_at,
+             user_public_id, username, deactivated)
+        VALUES
+            ('friendly_clinic', now(), true, true, 'alice_del', false,
+             $1, 31.26, 121.50, 'APPROVED', 'Bob Clinic', now(),
+             $2, 'bob_owner', false)
+        RETURNING id
+        "#,
+    )
+    .bind(&alice_public_id_str)
+    .bind(&bob_public_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    sqlx::query("INSERT INTO marker_favorites (created_at, marker_id, user_public_id) VALUES (now(), $1, $2)")
+        .bind(bob_marker_id)
+        .bind(&alice_public_id_str)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    let pending_edit_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO marker_edit_proposals
+            (category, created_at, is_active, is_public, marker_id, marker_lat, marker_lng,
+             marker_title, proposer_is_owner, proposer_public_id, proposer_username, status, title)
+        VALUES
+            ('friendly_clinic', now(), true, true, $1, 31.26, 121.50,
+             'Bob Clinic', false, $2, 'alice_del', 'PENDING', 'Bob Clinic Edited')
+        RETURNING id
+        "#,
+    )
+    .bind(bob_marker_id)
+    .bind(&alice_public_id_str)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let approved_edit_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO marker_edit_proposals
+            (category, created_at, is_active, is_public, marker_id, marker_lat, marker_lng,
+             marker_title, proposer_is_owner, proposer_public_id, proposer_username, status, title)
+        VALUES
+            ('friendly_clinic', now(), true, true, $1, 31.26, 121.50,
+             'Bob Clinic', false, $2, 'alice_del', 'APPROVED', 'Bob Clinic v2')
+        RETURNING id
+        "#,
+    )
+    .bind(bob_marker_id)
+    .bind(&alice_public_id_str)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let upload_id = Uuid::new_v4();
+    sqlx::query(
+        r#"
+        INSERT INTO marker_image_uploads
+            (upload_id, owner_public_id, marker_id, client_request_id, total_bytes, sha256, received_bytes, status)
+        VALUES
+            ($1, $2, $3, $4, 1024, $5, 0, 'UPLOADING')
+        "#,
+    )
+    .bind(upload_id)
+    .bind(alice_public_id)
+    .bind(pub_marker_id)
+    .bind(Uuid::new_v4())
+    .bind("a".repeat(64))
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    // 1. 错误密码 -> 400 / code 4006，不删除账号。
+    let wrong = env
+        .send(
+            TestRequest::json(
+                Method::POST,
+                "/api/me/delete",
+                serde_json::json!({ "password": "wrong-password" }),
+            )
+            .cookie(token1.clone()),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
+    assert_eq!(wrong.json()["code"], 4006);
+
+    // 2. 正确密码 -> 200 OK 且清除 Cookie。
+    let deleted = env
+        .send(
+            TestRequest::json(
+                Method::POST,
+                "/api/me/delete",
+                serde_json::json!({ "password": "test-password" }),
+            )
+            .cookie(token1.clone()),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK);
+    assert_eq!(deleted.json()["code"], 0);
+    assert!(
+        deleted
+            .headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|header| header.contains("Max-Age=0")),
+        "注销成功必须清除会话 Cookie"
+    );
+
+    // 3. 两个设备的会话立即失效。
+    assert_eq!(
+        env.send(TestRequest::new(Method::GET, "/api/me").cookie(token1))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        env.send(TestRequest::new(Method::GET, "/api/me").cookie(token2))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 4. 数据库中全部 PII 彻底清空，self_deleted = true。
+    let row = sqlx::query(
+        r#"
+        SELECT deleted, self_deleted, username, nickname, email, password,
+               avatar_url, pronouns, signature, email_verified_at
+        FROM users WHERE id = $1
+        "#,
+    )
+    .bind(alice_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(row.get::<bool, _>("deleted"));
+    assert!(row.get::<bool, _>("self_deleted"));
+    assert!(row.get::<Option<String>, _>("username").is_none());
+    assert!(row.get::<Option<String>, _>("nickname").is_none());
+    assert!(row.get::<Option<String>, _>("email").is_none());
+    assert!(row.get::<Option<String>, _>("password").is_none());
+    assert!(row.get::<Option<String>, _>("avatar_url").is_none());
+    assert!(row.get::<Option<String>, _>("pronouns").is_none());
+    assert!(row.get::<Option<String>, _>("signature").is_none());
+    assert!(
+        row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("email_verified_at")
+            .is_none()
+    );
+
+    // 5. 收藏、断点续传、私有/待审核点位、待审核提案均已删除。
+    let fav_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM marker_favorites WHERE user_public_id = $1")
+            .bind(&alice_public_id_str)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(fav_count, 0);
+    let upload_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM marker_image_uploads WHERE upload_id = $1")
+            .bind(upload_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(upload_count, 0);
+    let removed_markers: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM map_markers WHERE id = ANY($1)")
+            .bind(vec![priv_marker_id, pending_marker_id])
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(removed_markers, 0);
+    let pending_edit_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM marker_edit_proposals WHERE id = $1)")
+            .bind(pending_edit_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(!pending_edit_exists);
+
+    // 6. 已公开通过点位保留并匿名化；他人点位清除最近编辑者；历史已审核提案匿名化。
+    let preserved = sqlx::query(
+        "SELECT username, user_public_id, last_edited_by, last_edited_by_public_id, last_edited_by_owner FROM map_markers WHERE id = $1",
+    )
+    .bind(pub_marker_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(preserved.get::<String, _>("username"), "[deleted]");
+    assert!(
+        preserved
+            .get::<Option<String>, _>("user_public_id")
+            .is_none()
+    );
+    assert!(
+        preserved
+            .get::<Option<String>, _>("last_edited_by")
+            .is_none()
+    );
+    assert!(
+        preserved
+            .get::<Option<String>, _>("last_edited_by_public_id")
+            .is_none()
+    );
+    assert!(!preserved.get::<bool, _>("last_edited_by_owner"));
+
+    let bob_row = sqlx::query(
+        "SELECT username, last_edited_by, last_edited_by_public_id FROM map_markers WHERE id = $1",
+    )
+    .bind(bob_marker_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(bob_row.get::<String, _>("username"), "bob_owner");
+    assert!(bob_row.get::<Option<String>, _>("last_edited_by").is_none());
+    assert!(
+        bob_row
+            .get::<Option<String>, _>("last_edited_by_public_id")
+            .is_none()
+    );
+
+    let approved_edit = sqlx::query(
+        "SELECT proposer_public_id, proposer_username FROM marker_edit_proposals WHERE id = $1",
+    )
+    .bind(approved_edit_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(
+        approved_edit
+            .get::<Option<String>, _>("proposer_public_id")
+            .is_none()
+    );
+    assert_eq!(
+        approved_edit.get::<String, _>("proposer_username"),
+        "[deleted]"
+    );
+
+    // 7. 原用户名和邮箱已释放，可立即重新注册。
+    let rereg = register(&env, "alice_del", "alice_del@example.com").await;
+    assert_eq!(rereg.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn self_delete_blocks_admin_and_admin_cannot_restore_self_deleted_account() {
+    let env = TestEnv::new().await;
+    let hasher = PasswordHasher::new(4, 1);
+    let admin_hash = hasher.hash("admin-pass".to_string()).await.unwrap();
+    insert_user(
+        &env.pool,
+        "admin_keep",
+        "admin_keep@example.com",
+        &admin_hash,
+        "ADMIN",
+    )
+    .await;
+    let admin_token = login(&env, "admin_keep", "admin-pass")
+        .await
+        .session_cookie()
+        .unwrap();
+
+    // 管理员自主注销被拒绝（403 / code 4031）。
+    let admin_del = env
+        .send(
+            TestRequest::json(
+                Method::POST,
+                "/api/me/delete",
+                serde_json::json!({ "password": "admin-pass" }),
+            )
+            .cookie(admin_token.clone()),
+        )
+        .await;
+    assert_eq!(admin_del.status, StatusCode::FORBIDDEN);
+    assert_eq!(admin_del.json()["code"], 4031);
+
+    // 普通用户自主注销后，管理后台看到 selfDeleted = true，且恢复接口返回 400。
+    let reg = register(&env, "user_gone", "user_gone@example.com").await;
+    let user_token = reg.session_cookie().unwrap();
+    let user_public_id: Uuid = reg.json()["data"]["publicId"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let user_id: i32 = sqlx::query_scalar("SELECT id FROM users WHERE public_id = $1")
+        .bind(user_public_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+
+    let del = env
+        .send(
+            TestRequest::json(
+                Method::POST,
+                "/api/me/delete",
+                serde_json::json!({ "password": "test-password" }),
+            )
+            .cookie(user_token),
+        )
+        .await;
+    assert_eq!(del.status, StatusCode::OK);
+
+    let list = env
+        .send(
+            TestRequest::new(Method::GET, &format!("/api/admin/users?q={user_id}"))
+                .cookie(admin_token.clone()),
+        )
+        .await;
+    assert_eq!(list.status, StatusCode::OK);
+    let items = list.json()["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["deleted"], true);
+    assert_eq!(items[0]["selfDeleted"], true);
+
+    let restore = env
+        .send(
+            TestRequest::new(Method::POST, &format!("/api/admin/users/{user_id}/restore"))
+                .cookie(admin_token),
+        )
+        .await;
+    assert_eq!(restore.status, StatusCode::BAD_REQUEST);
+    let still_deleted: bool = sqlx::query_scalar("SELECT deleted FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert!(still_deleted);
+}
+
+#[tokio::test]
+async fn self_delete_account_rate_limits_wrong_password_attempts() {
+    let env = TestEnv::new().await;
+    let reg = register(&env, "rl_del", "rl_del@example.com").await;
+    let token = reg.session_cookie().unwrap();
+
+    for _ in 0..5 {
+        let resp = env
+            .send(
+                TestRequest::json(
+                    Method::POST,
+                    "/api/me/delete",
+                    serde_json::json!({ "password": "wrong-password" }),
+                )
+                .cookie(token.clone()),
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+        assert_eq!(resp.json()["code"], 4006);
+    }
+
+    let limited = env
+        .send(
+            TestRequest::json(
+                Method::POST,
+                "/api/me/delete",
+                serde_json::json!({ "password": "wrong-password" }),
+            )
+            .cookie(token),
+        )
+        .await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.json()["code"], 42935);
+    assert!(limited.headers.contains_key(header::RETRY_AFTER));
+    assert!(
+        limited.json()["data"]["retryAfterSeconds"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 1
+    );
+}
+
+#[tokio::test]
+async fn self_delete_erases_previous_avatars_renditions_legacy_editor_and_former_admin_attribution()
+{
+    use lycoris_backend::media::ImageVariant;
+    use lycoris_backend::modules::markers::write_model::{Actor, MarkerCreateRequest, WriteError};
+
+    let env = TestEnv::new().await;
+    let hasher = PasswordHasher::new(4, 1);
+    let pw_hash = hasher.hash("test-password".to_string()).await.unwrap();
+    let user_id = insert_user(
+        &env.pool,
+        "former_mod",
+        "former_mod@example.com",
+        &pw_hash,
+        "USER",
+    )
+    .await;
+    let public_id: Uuid = sqlx::query_scalar("SELECT public_id FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let public_id_str = public_id.to_string();
+
+    let token = login(&env, "former_mod", "test-password")
+        .await
+        .session_cookie()
+        .unwrap();
+
+    // 生成有效 PNG 并写入“历史旧头像”“当前头像”及“私有待删点位图片”，同时预热它们的 thumb 缩略图。
+    let mut png_bytes = Vec::new();
+    {
+        use image::ImageEncoder;
+        image::codecs::png::PngEncoder::new(&mut png_bytes)
+            .write_image(
+                &[200, 50, 80, 255].repeat(16),
+                4,
+                4,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+    }
+    let prefix = format!("avatar-{public_id}");
+    let old_avatar = env
+        .state
+        .images
+        .save(
+            lycoris_backend::media::MediaDirectory::Avatars,
+            &prefix,
+            png_bytes.clone(),
+        )
+        .await
+        .unwrap();
+    let cur_avatar = env
+        .state
+        .images
+        .save(
+            lycoris_backend::media::MediaDirectory::Avatars,
+            &prefix,
+            png_bytes.clone(),
+        )
+        .await
+        .unwrap();
+    let priv_marker_img = env
+        .state
+        .images
+        .save(
+            lycoris_backend::media::MediaDirectory::Markers,
+            "proposal-marker-priv",
+            png_bytes,
+        )
+        .await
+        .unwrap();
+
+    sqlx::query("UPDATE users SET avatar_url = $1 WHERE id = $2")
+        .bind(&cur_avatar.url)
+        .bind(user_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    // 预热旧头像、当前头像和私有图片的 Thumb 缩略图，确认 `.renditions-v1` 已落盘。
+    let mut rendition_files = Vec::new();
+    for (dir, file) in [
+        ("avatars", old_avatar.filename.as_str()),
+        ("avatars", cur_avatar.filename.as_str()),
+        ("markers", priv_marker_img.filename.as_str()),
+    ] {
+        let opened = env.state.images.open(dir, file).await.unwrap();
+        let prepared = env
+            .state
+            .images
+            .prepare(opened, dir, file, ImageVariant::Thumb)
+            .await
+            .unwrap();
+        rendition_files.push(
+            env.config
+                .upload_dir
+                .join(".renditions-v1")
+                .join(prepared.digest),
+        );
+    }
+    assert!(
+        rendition_files.iter().all(|path| path.exists()),
+        "预热后全部 .renditions-v1 缩略图应存在"
+    );
+
+    // 插入：私有带图点位、公开通过且含旧式 last_edited_by（无 public_id）的点位、
+    // 曾任管理员留下的审核记录与 moderation_events。
+    let _priv_marker: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO map_markers
+            (lat, lng, category, title, source_language, is_public, is_active,
+             review_status, username, user_public_id, mark_image, last_edited_by_owner, version, created_at, updated_at)
+        VALUES (31.2, 121.4, 'accessible_toilet', '私有图点位', 'zh', false, true,
+                'APPROVED', 'former_mod', $1, $2, true, 0, now(), now())
+        RETURNING id
+        "#,
+    )
+    .bind(&public_id_str)
+    .bind(&priv_marker_img.url)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let legacy_owned: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO map_markers
+            (lat, lng, category, title, source_language, is_public, is_active,
+             review_status, username, user_public_id, last_edited_by, last_edited_by_public_id,
+             last_edited_by_owner, version, created_at, updated_at)
+        VALUES (31.21, 121.41, 'accessible_toilet', '旧式署名点位', 'zh', true, true,
+                'APPROVED', 'former_mod', $1, 'former_mod', NULL, true, 0, now(), now())
+        RETURNING id
+        "#,
+    )
+    .bind(&public_id_str)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let legacy_other: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO map_markers
+            (lat, lng, category, title, source_language, is_public, is_active,
+             review_status, username, user_public_id, last_edited_by, last_edited_by_public_id,
+             last_edited_by_owner, version, created_at, updated_at)
+        VALUES (31.22, 121.42, 'accessible_toilet', '他人旧式编辑点位', 'zh', true, true,
+                'APPROVED', 'other_author', 'other-pid', 'former_mod', NULL, false, 0, now(), now())
+        RETURNING id
+        "#,
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let reviewed_edit_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO marker_edit_proposals
+            (marker_id, marker_title, marker_lat, marker_lng, category, title, language,
+             is_public, is_active, proposer_username, proposer_public_id, proposer_is_owner,
+             status, reviewed_by, created_at, reviewed_at)
+        VALUES ($1, '他人旧式编辑点位', 31.22, 121.42, 'accessible_toilet', '改名', 'zh',
+                true, true, 'other_author', 'other-pid', true, 'APPROVED', 'former_mod', now(), now())
+        RETURNING id
+        "#,
+    )
+    .bind(legacy_other)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let reviewed_image_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO marker_image_proposals
+            (marker_id, marker_title, proposer_username, proposer_public_id, image_url,
+             status, reviewed_by, created_at, reviewed_at)
+        VALUES ($1, '他人旧式编辑点位', 'other_author', 'other-pid', '/uploads/markers/keep.png',
+                'APPROVED', 'former_mod', now(), now())
+        RETURNING id
+        "#,
+    )
+    .bind(legacy_other)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let mod_event_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO moderation_events
+            (actor_public_id, actor_username, action, target_kind, target_id, marker_id, note)
+        VALUES ($1, 'former_mod', 'approve', 'marker', $2, $2, 'ok')
+        RETURNING id
+        "#,
+    )
+    .bind(&public_id_str)
+    .bind(legacy_other)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    // 1. 执行自主注销。
+    let deleted = env
+        .send(
+            TestRequest::json(
+                Method::POST,
+                "/api/me/delete",
+                serde_json::json!({ "password": "test-password" }),
+            )
+            .cookie(token),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK);
+
+    // 2. 等待/排空可恢复的异步媒体清理队列，验证历史旧头像、当前头像、私有图及其缩略图均已抹除。
+    let _ =
+        lycoris_backend::users::drain_pending_media_deletions(&env.pool, &env.state.images).await;
+    for _ in 0..20 {
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM public.pending_media_deletions")
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        if remaining == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM public.pending_media_deletions")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0, "媒体清理队列应全部排空");
+    assert!(
+        !env.config
+            .upload_dir
+            .join("avatars")
+            .join(&old_avatar.filename)
+            .exists(),
+        "历史旧头像必须一并清除"
+    );
+    assert!(
+        !env.config
+            .upload_dir
+            .join("avatars")
+            .join(&cur_avatar.filename)
+            .exists(),
+        "当前头像必须清除"
+    );
+    assert!(
+        !env.config
+            .upload_dir
+            .join("markers")
+            .join(&priv_marker_img.filename)
+            .exists(),
+        "私有已删点位图片必须清除"
+    );
+    for rendition in &rendition_files {
+        assert!(!rendition.exists(), "派生缩略图 {rendition:?} 必须一并清除");
+    }
+    assert_eq!(
+        env.send(TestRequest::new(Method::GET, &old_avatar.url))
+            .await
+            .status,
+        StatusCode::NOT_FOUND,
+        "历史旧头像匿名直链必须返回 404"
+    );
+
+    // 3. 验证旧式 last_edited_by 与曾任管理员历史审核归属均已脱敏。
+    let legacy_owned_editor: Option<String> =
+        sqlx::query_scalar("SELECT last_edited_by FROM map_markers WHERE id = $1")
+            .bind(legacy_owned)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(legacy_owned_editor.is_none());
+    let legacy_other_editor: Option<String> =
+        sqlx::query_scalar("SELECT last_edited_by FROM map_markers WHERE id = $1")
+            .bind(legacy_other)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(legacy_other_editor.is_none());
+
+    let edit_reviewer: Option<String> =
+        sqlx::query_scalar("SELECT reviewed_by FROM marker_edit_proposals WHERE id = $1")
+            .bind(reviewed_edit_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(edit_reviewer.as_deref(), Some("[deleted]"));
+    let image_reviewer: Option<String> =
+        sqlx::query_scalar("SELECT reviewed_by FROM marker_image_proposals WHERE id = $1")
+            .bind(reviewed_image_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(image_reviewer.as_deref(), Some("[deleted]"));
+    let (ev_pid, ev_user): (String, String) = sqlx::query_as(
+        "SELECT actor_public_id, actor_username FROM moderation_events WHERE id = $1",
+    )
+    .bind(mod_event_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(ev_pid, "[deleted]");
+    assert_eq!(ev_user, "[deleted]");
+
+    // 4. 数据库 CHECK 约束防线：模拟旧实例尝试直接把 deleted 改回 false，必须被 PostgreSQL 拒绝。
+    let legacy_restore_err = sqlx::query("UPDATE users SET deleted = false WHERE id = $1")
+        .bind(user_id)
+        .execute(&env.pool)
+        .await;
+    assert!(
+        legacy_restore_err.is_err(),
+        "CHECK (NOT self_deleted OR deleted) 必须阻止旧实例恢复已自主注销账号"
+    );
+
+    // 5. 模拟另一台已过鉴权的设备在注销后继续提交贡献写入：必须在事务内锁 users 后返回 401 且零落库。
+    let stale_actor = Actor::with_user_id(user_id, &public_id_str, "former_mod", false);
+    let create_err = env
+        .state
+        .markers_write
+        .create_marker(
+            &stale_actor,
+            "zh",
+            MarkerCreateRequest {
+                lat: Some(31.23),
+                lng: Some(121.43),
+                category: Some("accessible_toilet".to_string()),
+                title: Some("注销后并发点位".to_string()),
+                is_public: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("注销后的并发建点必须被拒绝");
+    assert!(matches!(create_err, WriteError::Unauthorized));
+
+    let fav_err = env
+        .state
+        .markers_write
+        .add_favorite(&stale_actor, legacy_other)
+        .await
+        .expect_err("注销后的并发收藏必须被拒绝");
+    assert!(matches!(fav_err, WriteError::Unauthorized));
+
+    let recreated: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM map_markers WHERE user_public_id = $1")
+            .bind(&public_id_str)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(recreated, 0);
+    let favs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM marker_favorites WHERE user_public_id = $1")
+            .bind(&public_id_str)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(favs, 0);
 }

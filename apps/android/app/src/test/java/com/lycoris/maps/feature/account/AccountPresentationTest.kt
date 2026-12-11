@@ -36,4 +36,31 @@ class AccountPresentationTest {
         assertEquals("🌷", initials("🌷Nora"))
         assertEquals("L", initials("  "))
     }
+
+    @Test fun accountDeletionErrorCodesAreLocalizedClearly() {
+        assertEquals(
+            "当前密码错误，请重试。",
+            accountFailureMessage(ApiFailure.Http(400, serviceCode = 4006), Language.ZH, AccountPage.DELETE_ACCOUNT),
+        )
+        assertEquals(
+            "Admin accounts cannot be self-deleted.",
+            accountFailureMessage(ApiFailure.Http(403, serviceCode = 4031), Language.EN, AccountPage.DELETE_ACCOUNT),
+        )
+        assertEquals(
+            "Too many account deletion attempts. Try again later.",
+            accountFailureMessage(ApiFailure.Http(429, serviceCode = 42935, retryAfterSeconds = 120), Language.EN, AccountPage.DELETE_ACCOUNT),
+        )
+        assertEquals(
+            "Your session has expired. Please sign in again.",
+            accountFailureMessage(ApiFailure.Http(401), Language.EN, AccountPage.DELETE_ACCOUNT),
+        )
+        assertEquals(
+            "Your account state has changed. Refresh and try again.",
+            accountFailureMessage(ApiFailure.Http(409), Language.EN, AccountPage.DELETE_ACCOUNT),
+        )
+        assertTrue(
+            accountFailureMessage(ApiFailure.Network(true), Language.EN, AccountPage.DELETE_ACCOUNT)
+                .contains("Account deletion could not be confirmed"),
+        )
+    }
 }

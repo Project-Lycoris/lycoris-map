@@ -373,6 +373,24 @@ export const uiMessages = {
     'Contribution location': '待标注位置',
     'Accessible places map': '无障碍与友好设施地图',
     'No places match the current filters.': '当前筛选条件下没有找到点位。',
+    'Delete Account': '注销账号',
+    'Delete Account Permanently': '永久注销账号',
+    'Deleting…': '正在注销…',
+    'Deleting your account…': '正在永久注销账号…',
+    'This action is permanent and cannot be undone': '此操作永久且不可恢复',
+    'Permanently deleted: your profile, avatar, email, bookmarks, drafts, and private, pending, rejected, or deactivated places will be erased immediately, and your username and email will be released.':
+        '将被永久删除：您的个人资料、头像、邮箱、收藏夹、草稿，以及私有、待审核、已驳回或已停用的点位将被立即清除，原用户名和邮箱将立即释放。',
+    'Community places kept: active, approved public places you published will remain on the map anonymously, no longer linked to your account.':
+        '社区内容保留：您已公开、审核通过且仍在生效的社区点位将保留在地图上，并彻底匿名化，不再关联您的账号。',
+    'Enter your current password to continue.': '请输入当前密码以继续。',
+    'Your account has been permanently deleted.': '您的账号已永久注销。',
+    'Your account deletion was confirmed after reconnecting, and local data has been cleared.':
+        '重新连接后已确认账号注销完成，本地数据已清理。',
+    'Current password is incorrect. Please try again.': '当前密码错误，请重试。',
+    'Admin accounts cannot be self-deleted.': '管理员账号无法自主注销。',
+    'Admin accounts cannot be self-deleted. Contact another administrator if changes are needed.':
+        '管理员账号无法自主注销。如需变更权限或停用账号，请联系其他管理员。',
+    'Too many account deletion attempts. Try again later.': '注销尝试次数过多，请稍后再试。',
 } as const
 export type UiKey = keyof typeof uiMessages
 export function localize(

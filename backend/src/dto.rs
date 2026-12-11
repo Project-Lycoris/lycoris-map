@@ -41,6 +41,12 @@ pub struct ChangePasswordRequest {
     pub new_password: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteAccountRequest {
+    pub password: Option<String>,
+}
+
 /// AuthController 成功体的用户对象（7 字段）。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,8 +78,12 @@ pub fn user_response(user: &UserRow) -> Value {
     serde_json::to_value(UserResponse::from(user)).unwrap_or(Value::Null)
 }
 
-/// 管理员列表项（含 `id`/`role`/`deleted`/`deletedAt`）。
+/// 管理员列表项（含 `id`/`role`/`deleted`/`deletedAt`/`selfDeleted`）。
 pub fn admin_user_item(user: &UserRow) -> Value {
+    admin_user_item_with_self_deleted(user, false)
+}
+
+pub fn admin_user_item_with_self_deleted(user: &UserRow, self_deleted: bool) -> Value {
     json!({
         "id": user.id,
         "publicId": user.public_id.to_string(),
@@ -86,5 +96,6 @@ pub fn admin_user_item(user: &UserRow) -> Value {
         "role": user.role,
         "deleted": user.deleted,
         "deletedAt": user.deleted_at,
+        "selfDeleted": self_deleted,
     })
 }

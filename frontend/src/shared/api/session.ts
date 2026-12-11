@@ -12,6 +12,7 @@ export type RegisterInput = LoginInput & {
 }
 export type ProfileInput = { nickname?: string; pronouns?: string; signature?: string }
 export type PasswordInput = { oldPassword: string; newPassword: string }
+export type DeleteAccountInput = { password: string }
 
 function envelopeData(body: unknown): unknown {
     const envelope = parseAuthEnvelope(body)
@@ -49,6 +50,9 @@ export async function updateProfile(
 }
 export async function changePassword(input: PasswordInput): Promise<void> {
     envelopeData(await request('/api/me/password', { method: 'POST', json: input }))
+}
+export async function deleteAccount(input: DeleteAccountInput): Promise<void> {
+    envelopeData(await request('/api/me/delete', { method: 'POST', json: input }))
 }
 export async function fetchMyAvatar(signal?: AbortSignal): Promise<Blob> {
     // /me/avatar has a public ten-minute cache on the backend. Its bytes must

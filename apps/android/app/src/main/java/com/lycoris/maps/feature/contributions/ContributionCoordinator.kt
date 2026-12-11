@@ -11,6 +11,7 @@ import com.lycoris.maps.core.media.PhotoImporter
 import com.lycoris.maps.core.model.Marker
 import com.lycoris.maps.core.model.validCoordinate
 import com.lycoris.maps.core.network.ApiFailure
+import com.lycoris.maps.core.network.LycorisJson
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -258,6 +259,32 @@ class ContributionCoordinator(
                 draft.remainingPhotos.forEach(importer.files::delete)
             }
         }
+    }
+
+    /**
+     * Serializes permanent local draft and photo erasure for a deleted account against active draft locks
+     * and scheduled upload workers, including corrupt/undecodable checkpoint rows.
+     */
+    suspend fun purgeOwner(origin: String, owner: String) = withContext(Dispatchers.IO) {
+        scheduler.cancelOwner(origin, owner)
+        mutable.value = emptyList()
+        val rawRecords = store.listRawForOwner(origin, owner)
+        for (record in rawRecords) {
+            locks.forDraft(record.id).withLock {
+                // Delete decoded photo references when readable, and also extract staged filenames from raw JSON
+                // so a corrupt/undecodable checkpoint cannot leak private photos on disk.
+                val decoded = runCatching { LycorisJson.decodeFromString<ContributionDraft>(record.payload) }.getOrNull()
+                decoded?.remainingPhotos?.forEach(importer.files::delete)
+                PHOTO_FILENAME_REGEX.findAll(record.payload).forEach { match ->
+                    importer.files.deleteByFilename(match.groupValues[1])
+                }
+            }
+        }
+        store.deleteForOwner(origin, owner)
+    }
+
+    companion object {
+        private val PHOTO_FILENAME_REGEX = Regex(""""filename"\s*:\s*"([A-Za-z0-9._-]+\.(?:jpg|jpeg|png|webp))"""")
     }
 
     private suspend fun pauseOwner(identity: SessionIdentity) {

@@ -3656,6 +3656,198 @@
           }
         }
       }
+    },
+    "Delete Account": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Account"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "注销账号"
+          }
+        }
+      }
+    },
+    "Delete Account Permanently": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Account Permanently"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "永久注销账号"
+          }
+        }
+      }
+    },
+    "Deleting…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleting…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在注销…"
+          }
+        }
+      }
+    },
+    "This action is permanent and cannot be undone": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This action is permanent and cannot be undone"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此操作永久且不可恢复"
+          }
+        }
+      }
+    },
+    "Your account has been permanently deleted.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your account has been permanently deleted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "您的账号已永久注销。"
+          }
+        }
+      }
+    },
+    "Current password is incorrect. Please try again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current password is incorrect. Please try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前密码错误，请重试。"
+          }
+        }
+      }
+    },
+    "Admin accounts cannot be self-deleted.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Admin accounts cannot be self-deleted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理员账号无法自主注销。"
+          }
+        }
+      }
+    },
+    "Too many account deletion attempts. Try again later.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Too many account deletion attempts. Try again later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "注销尝试次数过多，请稍后再试。"
+          }
+        }
+      }
+    },
+    "Permanently deleted: your profile, avatar, email, bookmarks, drafts, and private, pending, rejected, or deactivated places will be erased immediately, and your username and email will be released.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permanently deleted: your profile, avatar, email, bookmarks, drafts, and private, pending, rejected, or deactivated places will be erased immediately, and your username and email will be released."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将被永久删除：您的个人资料、头像、邮箱、收藏夹、草稿，以及私有、待审核、已驳回或已停用的点位将被立即清除，原用户名和邮箱将立即释放。"
+          }
+        }
+      }
+    },
+    "Community places kept: active, approved public places you published will remain on the map anonymously, no longer linked to your account.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Community places kept: active, approved public places you published will remain on the map anonymously, no longer linked to your account."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "社区内容保留：您已公开、审核通过且仍在生效的社区点位将保留在地图上，并彻底匿名化，不再关联您的账号。"
+          }
+        }
+      }
+    },
+    "Your account deletion was confirmed after reconnecting, and local data has been cleared.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your account deletion was confirmed after reconnecting, and local data has been cleared."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新连接后已确认账号注销完成，本地数据已清理。"
+          }
+        }
+      }
+    },
+    "Account deletion could not be confirmed. Check your connection and try signing in to verify your account status.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Account deletion could not be confirmed. Check your connection and try signing in to verify your account status."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法确认注销结果。请检查网络后尝试重新登录，以确认账号状态。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -353,6 +353,177 @@ struct AccountTests {
       try AvatarEncoder.jpeg(from: Data("invalid".utf8))
     }
   }
+
+  @Test func deleteAccountClearsSessionInvokesDraftCleanupAndHandlesErrors() async throws {
+    let api = AccountFixture()
+    let store = AccountStore(api: api)
+    await store.restore()
+    #expect(store.user?.publicId == "account-a")
+
+    // Wrong password (4006) retains session and surfaces exact message.
+    await api.reject("api/me/delete", with: AccountFailure(status: 400, code: 4006))
+    let wrongResult = await store.deleteAccount(password: "wrong")
+    #expect(!wrongResult)
+    #expect(store.user?.publicId == "account-a")
+    #expect(store.message == AccountFailure(status: 400, code: 4006).message)
+
+    // Admin forbidden (4031) retains session.
+    await api.reject("api/me/delete", with: AccountFailure(status: 403, code: 4031))
+    let adminResult = await store.deleteAccount(password: "admin")
+    #expect(!adminResult)
+    #expect(store.user?.publicId == "account-a")
+    #expect(store.message == AccountFailure(status: 403, code: 4031).message)
+
+    // Rate limit (42935) sets lockout timer and retains session.
+    await api.reject(
+      "api/me/delete", with: AccountFailure(status: 429, code: 42935, retryAfterSeconds: 120))
+    let limitedResult = await store.deleteAccount(password: "wrong")
+    #expect(!limitedResult)
+    #expect(store.user?.publicId == "account-a")
+    #expect(store.deleteAccountLockedUntil > Date())
+
+    // Successful deletion clears session, runs onAccountDeleted, and sets confirmation message.
+    await api.clearRejection("api/me/delete")
+    var cleanedOwner: String?
+    store.onAccountDeleted = { owner, _ in cleanedOwner = owner }
+    let ok = await store.deleteAccount(password: "correct-pass")
+    #expect(ok)
+    #expect(store.user == nil)
+    #expect(cleanedOwner == "account-a")
+    #expect(await api.deletePassword == "correct-pass")
+    #expect(store.message == String(appLocalized: "Your account has been permanently deleted."))
+  }
+
+  @Test func deleteAccountRejectsInvalidOrErrorEnvelopeWithoutDestroyingLocalData() async throws {
+    let api = AccountFixture()
+    let store = AccountStore(
+      api: api, pendingDeletionDefaultsKey: "test.pending.\(UUID().uuidString)")
+    await store.restore()
+    var cleanupCalled = false
+    store.onAccountDeleted = { _, _ in cleanupCalled = true }
+
+    // HTTP 200 with a non-zero envelope code must NOT sign out or wipe local drafts.
+    await api.setRawDeleteResponse(Data(#"{"code":4006,"message":"wrong"}"#.utf8))
+    let envelopeErr = await store.deleteAccount(password: "bad")
+    #expect(!envelopeErr)
+    #expect(store.user?.publicId == "account-a")
+    #expect(!cleanupCalled)
+    #expect(store.message == AccountFailure(status: 400, code: 4006).message)
+
+    // HTTP 200 with proxy HTML must NOT sign out or wipe local drafts.
+    await api.setRawDeleteResponse(Data("<html>proxy</html>".utf8))
+    let htmlErr = await store.deleteAccount(password: "bad")
+    #expect(!htmlErr)
+    #expect(store.user?.publicId == "account-a")
+    #expect(!cleanupCalled)
+  }
+
+  @Test func deleteAccountConfirmsViaMeAfterDroppedResponseAndClearsCaches() async throws {
+    let api = AccountFixture()
+    let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "lycoris-ios-cache-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: cacheDir) }
+    let cache = OfflinePlaceCache(directory: cacheDir)
+    let origin = try #require(api.baseURL)
+    let publicMarker = try JSONDecoder().decode(
+      Marker.self,
+      from: Data(
+        #"{"id":77,"version":1,"lat":31.2,"lng":121.4,"category":"accessible_toilet","title":"Public place","contentLanguage":"en","isPublic":true,"reviewStatus":"APPROVED","username":"account-a"}"#
+          .utf8))
+    await cache.savePublicMarkers([publicMarker], origin: origin, language: "en")
+    #expect(await cache.loadPublicMarkers(in: [], origin: origin, language: "en").count == 1)
+
+    let pendingKey = "test.pending.\(UUID().uuidString)"
+    let store = AccountStore(api: api, offlineCache: cache, pendingDeletionDefaultsKey: pendingKey)
+    await store.restore()
+    var cleanedOwner: String?
+    store.onAccountDeleted = { owner, _ in cleanedOwner = owner }
+
+    // Server commits deletion then drops the response with 503; reconcile() sees 401 from /api/me.
+    await api.setCommitThenDropDelete(true)
+    let ok = await store.deleteAccount(password: "secret")
+    #expect(ok)
+    #expect(store.user == nil)
+    #expect(cleanedOwner == "account-a")
+    #expect(await cache.loadPublicMarkers(in: [], origin: origin, language: "en").isEmpty)
+    #expect(UserDefaults.standard.data(forKey: pendingKey) == nil)
+    #expect(
+      store.message
+        == String(
+          appLocalized:
+            "Your account deletion was confirmed after reconnecting, and local data has been cleared."
+        ))
+  }
+
+  @Test func deleteAccountCooldownIsScopedPerAccount() async throws {
+    let api = AccountFixture()
+    let store = AccountStore(
+      api: api, pendingDeletionDefaultsKey: "test.pending.\(UUID().uuidString)")
+    await store.restore()
+    await api.reject(
+      "api/me/delete", with: AccountFailure(status: 429, code: 42935, retryAfterSeconds: 180))
+    _ = await store.deleteAccount(password: "wrong")
+    #expect(store.deleteAccountLockDeadline(for: "account-a") > Date())
+    #expect(store.deleteAccountLockDeadline(for: "account-b") == .distantPast)
+
+    await api.clearRejection("api/me/delete")
+    await api.switchUser("account-b")
+    await store.restore()
+    #expect(store.user?.publicId == "account-b")
+    #expect(store.deleteAccountLockDeadline(for: "account-b") == .distantPast)
+  }
+
+  @Test func journalPurgeOwnerRemovesHealthyUnreadableBackupsAndOrphanPhotosOnlyForDeletedOwner()
+    throws
+  {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "lycoris-journal-purge-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let journal = ContributionJournal(directory: dir)
+    let origin = "https://accounts.example.test"
+
+    // Healthy draft + photo for owner A
+    var draftA = ContributionDraft(
+      owner: "account-a", origin: origin, point: GeoPoint(latitude: 31.2, longitude: 121.4)!,
+      language: "en")
+    let photoAID = UUID()
+    let savedA = try journal.savePhoto(Data([0xff, 0xd8, 0xff]), id: photoAID)
+    draftA.photoID = photoAID
+    draftA.photoHash = savedA.hash
+    draftA.photoSize = savedA.size
+    try journal.save(draftA)
+
+    // Unreadable recovery backup for owner A referencing another photo + an orphan photo
+    let backupPhotoID = UUID()
+    _ = try journal.savePhoto(Data([0xff, 0xd8, 0x01]), id: backupPhotoID)
+    let backupFile = dir.appendingPathComponent("unreadable-\(UUID().uuidString)-deadbeef.json")
+    try Data(#"{"owner":"account-a","origin":"\#(origin)","photoID":"\#(backupPhotoID.uuidString)","corrupt":true"#.utf8)
+      .write(to: backupFile)
+    let orphanPhotoID = UUID()
+    _ = try journal.savePhoto(Data([0xff, 0xd8, 0x02]), id: orphanPhotoID)
+
+    // Healthy draft + photo for owner B (must survive!)
+    var draftB = ContributionDraft(
+      owner: "account-b", origin: origin, point: GeoPoint(latitude: 31.3, longitude: 121.5)!,
+      language: "en")
+    let photoBID = UUID()
+    let savedB = try journal.savePhoto(Data([0xff, 0xd8, 0x03]), id: photoBID)
+    draftB.photoID = photoBID
+    draftB.photoHash = savedB.hash
+    draftB.photoSize = savedB.size
+    try journal.save(draftB)
+
+    journal.purgeOwner(owner: "account-a", origin: origin)
+
+    #expect(try journal.list(owner: "account-a", origin: origin).isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: journal.photoURL(photoAID).path))
+    #expect(!FileManager.default.fileExists(atPath: backupFile.path))
+    #expect(!FileManager.default.fileExists(atPath: journal.photoURL(backupPhotoID).path))
+    #expect(!FileManager.default.fileExists(atPath: journal.photoURL(orphanPhotoID).path))
+
+    #expect(try journal.list(owner: "account-b", origin: origin).count == 1)
+    #expect(FileManager.default.fileExists(atPath: journal.photoURL(photoBID).path))
+  }
 }
 
 private struct DisconnectedAccountAPI: AccountServing {
@@ -376,8 +547,14 @@ private actor AccountFixture: AccountServing {
   var emailFields: [String: String]?
   var verificationLocked = false
   var pathFailures: [String: AccountFailure] = [:]
+  var deletePassword: String?
+  var rawDeleteResponse: Data?
+  var commitThenDropDelete = false
   func lockVerification() { verificationLocked = true }
   func reject(_ path: String, with failure: AccountFailure) { pathFailures[path] = failure }
+  func clearRejection(_ path: String) { pathFailures.removeValue(forKey: path) }
+  func setRawDeleteResponse(_ data: Data?) { rawDeleteResponse = data }
+  func setCommitThenDropDelete(_ enabled: Bool) { commitThenDropDelete = enabled }
   func rejectFavorite(_ status: Int) { favoriteFailure = status }
   func rejectFavoritesRead(_ status: Int) { favoritesReadFailure = status }
   var shouldHold = false
@@ -454,6 +631,19 @@ private actor AccountFixture: AccountServing {
       return Data(#"{"code":0,"data":null}"#.utf8)
     case "api/me/password":
       identity = nil
+      return Data(#"{"code":0,"data":null}"#.utf8)
+    case "api/me/delete":
+      let fields = try JSONDecoder().decode([String: String].self, from: request.body!)
+      deletePassword = fields["password"]
+      if let raw = rawDeleteResponse {
+        rawDeleteResponse = nil
+        return raw
+      }
+      identity = nil
+      if commitThenDropDelete {
+        commitThenDropDelete = false
+        throw AccountFailure(status: 503)
+      }
       return Data(#"{"code":0,"data":null}"#.utf8)
     case "api/markers/me/favorites/details":
       if let favoritesReadFailure { throw AccountFailure(status: favoritesReadFailure) }

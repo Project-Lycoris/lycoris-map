@@ -347,4 +347,119 @@ class AccountRepositoryTest {
             assertTrue(jar.hasCookies())
         } finally { scope.cancel() }
     }
+
+    @Test fun deleteAccountClearsSessionAndInvokesDraftCleanup() = withRepository { server, repository, jar ->
+        login(server, repository)
+        var cleanedOwner: String? = null
+        repository.onAccountDeleted = { _, owner -> cleanedOwner = owner }
+        server.enqueue(MockResponse().setBody("""{"code":0,"data":null}"""))
+        repository.deleteAccount("my-secret", expectedIdentity = repository.identity())
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("/api/me/delete", req.path)
+        assertTrue(req.body.readUtf8().contains("\"password\":\"my-secret\""))
+        assertNull(repository.state.value.user)
+        assertFalse(jar.hasCookies())
+        assertEquals("user-a", cleanedOwner)
+    }
+
+    @Test fun deleteAccountRateLimitRetainsSessionAndSetsLockoutDeadline() = withRepository { server, repository, jar ->
+        login(server, repository)
+        server.enqueue(
+            MockResponse().setResponseCode(429).setHeader("Retry-After", "180")
+                .setBody("""{"code":42935,"message":"Too many attempts"}"""),
+        )
+        try {
+            repository.deleteAccount("wrong-pass", expectedIdentity = repository.identity())
+            fail("Expected rate limit failure")
+        } catch (error: ApiFailure.Http) {
+            assertEquals(42935, error.serviceCode)
+        }
+        assertEquals("user-a", repository.state.value.user?.publicId)
+        assertTrue(jar.hasCookies())
+        assertTrue(repository.state.value.deleteAccountLockedUntilMs > System.currentTimeMillis())
+    }
+
+    @Test fun deleteAccountConfirmsViaMeAfterDroppedResponseAndClearsCaches() = withRepository { server, repository, jar ->
+        login(server, repository)
+        var cleanedOwner: String? = null
+        repository.onAccountDeleted = { _, owner -> cleanedOwner = owner }
+        // Simulate server committing deletion then dropping response (503/disconnect), followed by /me returning 401.
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setResponseCode(401))
+        val outcome = repository.deleteAccount("my-secret", expectedIdentity = repository.identity())
+        assertEquals(DeleteAccountOutcome.CONFIRMED_AFTER_DISCONNECT, outcome)
+        assertNull(repository.state.value.user)
+        assertFalse(jar.hasCookies())
+        assertEquals("user-a", cleanedOwner)
+    }
+
+    @Test fun deleteAccountDoesNotReportFailureWhenKeystoreClearFailsAfterServerCommit() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            var failClear = false
+            val flakyPersistence = object : com.lycoris.maps.core.network.CookiePersistence {
+                private var data: ByteArray? = null
+                override fun read(): ByteArray? = data?.clone()
+                override fun write(bytes: ByteArray) { data = bytes.clone() }
+                override fun clear() {
+                    if (failClear) throw ApiFailure.SecureStorage()
+                    data = null
+                }
+            }
+            val jar = com.lycoris.maps.core.network.SessionCookieJar(server.url("/"), flakyPersistence)
+            val clients = ApiClients(server.url("/").toString(), jar, "LycorisAndroid/Test")
+            val clearedOrigins = mutableListOf<String>()
+            val fakeCache = object : com.lycoris.maps.core.data.cache.OfflineReadCache {
+                override suspend fun savePublicMarkers(origin: String, language: Language, markers: List<com.lycoris.maps.core.model.Marker>) {}
+                override suspend fun loadPublicMarkers(origin: String, language: Language, bounds: com.lycoris.maps.core.model.GeoBounds) = emptyList<com.lycoris.maps.core.model.Marker>()
+                override suspend fun loadPublicMarker(origin: String, language: Language, id: Long): com.lycoris.maps.core.model.Marker? = null
+                override suspend fun removePublicMarker(origin: String, id: Long) {}
+                override suspend fun clearPublic(origin: String) { clearedOrigins += origin }
+                override fun privateGeneration() = 0L
+                override fun beginPrivateInvalidation() = 0L
+                override suspend fun saveFavorites(origin: String, ownerPublicId: String, language: Language, markers: List<com.lycoris.maps.core.model.Marker>, generation: Long) {}
+                override suspend fun loadFavorites(origin: String, ownerPublicId: String, language: Language) = emptyList<com.lycoris.maps.core.model.Marker>()
+                override suspend fun removeFavorite(origin: String, ownerPublicId: String, id: Long) {}
+                override suspend fun pruneOtherOwners(origin: String, activeOwnerPublicId: String) {}
+                override suspend fun clearPrivateUpTo(upToGeneration: Long) {}
+                override suspend fun clearAllPrivate() {}
+            }
+            val pending = InMemoryPendingDeletionStore()
+            val repo = AccountRepository(clients, scope, io = Dispatchers.IO, offlineCache = fakeCache, pendingDeletion = pending)
+            var cleanedOwner: String? = null
+            repo.onAccountDeleted = { _, owner -> cleanedOwner = owner }
+            login(server, repo)
+            failClear = true
+            server.enqueue(MockResponse().setBody("""{"code":0,"data":null}"""))
+            val outcome = repo.deleteAccount("my-secret", expectedIdentity = repo.identity())
+            assertEquals(DeleteAccountOutcome.DELETED, outcome)
+            assertNull(repo.state.value.user)
+            assertNull(repo.state.value.failure)
+            assertEquals("user-a", cleanedOwner)
+            assertEquals(listOf(server.url("/").toString()), clearedOrigins)
+            assertNull(pending.read())
+        } finally {
+            scope.cancel()
+            server.shutdown()
+        }
+    }
+
+    @Test fun photoFilesDeleteByFilenamePurgesCorruptCheckpointPhotosSafely() {
+        val dir = kotlin.io.path.createTempDirectory("lycoris-photo-purge").toFile()
+        try {
+            val files = com.lycoris.maps.core.media.PhotoFiles(dir)
+            val photo = java.io.File(dir, "11111111-1111-1111-1111-111111111111.jpg")
+            photo.writeBytes(byteArrayOf(1, 2, 3))
+            assertTrue(photo.isFile)
+            files.deleteByFilename("../escape.jpg")
+            assertTrue(photo.isFile)
+            files.deleteByFilename(photo.name)
+            assertFalse(photo.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

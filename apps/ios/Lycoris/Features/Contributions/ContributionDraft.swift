@@ -412,6 +412,86 @@ struct ContributionJournal {
   func removePhoto(_ id: UUID?) {
     if let id { try? FileManager.default.removeItem(at: photoURL(id)) }
   }
+
+  /// Permanently erases all drafts, legacy checkpoints, unreadable recovery backups, and
+  /// unreferenced/orphaned photos belonging to `(owner, origin)` while preserving healthy
+  /// drafts and photos belonging to other accounts on the same device.
+  func purgeOwner(owner: String, origin: String) {
+    guard
+      let files = try? FileManager.default.contentsOfDirectory(
+        at: directory, includingPropertiesForKeys: nil)
+    else { return }
+
+    var preservedPhotoIDs = Set<UUID>()
+    var photosToDelete = Set<UUID>()
+    var jsonFilesToDelete: [URL] = []
+    let decoder = JSONDecoder()
+
+    struct PartialOwnerFields: Decodable {
+      let owner: String?
+      let origin: String?
+    }
+
+    for url in files where url.pathExtension == "json" {
+      let name = url.lastPathComponent
+      let isDraftFile =
+        name == "draft.json" || name.hasPrefix("draft-") || name.hasPrefix("unreadable-")
+      guard isDraftFile else { continue }
+      guard let data = try? Data(contentsOf: url) else {
+        jsonFilesToDelete.append(url)
+        continue
+      }
+      if let draft = try? decoder.decode(ContributionDraft.self, from: data) {
+        if draft.owner == owner && draft.origin == origin {
+          jsonFilesToDelete.append(url)
+          if let id = draft.photoID { photosToDelete.insert(id) }
+          for photo in draft.remainingPhotos { photosToDelete.insert(photo.id) }
+        } else {
+          if let id = draft.photoID { preservedPhotoIDs.insert(id) }
+          for photo in draft.remainingPhotos { preservedPhotoIDs.insert(photo.id) }
+        }
+      } else {
+        // Damaged checkpoint or `unreadable-*.json` backup: inspect partial JSON / raw text
+        // so we remove backups belonging to the deleted owner (or lacking any valid other owner).
+        let partial = try? decoder.decode(PartialOwnerFields.self, from: data)
+        let belongsToOther =
+          partial?.owner != nil && !(partial?.owner == owner && (partial?.origin == nil || partial?.origin == origin))
+        if belongsToOther {
+          for uuid in Self.extractUUIDs(from: data) { preservedPhotoIDs.insert(uuid) }
+        } else {
+          jsonFilesToDelete.append(url)
+          for uuid in Self.extractUUIDs(from: data) { photosToDelete.insert(uuid) }
+        }
+      }
+    }
+
+    for url in jsonFilesToDelete {
+      try? FileManager.default.removeItem(at: url)
+    }
+    for id in photosToDelete where !preservedPhotoIDs.contains(id) {
+      removePhoto(id)
+    }
+    // Sweep orphaned `.jpg` files not referenced by any remaining healthy draft of another account.
+    for url in files where url.pathExtension.lowercased() == "jpg" {
+      let stem = url.deletingPathExtension().lastPathComponent
+      if let uuid = UUID(uuidString: stem) {
+        if !preservedPhotoIDs.contains(uuid) {
+          try? FileManager.default.removeItem(at: url)
+        }
+      }
+    }
+  }
+
+  private static func extractUUIDs(from data: Data) -> [UUID] {
+    guard let text = String(data: data, encoding: .utf8),
+      let regex = try? NSRegularExpression(
+        pattern: #"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"#)
+    else { return [] }
+    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+    return regex.matches(in: text, range: range).compactMap { match in
+      Range(match.range, in: text).flatMap { UUID(uuidString: String(text[$0])) }
+    }
+  }
   func clear() throws {
     if FileManager.default.fileExists(atPath: directory.path) {
       try FileManager.default.removeItem(at: directory)

@@ -48,8 +48,8 @@ async fn migrates_baseline_and_passes_health_checks() {
     assert_eq!(applied, expected, "完整迁移应登记内嵌迁移的全部版本");
     assert_eq!(
         applied,
-        (1..=45).collect::<Vec<i64>>(),
-        "0045 之后完整迁移版本应为 1..=45"
+        (1..=46).collect::<Vec<i64>>(),
+        "0046 之后完整迁移版本应为 1..=46"
     );
 
     let redis = connect_redis().await;
@@ -423,8 +423,8 @@ async fn migrate_lock_contention_is_bounded_then_reusable() {
     assert_eq!(applied, expected, "释放迁移锁后应登记内嵌迁移的全部版本");
     assert_eq!(
         applied,
-        (1..=45).collect::<Vec<i64>>(),
-        "0045 之后完整迁移版本应为 1..=45"
+        (1..=46).collect::<Vec<i64>>(),
+        "0046 之后完整迁移版本应为 1..=46"
     );
 
     contender.close().await;

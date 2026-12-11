@@ -9,7 +9,10 @@ use serde_json::Value;
 
 use crate::app::AppState;
 use crate::auth::CurrentUser;
-use crate::dto::{ChangePasswordRequest, LoginRequest, RegisterRequest, UpdateProfileRequest};
+use crate::dto::{
+    ChangePasswordRequest, DeleteAccountRequest, LoginRequest, RegisterRequest,
+    UpdateProfileRequest,
+};
 use crate::error::ApiResponse;
 use crate::password::{self, HashError};
 use crate::ratelimit::RateLimitOutcome;
@@ -482,6 +485,89 @@ pub async fn change_password(
         // 结果不确定：保留 pending 由其自行过期，绝不复活会话。
         Err(_) => web::unavailable(),
     }
+}
+
+/// POST /api/me/delete
+///
+/// 用户自主永久注销账号（符合 App Store 5.1.1(v) / Google Play 数据删除规范）：
+/// - 管理员账号禁止自主注销（403 / code 4031）；
+/// - 需校验当前密码并受按账号限流保护（429 / code 42935）；
+/// - 原子清除个人资料、凭据、收藏、未完成上传、私有/未通过点位与待审核提案，
+///   保留已公开审核通过的社区点位并匿名化署名，立即释放原用户名与邮箱，
+///   推进 `session_version` 使全端会话立即失效并清除当前 Cookie。
+pub async fn delete_account(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    JsonBody(request): JsonBody<DeleteAccountRequest>,
+) -> Response {
+    let current = &user.0.user;
+    if current.is_admin() {
+        return web::api_error(StatusCode::FORBIDDEN, 4031, "管理员账号无法自主注销");
+    }
+    let Some(password) = request.password.filter(|value| !value.is_empty()) else {
+        return web::api_error(StatusCode::BAD_REQUEST, 400, "请输入当前密码");
+    };
+
+    match state
+        .account_delete_rate_limiter
+        .try_acquire_subject(&current.public_id.to_string())
+        .await
+    {
+        RateLimitOutcome::Allowed => {}
+        RateLimitOutcome::Limited {
+            retry_after_seconds,
+        } => {
+            return too_many_requests(
+                42935,
+                "Too many account deletion attempts. Try again later.",
+                retry_after_seconds,
+            );
+        }
+        RateLimitOutcome::Unavailable => return web::unavailable(),
+    }
+
+    let stored = current.password.clone().unwrap_or_default();
+    if stored.is_empty() || !state.passwords.matches(&password, &stored).await {
+        return web::api_error(StatusCode::BAD_REQUEST, 4006, "当前密码错误");
+    }
+
+    let outcome = match users::self_delete_account(
+        &state.db,
+        current.id,
+        current.public_id,
+        &stored,
+        current.row_version,
+        current.session_version,
+    )
+    .await
+    {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return optimistic_conflict(),
+        Err(_) => return web::unavailable(),
+    };
+
+    // 数据库已提交：立即失效点位缓存与当前 Redis 会话，随后立刻返回响应，
+    // 避免大量照片磁盘清理阻塞客户端超时（iOS 20s / Android 35s）；
+    // 待删媒体已在同事务写入 `pending_media_deletions`，由异步任务与后台巡检可靠排空。
+    if outcome.markers_mutated {
+        state.markers_write.invalidate_cache().await;
+    }
+    if state.session.delete(&user.0.token).await.is_err() {
+        tracing::warn!(
+            target: "lycoris_backend::auth",
+            "账号已永久注销但删除当前 Redis 会话失败，已由 session_version 兜底失效"
+        );
+    }
+    if outcome.queued_media_deletions > 0 {
+        let db = state.db.clone();
+        let images = state.images.clone();
+        tokio::spawn(async move {
+            let _ = users::drain_pending_media_deletions(&db, &images).await;
+        });
+    }
+
+    let response = web::api_ok(Value::Null);
+    web::clear_cookie(response, &state.config)
 }
 
 /// POST /api/logout

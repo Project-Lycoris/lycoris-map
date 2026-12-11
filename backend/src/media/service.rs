@@ -234,6 +234,13 @@ impl MediaService {
             }
             None => {
                 drop(transaction);
+                // 事务明确未命中并已回滚，本次新保存的头像绝不可能被数据库引用，立即清理以防泄露。
+                if self.store.remove_new(&stored).await.is_err() {
+                    tracing::warn!(
+                        target: "lycoris_backend::media",
+                        "条件更新头像未命中，但清理未引用新头像文件失败"
+                    );
+                }
                 let outcome = match self
                     .repo
                     .user_avatar_status(user_id)
@@ -318,15 +325,31 @@ impl MediaService {
             .begin()
             .await
             .map_err(|error| db_error("开启图片提案事务", error))?;
+        let active = crate::users::lock_active_user_by_public_id_for_write(
+            &mut transaction,
+            caller_public_id,
+            false,
+        )
+        .await
+        .map_err(|error| db_error("校验提交者账号状态", error))?;
+        if !active {
+            drop(transaction);
+            let _ = self.store.remove_new(&stored).await;
+            return Err(MediaServiceError::Unauthorized);
+        }
         let Some(locked) = self
             .repo
             .lock_marker_by_id(&mut transaction, marker_id)
             .await
             .map_err(|error| db_error("锁定点位", error))?
         else {
+            drop(transaction);
+            let _ = self.store.remove_new(&stored).await;
             return Err(MediaServiceError::NotFound("点位不存在"));
         };
         if !can_view(&locked, viewer) {
+            drop(transaction);
+            let _ = self.store.remove_new(&stored).await;
             return Err(MediaServiceError::NotFound("点位不存在"));
         }
         self.repo

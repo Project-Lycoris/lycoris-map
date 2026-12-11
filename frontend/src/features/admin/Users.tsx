@@ -208,9 +208,21 @@ export function Users() {
                                         </div>
                                         <div>
                                             <Badge
-                                                variant={user.deleted ? 'destructive' : 'success'}
+                                                variant={
+                                                    user.selfDeleted
+                                                        ? 'outline'
+                                                        : user.deleted
+                                                          ? 'destructive'
+                                                          : 'success'
+                                                }
                                             >
-                                                {ui.message(user.deleted ? 'Disabled' : 'Active')}
+                                                {ui.message(
+                                                    user.selfDeleted
+                                                        ? 'Self-deleted'
+                                                        : user.deleted
+                                                          ? 'Disabled'
+                                                          : 'Active',
+                                                )}
                                             </Badge>
                                         </div>
                                     </div>
@@ -219,7 +231,11 @@ export function Users() {
                                         <ShadcnButton
                                             variant={user.deleted ? 'outline' : 'destructive'}
                                             size="sm"
-                                            disabled={work.busy || (!user.deleted && isSelf)}
+                                            disabled={
+                                                work.busy ||
+                                                user.selfDeleted ||
+                                                (!user.deleted && isSelf)
+                                            }
                                             onClick={() =>
                                                 action(user, user.deleted ? 'restore' : 'disable')
                                             }
