@@ -153,6 +153,14 @@
     <string name="account_my_submissions">My Submissions</string>
     <string name="account_log_out">Log Out</string>
     <string name="account_sign_out_local">Sign out on this device</string>
+    <string name="account_delete_account">Delete Account</string>
+    <string name="account_delete_permanently">Delete Account Permanently</string>
+    <string name="account_deleting">Deleting…</string>
+    <string name="account_deleted_notice">Your account has been permanently deleted.</string>
+    <string name="account_deleted_reconciled_notice">Your account deletion was confirmed after reconnecting, and local data has been cleared.</string>
+    <string name="account_delete_warning_title">This action is permanent and cannot be undone</string>
+    <string name="account_delete_warning_erased">Permanently deleted: your profile, avatar, email, bookmarks, drafts, and private, pending, rejected, or deactivated places will be erased immediately, and your username and email will be released.</string>
+    <string name="account_delete_warning_kept">Community places kept: active, approved public places you published will remain on the map anonymously, no longer linked to your account.</string>
     <string name="account_pronouns">Pronouns</string>
     <string name="account_bio">Bio</string>
     <string name="account_save">Save</string>

@@ -36,6 +36,9 @@ final class ContributionStore {
     guard self.account == nil else { return }
     self.account = account
     account.onPrivateDataInvalidated = { [weak self] in self?.invalidate() }
+    account.onAccountDeleted = { [weak self] owner, origin in
+      self?.purgeDrafts(owner: owner, origin: origin)
+    }
     if monitorNetwork {
       let monitor = NWPathMonitor()
       monitor.pathUpdateHandler = { [weak self] path in
@@ -366,6 +369,13 @@ final class ContributionStore {
       try journal.remove(value)
       refreshDrafts()
     }
+  }
+
+  func purgeDrafts(owner: String, origin: String) {
+    invalidate(force: true)
+    hasUnreadableDrafts = false
+    journal.purgeOwner(owner: owner, origin: origin)
+    drafts = []
   }
   func leaveDraft() throws {
     guard ensureAuthorizedDraftAccess() else { return }

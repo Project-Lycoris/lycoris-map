@@ -50,6 +50,9 @@ pub struct Actor {
     pub public_id: String,
     pub username: String,
     pub is_admin: bool,
+    /// 真实 HTTP 登录态的数据库用户主键；存在时写事务必须在首步锁 `users` 行 `FOR SHARE`
+    /// 以与账号自主注销严格串行。
+    pub user_id: Option<i32>,
 }
 
 impl Actor {
@@ -58,6 +61,21 @@ impl Actor {
             public_id: public_id.into(),
             username: username.into(),
             is_admin,
+            user_id: None,
+        }
+    }
+
+    pub fn with_user_id(
+        user_id: i32,
+        public_id: impl Into<String>,
+        username: impl Into<String>,
+        is_admin: bool,
+    ) -> Self {
+        Self {
+            public_id: public_id.into(),
+            username: username.into(),
+            is_admin,
+            user_id: Some(user_id),
         }
     }
 
@@ -306,6 +324,8 @@ impl From<EditProposalRow> for EditProposalDto {
 /// 写入核心的业务错误；状态与文案区分契约所需分支，不把任何数据库错误当作幂等命中。
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
+    #[error("未登录")]
+    Unauthorized,
     #[error("{0}")]
     BadRequest(String),
     #[error("无权限")]
@@ -325,6 +345,7 @@ pub enum WriteError {
 impl WriteError {
     pub fn status(&self) -> StatusCode {
         match self {
+            WriteError::Unauthorized => StatusCode::UNAUTHORIZED,
             WriteError::BadRequest(_) => StatusCode::BAD_REQUEST,
             WriteError::Forbidden => StatusCode::FORBIDDEN,
             WriteError::NotFound(_) => StatusCode::NOT_FOUND,

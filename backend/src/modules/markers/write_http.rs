@@ -189,7 +189,8 @@ where
 
 /// 只从当前数据库账号构造身份快照，`public_id` 为归属依据、`username` 仅作快照。
 fn actor_of(identity: &Identity) -> Actor {
-    Actor::new(
+    Actor::with_user_id(
+        identity.user.id,
         identity.user.public_id.to_string(),
         identity.user.username_or_empty().to_string(),
         identity.is_admin(),

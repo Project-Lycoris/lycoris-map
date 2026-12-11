@@ -25,11 +25,14 @@ struct AccountFailure: Error, Equatable, Sendable {
   var message: String {
     switch code {
     case 4005: return String(appLocalized: "Usernames can't contain @.")
+    case 4006: return String(appLocalized: "Current password is incorrect. Please try again.")
+    case 4031: return String(appLocalized: "Admin accounts cannot be self-deleted.")
     case 40021: return String(appLocalized: "Verification code is invalid or expired.")
     case 40022: return String(appLocalized: "Enter a valid email address.")
     case 42931: return String(appLocalized: "Too many incorrect codes. Try again in one hour.")
     case 42932: return String(appLocalized: "Please wait before requesting another code.")
     case 42933: return String(appLocalized: "Too many sign-in attempts. Try again later.")
+    case 42935: return String(appLocalized: "Too many account deletion attempts. Try again later.")
     case 50321:
       return String(appLocalized: "Email verification is temporarily unavailable. Try again later.")
     default: break
@@ -315,6 +318,10 @@ private struct AccountEnvelope: Decodable {
   let code: Int
   let data: AccountUser?
 }
+private struct EmptyAccountEnvelope: Decodable {
+  let code: Int
+  let data: RetryAfterData?
+}
 
 extension AccountServing {
   func user(_ request: AccountRequest = AccountRequest(path: "api/me")) async throws -> AccountUser
@@ -324,6 +331,21 @@ extension AccountServing {
       envelope.code == 0, let user = envelope.data, !user.publicId.isEmpty
     else { throw AccountFailure(status: 502) }
     return user
+  }
+
+  /// Validates that a 2xx response body carries a JSON `ApiResponse` envelope with `code == 0`.
+  /// Rejects proxy HTML pages or HTTP 200 error envelopes before callers destroy local state.
+  func requireSuccessEnvelope(_ request: AccountRequest) async throws {
+    let data = try await send(request)
+    guard let envelope = try? JSONDecoder().decode(EmptyAccountEnvelope.self, from: data) else {
+      throw AccountFailure(status: 502)
+    }
+    guard envelope.code == 0 else {
+      throw AccountFailure(
+        status: envelope.code == 42935 ? 429 : (envelope.code == 4031 ? 403 : 400),
+        code: envelope.code,
+        retryAfterSeconds: envelope.data?.retryAfterSeconds)
+    }
   }
 
   func places(_ path: String, language: String) async throws -> [Marker] {

@@ -24,8 +24,9 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::config::{
-    Config, PASSWORD_CHANGE_RATE_LIMIT_MAX, PASSWORD_CHANGE_RATE_LIMIT_WINDOW,
-    REQUEST_BODY_LIMIT_BYTES, RESET_PASSWORD_RATE_LIMIT_MAX, RESET_PASSWORD_RATE_LIMIT_WINDOW,
+    ACCOUNT_DELETE_RATE_LIMIT_MAX, ACCOUNT_DELETE_RATE_LIMIT_WINDOW, Config,
+    PASSWORD_CHANGE_RATE_LIMIT_MAX, PASSWORD_CHANGE_RATE_LIMIT_WINDOW, REQUEST_BODY_LIMIT_BYTES,
+    RESET_PASSWORD_RATE_LIMIT_MAX, RESET_PASSWORD_RATE_LIMIT_WINDOW,
 };
 use crate::error::AppError;
 use crate::media::{ImageStore, MediaService};
@@ -65,6 +66,8 @@ pub struct AppState {
     pub login_rate_limiter: LoginRateLimiter,
     /// 已登录改密的原密码校验，按账号计数。
     pub password_change_rate_limiter: RegisterRateLimiter,
+    /// 账号自主注销的当前密码校验，按账号计数。
+    pub account_delete_rate_limiter: RegisterRateLimiter,
     /// 邮箱验证码找回密码的提交，按客户端来源计数。
     pub reset_password_rate_limiter: RegisterRateLimiter,
     /// UGC 点位创建限流（按登录账号，管理员豁免）。
@@ -133,6 +136,13 @@ impl AppState {
             PASSWORD_CHANGE_RATE_LIMIT_WINDOW,
             config.redis_command_timeout,
         );
+        let account_delete_rate_limiter = RegisterRateLimiter::new(
+            redis.clone(),
+            format!("{}:account-delete", config.rate_limit_namespace),
+            ACCOUNT_DELETE_RATE_LIMIT_MAX,
+            ACCOUNT_DELETE_RATE_LIMIT_WINDOW,
+            config.redis_command_timeout,
+        );
         let reset_password_rate_limiter = RegisterRateLimiter::new(
             redis.clone(),
             format!("{}:reset-password", config.rate_limit_namespace),
@@ -176,6 +186,7 @@ impl AppState {
             rate_limiter,
             login_rate_limiter,
             password_change_rate_limiter,
+            account_delete_rate_limiter,
             reset_password_rate_limiter,
             marker_create_rate_limiter,
             marker_edit_rate_limiter,
@@ -225,6 +236,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/me/password",
             axum::routing::post(routes::auth::change_password),
+        )
+        .route(
+            "/api/me/delete",
+            axum::routing::post(routes::auth::delete_account),
         )
         .route("/api/logout", axum::routing::post(routes::auth::logout))
         // Admin verification, analytics, and account management.

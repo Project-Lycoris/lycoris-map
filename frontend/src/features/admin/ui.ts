@@ -221,6 +221,7 @@ const messages = {
     Action: '操作',
     Target: '对象',
     Time: '时间',
+    'Self-deleted': '已注销',
 } as const
 export { messages as adminMessages }
 export function useAdminUi() {

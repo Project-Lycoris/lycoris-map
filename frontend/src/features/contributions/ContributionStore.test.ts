@@ -328,3 +328,47 @@ it('does not submit when the durable checkpoint fails, and reports storage failu
     expect(store.getSnapshot().persistenceError).toContain('Could not save')
     expect(store.getSnapshot().draft.title).toBe('Keep my work')
 })
+
+it('serializes purgeOwner behind queued draft writes and removes only the deleted owner rows', async () => {
+    const { client, session, api, scope } = await setup()
+    const rows = new Map<string, import('./DraftJournal').SavedDraft>()
+    rows.set('other-draft', {
+        id: 'other-draft',
+        owner: 'B',
+        updatedAt: 1,
+        snapshot: {
+            ...new ContributionStore(client, session, api).getSnapshot(),
+            draft: { ...emptyContributionDraft, title: 'Other owner draft' },
+        },
+        frozen: null,
+        photoIds: [],
+        uploadedCount: 0,
+    })
+    let releasePut!: () => void
+    const putBlocked = new Promise<void>((resolve) => {
+        releasePut = resolve
+    })
+    const journal: import('./DraftJournal').DraftJournal = {
+        list: async (owner) => [...rows.values()].filter((row) => row.owner === owner),
+        put: async (row) => {
+            await putBlocked
+            rows.set(row.id, row)
+        },
+        remove: async (id, owner) => {
+            if (rows.get(id)?.owner === owner) rows.delete(id)
+        },
+        clearOwner: async (owner) => {
+            for (const [id, row] of rows) {
+                if (row.owner === owner) rows.delete(id)
+            }
+        },
+    }
+    const store = new ContributionStore(client, session, api, async () => {}, vi.fn(), journal)
+    store.change({ ...emptyContributionDraft, title: 'In-flight draft', category: 'toilet' })
+    const purgePromise = store.purgeOwner(scope.publicId)
+    releasePut()
+    await purgePromise
+    expect([...rows.values()].map((row) => row.owner)).toEqual(['B'])
+    expect(store.getSnapshot().drafts).toEqual([])
+    expect(store.getSnapshot().draft.title).toBe('')
+})

@@ -83,10 +83,117 @@ impl LruRenditions {
         self.entries.remove(key);
         self.order.retain(|item| item != key);
     }
+
+    fn evict_source(&mut self, source_key: &str) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        self.entries.retain(|key, value| {
+            if key.0 == source_key {
+                if let Some(path) = value.path.clone() {
+                    paths.push(path);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.order.retain(|key| key.0 != source_key);
+        paths
+    }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct RenditionCache(Arc<Mutex<LruRenditions>>);
+
+impl RenditionCache {
+    pub(super) fn evict_source(&self, source_key: &str) -> Vec<PathBuf> {
+        self.0
+            .lock()
+            .map(|mut guard| guard.evict_source(source_key))
+            .unwrap_or_default()
+    }
+}
+
+/// 当 `.renditions-v1` 存在已生成的缩略图时，从源图片字节推算其可能落盘的 `Thumb`/`Detail`
+/// 路径，以便在服务重启或冷缓存状态下删除原图时同步抹除磁盘派生副本。
+pub(super) fn rendition_paths_for_source(root: &Path, source_path: &Path) -> Vec<PathBuf> {
+    let renditions_dir = root.join(".renditions-v1");
+    let Ok(dir_meta) = std::fs::symlink_metadata(&renditions_dir) else {
+        return Vec::new();
+    };
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        return Vec::new();
+    }
+    let Ok(canonical_dir) = std::fs::canonicalize(&renditions_dir) else {
+        return Vec::new();
+    };
+    if !canonical_dir.starts_with(root) {
+        return Vec::new();
+    }
+    let has_any = std::fs::read_dir(&canonical_dir)
+        .ok()
+        .and_then(|mut iter| iter.next())
+        .is_some();
+    if !has_any {
+        return Vec::new();
+    }
+    let Ok(file) = std::fs::File::open(source_path) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_READ_BYTES
+    {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    for variant in [ImageVariant::Thumb, ImageVariant::Detail] {
+        if let Ok((encoded, _)) = thumbnail(&bytes, variant) {
+            paths.push(canonical_dir.join(hex_digest(&encoded)));
+        }
+    }
+    paths
+}
+
+/// 仅删除位于 `root/.renditions-v1` 内的普通非符号链接派生文件（不存在视为成功）。
+pub(super) fn remove_rendition_paths(root: &Path, paths: &[PathBuf]) -> Result<(), MediaError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let renditions_dir = root.join(".renditions-v1");
+    let canonical_dir = match std::fs::canonicalize(&renditions_dir) {
+        Ok(dir) if dir.starts_with(root) => dir,
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(MediaError::Io(error)),
+    };
+    for path in paths {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(MediaError::Io(error)),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(MediaError::Io(error)),
+        };
+        if !canonical.starts_with(&canonical_dir) {
+            continue;
+        }
+        match std::fs::remove_file(&canonical) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(MediaError::Io(error)),
+        }
+    }
+    Ok(())
+}
 
 impl ImageStore {
     /// The caller must authorize and open the source first, even on every cache hit.

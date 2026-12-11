@@ -147,8 +147,9 @@ fun LycorisRoot(model: HomeViewModel) {
             }
         }
         fun close() {
+            if (page == SecondaryPage.ACCOUNT && accountPage == AccountPage.DELETE_ACCOUNT && account.busy) return
             devices.cancelVoice()
-            if (page == SecondaryPage.ACCOUNT && accountPage in setOf(AccountPage.EDIT_PROFILE, AccountPage.PASSWORD)) accountPage = AccountPage.PROFILE
+            if (page == SecondaryPage.ACCOUNT && accountPage in setOf(AccountPage.EDIT_PROFILE, AccountPage.PASSWORD, AccountPage.DELETE_ACCOUNT)) accountPage = AccountPage.PROFILE
             else if (page == SecondaryPage.ACCOUNT && accountPage in setOf(AccountPage.REGISTER, AccountPage.RESET)) accountPage = AccountPage.LOGIN
             else model.closeSecondary()
         }

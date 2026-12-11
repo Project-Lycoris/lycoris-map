@@ -1,7 +1,9 @@
 import PhotosUI
 import SwiftUI
 
-enum AccountDestination: Hashable { case profile, password, bookmarks, created, submissions }
+enum AccountDestination: Hashable {
+  case profile, password, deleteAccount, bookmarks, created, submissions
+}
 
 struct AccountSheet: View {
   @Bindable var store: AccountStore
@@ -42,7 +44,7 @@ struct AccountSheet: View {
       }
     }
     .presentationDragIndicator(.visible)
-    .interactiveDismissDisabled(store.isBusy)
+    .interactiveDismissDisabled(store.isBusy || store.isDeletingAccount)
     .onChange(of: store.user?.publicId) { _, _ in path = [] }
   }
 
@@ -53,6 +55,7 @@ struct AccountSheet: View {
       switch destination {
       case .profile: ProfileView(store: store, user: user)
       case .password: PasswordView(store: store)
+      case .deleteAccount: DeleteAccountView(store: store)
       case .bookmarks, .created:
         AccountPlacesView(
           store: store, created: destination == .created, contributions: contributions,
@@ -69,7 +72,9 @@ struct AccountSheet: View {
       }
     }.toolbar {
       ToolbarItem(placement: .topBarTrailing) {
-        Button("Done") { dismiss() }.accessibilityIdentifier("account.close")
+        Button("Done") { dismiss() }
+          .disabled(store.isDeletingAccount)
+          .accessibilityIdentifier("account.close")
       }
     }
   }
@@ -160,6 +165,13 @@ private struct ProfileView: View {
         NavigationLink("Bookmarks", value: AccountDestination.bookmarks)
         Button("Log out", role: .destructive) { Task { await store.logout() } }
           .accessibilityIdentifier("profile.logout")
+      }.disabled(store.isBusy)
+      Section {
+        NavigationLink(value: AccountDestination.deleteAccount) {
+          Text("Delete Account")
+            .foregroundStyle(.red)
+        }
+        .accessibilityIdentifier("profile.deleteAccount")
       }.disabled(store.isBusy)
       if let message = store.message {
         Section { Text(message).accessibilityIdentifier("account.message") }
@@ -263,6 +275,104 @@ private struct PasswordView: View {
       old = ""
       new = ""
       confirmation = ""
+    }
+  }
+}
+
+private struct DeleteAccountView: View {
+  @Bindable var store: AccountStore
+  @State private var password = ""
+  @State private var now = Date()
+  @FocusState private var passwordFocused: Bool
+
+  private var lockDeadline: Date {
+    store.deleteAccountLockDeadline(for: store.user?.publicId)
+  }
+
+  private var remainingSeconds: Int {
+    max(0, Int(ceil(lockDeadline.timeIntervalSince(now))))
+  }
+  private var isLocked: Bool { remainingSeconds > 0 }
+
+  var body: some View {
+    Form {
+      Section {
+        VStack(alignment: .leading, spacing: 8) {
+          Label("This action is permanent and cannot be undone", systemImage: "exclamationmark.triangle.fill")
+            .font(.headline)
+            .foregroundStyle(.red)
+          Text(
+            "Permanently deleted: your profile, avatar, email, bookmarks, drafts, and private, pending, rejected, or deactivated places will be erased immediately, and your username and email will be released."
+          )
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+          Text(
+            "Community places kept: active, approved public places you published will remain on the map anonymously, no longer linked to your account."
+          )
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
+      }
+      Section {
+        SecureField("Current password", text: $password)
+          .textContentType(.password)
+          .accessibilityIdentifier("deleteAccount.password")
+          .focused($passwordFocused)
+          .submitLabel(.done)
+          .onSubmit { passwordFocused = false }
+      }
+      Section {
+        Button(role: .destructive) {
+          guard !store.isDeletingAccount else { return }
+          passwordFocused = false
+          let submitted = password
+          password = ""
+          Task { _ = await store.deleteAccount(password: submitted) }
+        } label: {
+          HStack {
+            Spacer()
+            if store.isDeletingAccount { ProgressView().padding(.trailing, 6) }
+            if isLocked {
+              Text("Try again in \(remainingSeconds)s")
+            } else if store.isDeletingAccount {
+              Text("Deleting…")
+            } else {
+              Text("Delete Account Permanently")
+            }
+            Spacer()
+          }
+        }
+        .disabled(store.isDeletingAccount || isLocked || password.isEmpty)
+        .accessibilityIdentifier("deleteAccount.submit")
+        if let message = store.message {
+          Text(message).accessibilityIdentifier("account.message")
+        }
+      }
+    }
+    .autocorrectionDisabled()
+    .textInputAutocapitalization(.never)
+    .navigationTitle("Delete Account")
+    .navigationBarTitleDisplayMode(.inline)
+    .navigationBarBackButtonHidden(store.isDeletingAccount)
+    .disabled(store.isDeletingAccount)
+    .scrollDismissesKeyboard(.interactively)
+    .task(id: lockDeadline) {
+      now = Date()
+      while !Task.isCancelled && lockDeadline > Date() {
+        do {
+          try await Task.sleep(for: .seconds(1))
+        } catch {
+          break
+        }
+        now = Date()
+      }
+    }
+    .onAppear {
+      store.message = nil
+    }
+    .onDisappear {
+      password = ""
     }
   }
 }

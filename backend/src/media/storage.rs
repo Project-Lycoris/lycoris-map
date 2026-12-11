@@ -321,19 +321,112 @@ impl ImageStore {
     /// 只接受合法目录与 `[A-Za-z0-9_.-]+` 文件名，只删除 root 内的单个普通文件，
     /// 不做任何递归或目录扫描；文件已不存在视为成功（幂等）。是否可删由上层判断。
     pub async fn remove_new(&self, image: &StoredImage) -> Result<(), MediaError> {
-        validate_filename(&image.filename)?;
-        let directory = image.directory;
-        let filename = image.filename.clone();
+        self.remove_file(image.directory, &image.filename).await
+    }
+
+    /// 移除指定目录中的单个受控文件，并同步清理内存 `RenditionCache` 与磁盘 `.renditions-v1`
+    /// 派生缩略图副本（文件已不存在视为成功）。
+    ///
+    /// 先移除源原图再清理派生缩略图：Cloudflare Worker 的 R2 / 边缘分发副本在每次读取前均会对
+    /// 源站执行不缓存的 `HEAD` 鉴权，原图移除后所有分发副本会立即 404，无法被重新读取或再生。
+    pub async fn remove_file(
+        &self,
+        directory: MediaDirectory,
+        filename: &str,
+    ) -> Result<(), MediaError> {
+        validate_filename(filename)?;
+        let source_key = format!("{}/{}", directory.as_str(), filename);
+        let mut cached_paths = self.renditions.evict_source(&source_key);
+        let filename = filename.to_owned();
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || {
-            // 文件已被清理视为成功（幂等）；否则删除该普通文件。
             if let Some(path) = resolve_in_root(&root, directory, &filename)? {
-                std::fs::remove_file(path)?;
+                let mut rendition_paths =
+                    super::renditions::rendition_paths_for_source(&root, &path);
+                rendition_paths.append(&mut cached_paths);
+                rendition_paths.sort();
+                rendition_paths.dedup();
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(MediaError::Io(error)),
+                }
+                super::renditions::remove_rendition_paths(&root, &rendition_paths)?;
+            } else {
+                super::renditions::remove_rendition_paths(&root, &cached_paths)?;
             }
             Ok(())
         })
         .await
+        .map_err(|_| MediaError::Task)??;
+
+        // 二次驱逐：防止并发请求在原图 unlink 前一刻把派生路径重新写入 LRU。
+        let late_paths = self.renditions.evict_source(&source_key);
+        if !late_paths.is_empty() {
+            let root = self.root.clone();
+            tokio::task::spawn_blocking(move || {
+                super::renditions::remove_rendition_paths(&root, &late_paths)
+            })
+            .await
+            .map_err(|_| MediaError::Task)??;
+        }
+        Ok(())
+    }
+
+    /// 列出白名单目录中符合安全前缀的全部普通图片文件名（用于清除某用户的历史与当前头像）。
+    pub async fn list_files_with_prefix(
+        &self,
+        directory: MediaDirectory,
+        prefix: &str,
+    ) -> Result<Vec<String>, MediaError> {
+        validate_prefix(prefix)?;
+        let prefix = prefix.to_owned();
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let dir_path = root.join(directory.as_str());
+            let dir_meta = match std::fs::symlink_metadata(&dir_path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => return Err(MediaError::Io(error)),
+            };
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                return Ok(Vec::new());
+            }
+            let canonical_dir = std::fs::canonicalize(&dir_path).map_err(MediaError::Io)?;
+            if !canonical_dir.starts_with(&root) {
+                return Ok(Vec::new());
+            }
+            let mut matched = Vec::new();
+            for entry in std::fs::read_dir(&canonical_dir).map_err(MediaError::Io)? {
+                let entry = entry.map_err(MediaError::Io)?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !name.starts_with(&prefix) || validate_filename(&name).is_err() {
+                    continue;
+                }
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() || !file_type.is_file() {
+                    continue;
+                }
+                matched.push(name);
+            }
+            matched.sort();
+            Ok(matched)
+        })
+        .await
         .map_err(|_| MediaError::Task)?
+    }
+
+    /// 按内部 `/uploads/{directory}/{filename}` 引用移除未被引用的本地文件及其派生缩略图。
+    /// 非受控或无法解析的 URL 视为无操作，绝不访问上传根目录之外的路径。
+    pub async fn remove_url(&self, url: &str) -> Result<(), MediaError> {
+        let Some((directory, filename)) = parse_media_url(url) else {
+            return Ok(());
+        };
+        self.remove_file(directory, filename).await
     }
 }
 

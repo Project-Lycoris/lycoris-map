@@ -233,6 +233,21 @@ actor OfflinePlaceCache {
     }
   }
 
+  /// Removes all cached public viewport snapshots for `origin` (e.g. after account deletion
+  /// so preserved community places re-fetch anonymized `[deleted]` attribution from the server).
+  func clearPublicData(origin: URL) {
+    publicGeneration = UUID()
+    let originKey = Self.hashKey(origin.absoluteString)
+    let prefix = "public_viewport_\(originKey)_"
+    guard
+      let files = try? FileManager.default.contentsOfDirectory(
+        at: directory, includingPropertiesForKeys: nil)
+    else { return }
+    for file in files where file.lastPathComponent.hasPrefix(prefix) && file.pathExtension == "json" {
+      _ = deleteSnapshot(at: file)
+    }
+  }
+
   // MARK: - Private Account-Scoped Bookmarks Cache
 
   func currentPrivateGeneration() -> UUID { privateGeneration }

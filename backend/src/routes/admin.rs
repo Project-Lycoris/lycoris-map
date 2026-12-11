@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::analytics;
 use crate::app::AppState;
 use crate::auth::AdminUser;
-use crate::dto::admin_user_item;
+use crate::dto::admin_user_item_with_self_deleted;
 use crate::modules::markers::moderation::record_event;
 use crate::users;
 use crate::web;
@@ -58,14 +58,17 @@ pub async fn list_users(
     let size = query.size.unwrap_or(10).clamp(1, 100);
     let q = query.q.unwrap_or_default().trim().to_string();
 
-    match users::search_for_admin(&state.db, &q, page, size).await {
+    match users::search_for_admin_snapshot(&state.db, &q, page, size).await {
         Ok((total, rows)) => {
             let total_pages = if total == 0 {
                 0
             } else {
                 (total + size - 1) / size
             };
-            let items: Vec<serde_json::Value> = rows.iter().map(admin_user_item).collect();
+            let items: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|(row, self_deleted)| admin_user_item_with_self_deleted(row, *self_deleted))
+                .collect();
             web::json(
                 StatusCode::OK,
                 json!({
@@ -207,6 +210,14 @@ pub async fn restore_user(
         Ok(tx) => tx,
         Err(_) => return web::unavailable(),
     };
+    match users::is_self_deleted_for_update(&mut tx, id).await {
+        Ok(Some(true)) => {
+            return web::text(StatusCode::BAD_REQUEST, "用户已自主注销账号，无法恢复");
+        }
+        Ok(Some(false)) => {}
+        Ok(None) => return web::text(StatusCode::NOT_FOUND, "用户不存在"),
+        Err(_) => return web::unavailable(),
+    }
     match users::restore(&mut *tx, id, user.row_version).await {
         Ok(true) => {
             let actor = &admin.0.user;

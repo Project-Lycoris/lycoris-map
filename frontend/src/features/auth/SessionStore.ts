@@ -3,7 +3,9 @@ import * as api from '@/shared/api/session'
 import type { User } from '@/shared/api/users'
 import { ApiError } from '@/shared/api/ApiError'
 import { combineSignals } from '@/shared/api/combineSignals'
-import { privateKeys, type PrivateScope } from '@/shared/query/keys'
+import { privateKeys, publicKeys, type PrivateScope } from '@/shared/query/keys'
+import { BrowserDraftJournal } from '@/features/contributions/DraftJournal'
+import { clearPendingAccountDeletion, markPendingAccountDeletion } from './pendingDeletion'
 
 export type SessionSnapshot = {
     user: User | null
@@ -11,9 +13,12 @@ export type SessionSnapshot = {
     epoch: number
     status: 'checking' | 'anonymous' | 'authenticated' | 'error'
     busy: boolean
+    busyAction?: 'delete' | 'password' | null
     error: string | null
     expired?: boolean
 }
+
+export type DeleteAccountResult = 'deleted' | 'confirmed_after_disconnect'
 export const sessionEventKey = 'lycoris.session.changed'
 const aborted = () => new DOMException('The account session changed', 'AbortError')
 let localQueue: Promise<unknown> = Promise.resolve()
@@ -36,6 +41,7 @@ export class SessionStore {
         epoch: 0,
         status: 'checking',
         busy: false,
+        busyAction: null,
         error: null,
     }
     private readonly listeners = new Set<() => void>()
@@ -322,4 +328,46 @@ export class SessionStore {
         }, true)
     changePassword = (input: api.PasswordInput) =>
         this.transition(() => api.changePassword(input), true)
+    deleteAccount = async (
+        input: api.DeleteAccountInput,
+        cleanupOwner?: (publicId: string) => Promise<void>,
+    ): Promise<DeleteAccountResult> => {
+        if (this.snapshot.busy) throw new Error('Please wait for the current account request.')
+        const ownerPublicId = this.snapshot.scope?.publicId
+        const runCleanup = async () => {
+            if (!ownerPublicId) return
+            if (cleanupOwner) {
+                await cleanupOwner(ownerPublicId)
+            } else if (typeof indexedDB !== 'undefined') {
+                await new BrowserDraftJournal().clearOwner(ownerPublicId)
+            }
+            clearPendingAccountDeletion(ownerPublicId)
+        }
+        this.publish({ busyAction: 'delete' })
+        if (ownerPublicId) {
+            markPendingAccountDeletion(ownerPublicId)
+        }
+        try {
+            await this.transition(() => api.deleteAccount(input), true, false)
+            await runCleanup().catch(() => undefined)
+            await this.client.invalidateQueries({ queryKey: publicKeys.markers() })
+            return 'deleted'
+        } catch (error) {
+            const uncertain =
+                !(error instanceof ApiError) || error.status === 0 || error.status >= 500
+            if (uncertain && this.snapshot.status === 'anonymous') {
+                // Reconciling /api/me returned 401 after a dropped response: the server committed deletion.
+                await runCleanup().catch(() => undefined)
+                await this.client.invalidateQueries({ queryKey: publicKeys.markers() })
+                return 'confirmed_after_disconnect'
+            }
+            if (ownerPublicId && this.snapshot.status === 'authenticated') {
+                // The server account is still active (e.g. wrong password, rate limit, or request never ran).
+                clearPendingAccountDeletion(ownerPublicId)
+            }
+            throw error
+        } finally {
+            this.publish({ busyAction: null })
+        }
+    }
 }

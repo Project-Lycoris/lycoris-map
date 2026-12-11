@@ -197,6 +197,7 @@ impl MarkerWriteService {
             .begin()
             .await
             .map_err(|error| log_db_error(&error))?;
+        lock_actor_active(&mut tx, actor).await?;
         let inserted = sqlx::query_file_as!(
             MarkerRow,
             "src/modules/markers/sql/insert_marker.sql",
@@ -252,6 +253,7 @@ impl MarkerWriteService {
             .begin()
             .await
             .map_err(|error| log_db_error(&error))?;
+        lock_actor_active(&mut tx, actor).await?;
         let marker = lock_marker_key_share(&mut tx, marker_id).await?;
         let Some(marker) = marker else {
             return Err(WriteError::NotFound(MSG_MARKER_NOT_FOUND.to_string()));
@@ -295,6 +297,7 @@ impl MarkerWriteService {
             .begin()
             .await
             .map_err(|error| log_db_error(&error))?;
+        lock_actor_active(&mut tx, actor).await?;
         let marker = lock_marker(&mut tx, marker_id).await?;
         let Some(marker) = marker else {
             return Err(WriteError::NotFound(MSG_MARKER_NOT_FOUND.to_string()));
@@ -331,6 +334,7 @@ impl MarkerWriteService {
             .begin()
             .await
             .map_err(|error| log_db_error(&error))?;
+        lock_actor_active(&mut tx, actor).await?;
         // `FOR SHARE`：提案记录的 base 版本必须与用于文本基线的点位快照一致，
         // 并阻塞并发的原文/译文编辑直到本事务提交。
         let marker = lock_marker_share(&mut tx, marker_id).await?;
@@ -470,6 +474,7 @@ impl MarkerWriteService {
             .begin()
             .await
             .map_err(|error| log_db_error(&error))?;
+        lock_actor_active(&mut tx, actor).await?;
         let marker = lock_marker(&mut tx, marker_id).await?;
         let Some(marker) = marker else {
             return Err(WriteError::NotFound(MSG_MARKER_NOT_FOUND.to_string()));
@@ -569,6 +574,7 @@ impl MarkerWriteService {
             .begin()
             .await
             .map_err(|error| log_db_error(&error))?;
+        lock_actor_active(&mut tx, actor).await?;
         let marker = lock_marker(&mut tx, marker_id).await?;
         let Some(marker) = marker else {
             return Err(WriteError::NotFound(MSG_MARKER_NOT_FOUND.to_string()));
@@ -862,6 +868,7 @@ impl MarkerWriteService {
             .begin()
             .await
             .map_err(|error| log_db_error(&error))?;
+        lock_actor_active(&mut tx, actor).await?;
         let marker = lock_marker(&mut tx, marker_id).await?;
         let Some(marker) = marker else {
             return Err(WriteError::NotFound(MSG_MARKER_NOT_FOUND.to_string()));
@@ -1205,6 +1212,11 @@ impl MarkerWriteService {
         .map_err(|error| log_db_error(&error))
     }
 
+    /// 公开的缓存失效入口（供账号自主注销等跨模块写提交后调用）。
+    pub async fn invalidate_cache(&self) {
+        self.invalidate_after_commit().await;
+    }
+
     /// 提交成功后的缓存失效；任何失败只做受控日志，不改变已提交的业务结果。
     async fn invalidate_after_commit(&self) {
         if let Err(error) = self.cache.invalidate().await {
@@ -1223,6 +1235,26 @@ fn validate_actor(actor: &Actor) -> Result<(), WriteError> {
     }
     if db_len(&actor.public_id) > PUBLIC_ID_MAX {
         return Err(WriteError::BadRequest("用户标识过长".to_string()));
+    }
+    Ok(())
+}
+
+/// 在用户写事务首步加 `FOR SHARE` 锁校验账号未被删除/注销，确保与 `self_delete_account` 严格串行。
+async fn lock_actor_active(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &Actor,
+) -> Result<(), WriteError> {
+    let active = if let Some(user_id) = actor.user_id {
+        crate::users::lock_active_user_for_write(tx, user_id)
+            .await
+            .map_err(|error| log_db_error(&error))?
+    } else {
+        crate::users::lock_active_user_by_public_id_for_write(tx, &actor.public_id, false)
+            .await
+            .map_err(|error| log_db_error(&error))?
+    };
+    if !active {
+        return Err(WriteError::Unauthorized);
     }
     Ok(())
 }

@@ -152,6 +152,14 @@
     <string name="account_my_submissions">我的提交</string>
     <string name="account_log_out">退出登录</string>
     <string name="account_sign_out_local">仅在此设备上清除登录状态</string>
+    <string name="account_delete_account">注销账号</string>
+    <string name="account_delete_permanently">永久注销账号</string>
+    <string name="account_deleting">正在注销…</string>
+    <string name="account_deleted_notice">您的账号已永久注销。</string>
+    <string name="account_deleted_reconciled_notice">重新连接后已确认账号注销完成，本地数据已清理。</string>
+    <string name="account_delete_warning_title">此操作永久且不可恢复</string>
+    <string name="account_delete_warning_erased">将被永久删除：您的个人资料、头像、邮箱、收藏夹、草稿，以及私有、待审核、已驳回或已停用的点位将被立即清除，原用户名和邮箱将立即释放。</string>
+    <string name="account_delete_warning_kept">社区内容保留：您已公开、审核通过且仍在生效的社区点位将保留在地图上，并彻底匿名化，不再关联您的账号。</string>
     <string name="account_pronouns">代词</string>
     <string name="account_bio">个人简介</string>
     <string name="account_save">保存</string>

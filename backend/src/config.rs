@@ -64,6 +64,9 @@ pub const DEFAULT_LOGIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(900);
 /// 否则一个会话就能排满全站登录队列，持有他人 Cookie 者也能无限猜原密码。
 pub const PASSWORD_CHANGE_RATE_LIMIT_MAX: u32 = 10;
 pub const PASSWORD_CHANGE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(900);
+/// 账号自主注销密码校验：每个账号 5 次 / 900 秒，防止被盗 Cookie 爆破当前密码。
+pub const ACCOUNT_DELETE_RATE_LIMIT_MAX: u32 = 5;
+pub const ACCOUNT_DELETE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(900);
 /// 邮箱找回提交：每个来源 20 次 / 900 秒，限制单一来源批量消耗他人邮箱的错误次数。
 pub const RESET_PASSWORD_RATE_LIMIT_MAX: u32 = 20;
 pub const RESET_PASSWORD_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(900);

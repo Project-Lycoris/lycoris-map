@@ -14,6 +14,7 @@ export interface DraftJournal {
     list(owner: string): Promise<SavedDraft[]>
     put(value: SavedDraft): Promise<void>
     remove(id: string, owner: string): Promise<void>
+    clearOwner?(owner: string): Promise<void>
 }
 /** IndexedDB stores Files and the exact retry receipt together in one transaction. */
 export class BrowserDraftJournal implements DraftJournal {
@@ -51,6 +52,17 @@ export class BrowserDraftJournal implements DraftJournal {
             const get = store.get(id)
             get.onsuccess = () => {
                 if (get.result?.owner === owner) store.delete(id)
+            }
+        })
+    }
+    async clearOwner(owner: string) {
+        await this.write((store) => {
+            const getAll = store.getAll()
+            getAll.onsuccess = () => {
+                const rows = (getAll.result as SavedDraft[] | undefined) ?? []
+                for (const row of rows) {
+                    if (row.owner === owner) store.delete(row.id)
+                }
             }
         })
     }

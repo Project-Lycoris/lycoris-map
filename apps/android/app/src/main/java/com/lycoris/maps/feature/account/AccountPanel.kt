@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lycoris.maps.R
 import com.lycoris.maps.core.data.AccountRepository
+import com.lycoris.maps.core.data.DeleteAccountOutcome
 import com.lycoris.maps.core.data.SessionIdentity
 import com.lycoris.maps.core.data.isRegistrableUsername
 import com.lycoris.maps.core.designsystem.LycorisTextStyles
@@ -72,14 +73,19 @@ fun AccountPanel(
 ) {
     val account by accounts.state.collectAsStateWithLifecycle()
     var passwordReset by remember { mutableStateOf(false) }
-    // Logout clears the identity before its suspension returns. Keep its navigation callback
-    // outside the identity-keyed form scope, while still cancelling when this whole panel closes.
+    var deletedOutcome by remember { mutableStateOf<DeleteAccountOutcome?>(null) }
+    // Logout and account deletion clear the identity before their suspension returns. Keep their
+    // navigation callbacks outside the identity-keyed form scope, while still cancelling when this whole panel closes.
     val panelScope = rememberCoroutineScope()
     val logoutAction = remember(panelScope) { AccountAction(panelScope) }
+    val deleteAction = remember(panelScope) { AccountAction(panelScope) }
     val currentOnClose by rememberUpdatedState(onClose)
     val effectivePage = if (page.requiresSession && account.user == null) AccountPage.LOGIN else page
     LaunchedEffect(page, account.initialized, account.epoch, account.user?.publicId, account.busy) {
         if (page.requiresSession && account.initialized && account.user == null && !account.busy) onPage(AccountPage.LOGIN)
+    }
+    LaunchedEffect(effectivePage) {
+        if (effectivePage != AccountPage.DELETE_ACCOUNT) deleteAction.dismiss()
     }
     key(effectivePage, if (effectivePage.requiresSession) account.user?.publicId else "authentication", if (effectivePage.requiresSession) account.epoch else 0L) {
         val scope = rememberCoroutineScope()
@@ -88,7 +94,7 @@ fun AccountPanel(
         val focus = LocalFocusManager.current
         val currentOnPage by rememberUpdatedState(onPage)
         val currentOnSignedIn by rememberUpdatedState(onSignedIn)
-        val busy = action.busy || logoutAction.busy || account.busy
+        val busy = action.busy || logoutAction.busy || deleteAction.busy || account.busy
         val formIdentity = account.user?.let { SessionIdentity(clients.origin.toString(), it.publicId, account.epoch) }
         fun submit(block: suspend () -> Unit) {
             keyboard?.hide()
@@ -99,8 +105,8 @@ fun AccountPanel(
             Modifier.fillMaxWidth().padding(start = 30.dp, end = 30.dp, top = 8.dp, bottom = 22.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            (action.failure ?: logoutAction.failure ?: account.failure?.takeIf { it is ApiFailure.SessionRequired })?.let { failure ->
-                AccountNotice(accountFailureMessage(failure, language, effectivePage), language) { action.dismiss(); logoutAction.dismiss(); accounts.dismissFailure() }
+            (action.failure ?: logoutAction.failure ?: deleteAction.failure ?: account.failure?.takeIf { it is ApiFailure.SessionRequired })?.let { failure ->
+                AccountNotice(accountFailureMessage(failure, language, effectivePage), language) { action.dismiss(); logoutAction.dismiss(); deleteAction.dismiss(); accounts.dismissFailure() }
             }
             action.photoFailure?.let {
                 AccountNotice(lycorisString(R.string.account_photo_read_error, language), language) { action.dismiss() }
@@ -108,12 +114,21 @@ fun AccountPanel(
             if (passwordReset && effectivePage == AccountPage.LOGIN) {
                 AccountNotice(lycorisString(R.string.account_password_reset_notice, language), language) { passwordReset = false }
             }
+            if (deletedOutcome != null && effectivePage == AccountPage.LOGIN) {
+                val resId = if (deletedOutcome == DeleteAccountOutcome.CONFIRMED_AFTER_DISCONNECT) {
+                    R.string.account_deleted_reconciled_notice
+                } else {
+                    R.string.account_deleted_notice
+                }
+                AccountNotice(lycorisString(resId, language), language) { deletedOutcome = null }
+            }
             when (effectivePage) {
                 AccountPage.LOGIN -> LoginForm(
                     language = language,
                     busy = busy,
                     onSubmit = { username, password -> submit {
                         passwordReset = false
+                        deletedOutcome = null
                         val user = accounts.login(username, password)
                         if (accounts.identity()?.publicId == user.publicId) currentOnSignedIn()
                     } },
@@ -158,6 +173,10 @@ fun AccountPanel(
                         onPassword = { currentOnPage(AccountPage.PASSWORD) },
                         onMyPlaces = onMyPlaces,
                         onMySubmissions = onMySubmissions,
+                        onDeleteAccount = {
+                            deleteAction.dismiss()
+                            currentOnPage(AccountPage.DELETE_ACCOUNT)
+                        },
                         onLogout = {
                             keyboard?.hide()
                             focus.clearFocus()
@@ -181,6 +200,20 @@ fun AccountPanel(
                     accounts.changePassword(old, new, expectedIdentity = formIdentity)
                     currentOnPage(if (accounts.identity() == null) AccountPage.LOGIN else AccountPage.PROFILE)
                 } }
+                AccountPage.DELETE_ACCOUNT -> DeleteAccountForm(
+                    language = language,
+                    busy = busy,
+                    lockedUntilMs = account.deleteAccountLockedUntilMs,
+                    onSubmit = { password ->
+                        keyboard?.hide()
+                        focus.clearFocus()
+                        deleteAction.run {
+                            val outcome = accounts.deleteAccount(password, expectedIdentity = formIdentity)
+                            deletedOutcome = outcome
+                            currentOnPage(AccountPage.LOGIN)
+                        }
+                    },
+                )
             }
         }
     }
@@ -398,6 +431,7 @@ private fun ProfileContent(
     onPassword: () -> Unit,
     onMyPlaces: () -> Unit,
     onMySubmissions: () -> Unit,
+    onDeleteAccount: () -> Unit,
     onLogout: () -> Unit,
     canClearLocalSession: Boolean = false,
     onClearLocalSession: () -> Unit = {},
@@ -466,6 +500,15 @@ private fun ProfileContent(
             Text(lycorisString(R.string.account_sign_out_local, language), textAlign = TextAlign.Center)
         }
     }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    TextButton(
+        onClick = onDeleteAccount,
+        enabled = !busy,
+        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+    ) {
+        Text(lycorisString(R.string.account_delete_account, language), textAlign = TextAlign.Center)
+    }
 }
 
 @Composable
@@ -502,6 +545,96 @@ internal fun PasswordForm(language: Language, busy: Boolean, onSave: (String, St
         )
         if (mismatch) Text(lycorisString(R.string.account_password_mismatch, language), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
         AccountButton(lycorisString(R.string.account_change_password, language), busy, ready) { onSave(old, new) }
+    }
+}
+
+@Composable
+internal fun DeleteAccountForm(
+    language: Language,
+    busy: Boolean,
+    lockedUntilMs: Long = 0L,
+    onSubmit: (String) -> Unit,
+) {
+    var password by remember { mutableStateOf("") }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(lockedUntilMs) {
+        while (lockedUntilMs > System.currentTimeMillis()) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+        now = System.currentTimeMillis()
+    }
+    val remaining = ((lockedUntilMs - now + 999) / 1000).coerceAtLeast(0L)
+    val locked = remaining > 0L
+    val ready = password.isNotEmpty() && !busy && !locked
+    val buttonLabel = when {
+        locked -> lycorisString(R.string.account_try_again_in, language, remaining)
+        busy -> lycorisString(R.string.account_deleting, language)
+        else -> lycorisString(R.string.account_delete_permanently, language)
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.errorContainer,
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    lycorisString(R.string.account_delete_warning_title, language),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                Text(
+                    "• ${lycorisString(R.string.account_delete_warning_erased, language)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                Text(
+                    "• ${lycorisString(R.string.account_delete_warning_kept, language)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+        }
+        AccountField(
+            password,
+            { password = it },
+            lycorisString(R.string.account_current_password, language),
+            enabled = !busy && !locked,
+            password = true,
+            language = language,
+            imeAction = ImeAction.Done,
+            onDone = {
+                if (ready) {
+                    val value = password
+                    password = ""
+                    onSubmit(value)
+                }
+            },
+        )
+        Button(
+            onClick = {
+                val value = password
+                password = ""
+                onSubmit(value)
+            },
+            enabled = ready,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.error,
+                contentColor = MaterialTheme.colorScheme.onError,
+            ),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            shape = RoundedCornerShape(24.dp),
+        ) {
+            if (busy) CircularProgressIndicator(
+                Modifier.padding(end = 10.dp).size(18.dp),
+                strokeWidth = 2.dp,
+                color = MaterialTheme.colorScheme.onError,
+            )
+            Text(buttonLabel, textAlign = TextAlign.Center)
+        }
     }
 }
 

@@ -460,6 +460,57 @@ body:has(.account-mobile) .mobile-sheet {
     width: 22px;
     height: 22px;
 }
+.profile-danger-zone {
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid var(--ui-border-subtle);
+}
+.profile-delete-account.setting-card {
+    position: relative;
+    align-items: center;
+    min-height: 48px;
+    height: auto;
+    padding: 0 14px;
+    text-align: left;
+    color: var(--ui-danger);
+    border: 1px solid color-mix(in srgb, var(--ui-danger) 32%, transparent);
+    background: color-mix(in srgb, var(--ui-danger) 6%, var(--ui-card-surface));
+    box-shadow: none;
+}
+.profile-delete-account.setting-card .chevron-slot {
+    margin-left: auto;
+}
+.account-danger-box {
+    margin-bottom: 18px;
+    padding: 14px 16px;
+    border: 1px solid color-mix(in srgb, var(--ui-danger) 35%, transparent);
+    border-radius: var(--ui-card-radius);
+    background: var(--ui-danger-bg);
+    color: var(--ui-text-primary);
+}
+.account-danger-title {
+    margin: 0 0 8px;
+    font: 600 0.9375rem/1.4 var(--ui-font-heading);
+    color: var(--ui-danger);
+}
+.account-danger-list {
+    margin: 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 6px;
+    font: 400 0.875rem/1.5 var(--ui-font-body);
+    color: var(--ui-text-secondary);
+}
+:is(.account-dialog, .admin-gate) .account-submit.account-submit-danger {
+    background: var(--ui-danger);
+    color: var(--ui-on-brand);
+}
+@media (hover: hover) {
+    :is(.account-dialog, .admin-gate) .account-submit.account-submit-danger:not(:disabled):hover {
+        background: var(--ui-danger);
+        filter: brightness(0.92);
+    }
+}
 .created-places [role='listitem'] {
     margin-bottom: 12px;
 }
@@ -484,6 +535,7 @@ body:has(.account-mobile) .mobile-sheet {
 }
 .account-desktop.account-profile,
 .account-desktop.account-password,
+.account-desktop.account-delete,
 .account-desktop.account-created {
     height: min(740px, calc(var(--map-viewport-height, 100dvh) - 32px));
 }

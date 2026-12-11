@@ -252,6 +252,10 @@ private open class InMemoryOfflineCacheDao : OfflineCacheDao {
         publicRows.removeAll { it.origin == origin && it.markerId == id }
     }
 
+    override suspend fun clearPublic(origin: String) {
+        publicRows.removeAll { it.origin == origin }
+    }
+
     override suspend fun trimPublic(origin: String, language: String, limit: Int) {
         val keep = publicRows
             .filter { it.origin == origin && it.language == language }

@@ -10,6 +10,7 @@ final class AccountStore {
   private(set) var user: AccountUser?
   private(set) var isChecking = false { didSet { resumeAccountWaiters() } }
   private(set) var isBusy = false { didSet { resumeAccountWaiters() } }
+  private(set) var isDeletingAccount = false
   private(set) var hasChecked = false
   private(set) var hasVerifiedIdentity = false
   private(set) var epoch = UUID()
@@ -80,6 +81,7 @@ final class AccountStore {
   private var detailTask: Task<Void, Never>?
   @ObservationIgnored var onPrivateDataInvalidated: (() -> Void)?
   @ObservationIgnored var onOfflineFavoritesInvalidated: (() -> Void)?
+  @ObservationIgnored var onAccountDeleted: ((_ owner: String, _ origin: String) -> Void)?
   @ObservationIgnored var onMarkerDeleted: ((Int64) -> Void)?
 
   var baseURL: URL? { api.baseURL }
@@ -113,14 +115,29 @@ final class AccountStore {
     }
   }
 
+  @ObservationIgnored private let pendingDeletionDefaultsKey: String
+  @ObservationIgnored private let userDefaults: UserDefaults
+
+  private struct PendingDeletionRecord: Codable {
+    let owner: String
+    let origin: String
+    let createdAt: Date
+  }
+
+  static let defaultPendingDeletionKey = "com.lycoris.maps.pending-account-deletion"
+
   init(
     api: any AccountServing = AccountAPI(),
     offlineCache: OfflinePlaceCache? = nil,
-    initialLanguage: String = AppLanguage.current().rawValue
+    initialLanguage: String = AppLanguage.current().rawValue,
+    userDefaults: UserDefaults = .standard,
+    pendingDeletionDefaultsKey: String = AccountStore.defaultPendingDeletionKey
   ) {
     self.api = api
     self.offlineCache = offlineCache
     self.language = initialLanguage
+    self.userDefaults = userDefaults
+    self.pendingDeletionDefaultsKey = pendingDeletionDefaultsKey
   }
 
   /// Suspends until any in-flight session restore or account write settles, without polling.
@@ -155,6 +172,7 @@ final class AccountStore {
       guard token == epoch, generation == identityGeneration else { return }
       lastRestoreFailure = nil
       accept(value)
+      await reconcilePendingAccountDeletion(activeOwner: value.publicId)
       message = nil
       reloadLibrary()
     } catch {
@@ -168,6 +186,7 @@ final class AccountStore {
       if (error as? AccountFailure)?.status == 401 {
         lastRestoreFailure = nil
         expire()
+        await reconcilePendingAccountDeletion(activeOwner: nil)
       } else {
         let failureText = failureMessage(error)
         message = failureText
@@ -517,6 +536,13 @@ final class AccountStore {
   private(set) var verificationLockedUntil = Date.distantPast
   private(set) var verificationLockedEmail = ""
   private(set) var loginLockedUntil = Date.distantPast
+  private(set) var deleteAccountLockedUntil = Date.distantPast
+  private(set) var deleteAccountLockedOwner: String?
+
+  func deleteAccountLockDeadline(for owner: String?) -> Date {
+    guard let owner, deleteAccountLockedOwner == owner else { return .distantPast }
+    return deleteAccountLockedUntil
+  }
 
   func sendEmailCode(email: String, reset: Bool) async throws {
     guard !isBusy else { throw AccountFailure(status: 429) }
@@ -652,6 +678,141 @@ final class AccountStore {
       await reconcile()
       return false
     }
+  }
+
+  func deleteAccount(password: String) async -> Bool {
+    guard !isDeletingAccount, !password.isEmpty, let initialOwner = user?.publicId else {
+      return false
+    }
+    // Wait briefly if a background contribution chunk currently holds the shared request gate
+    // so tapping Delete is never silently dropped while an upload chunk is in flight.
+    while isBusy || isChecking {
+      guard user?.publicId == initialOwner else { return false }
+      do {
+        try await waitForAccountAccess()
+      } catch {
+        return false
+      }
+    }
+    guard !isBusy, !isDeletingAccount, let owner = user?.publicId, owner == initialOwner else {
+      return false
+    }
+    let token = epoch
+    let origin = api.baseURL?.absoluteString
+    isDeletingAccount = true
+    isBusy = true
+    identityGeneration = UUID()
+    message = nil
+    if let origin {
+      markPendingAccountDeletion(owner: owner, origin: origin)
+    }
+    defer {
+      isDeletingAccount = false
+      isBusy = false
+    }
+    do {
+      try await verifyOwner(owner, token: token)
+      try await api.requireSuccessEnvelope(.json("api/me/delete", fields: ["password": password]))
+      await finalizeConfirmedDeletion(owner: owner, origin: origin, reconciled: false)
+      return true
+    } catch {
+      guard matches(owner, token) else { return false }
+      let failure = error as? AccountFailure
+      if failure?.status == 401 {
+        clearPendingAccountDeletion(owner: owner, origin: origin)
+        expire()
+        message = failureMessage(error)
+        return false
+      }
+      if failure?.code == 42935 {
+        clearPendingAccountDeletion(owner: owner, origin: origin)
+        deleteAccountLockedOwner = owner
+        deleteAccountLockedUntil = Date().addingTimeInterval(
+          Double(max(1, failure?.retryAfterSeconds ?? 60)))
+        message = failureMessage(error)
+        return false
+      }
+      if failure == nil || (failure?.status ?? 0) >= 500 || failure?.status == 0 {
+        // Response may have been lost after the server committed deletion; reconcile via /api/me.
+        let reconciled = await reconcile()
+        if reconciled && user == nil && hasVerifiedIdentity {
+          await finalizeConfirmedDeletion(owner: owner, origin: origin, reconciled: true)
+          return true
+        }
+        if user?.publicId == owner {
+          clearPendingAccountDeletion(owner: owner, origin: origin)
+        }
+        message = String(
+          appLocalized:
+            "Account deletion could not be confirmed. Check your connection and try signing in to verify your account status."
+        )
+        return false
+      }
+      clearPendingAccountDeletion(owner: owner, origin: origin)
+      message = failureMessage(error)
+      return false
+    }
+  }
+
+  private func finalizeConfirmedDeletion(owner: String, origin: String?, reconciled: Bool) async {
+    expire()
+    deleteAccountLockedOwner = nil
+    deleteAccountLockedUntil = .distantPast
+    hasChecked = true
+    if let origin {
+      onAccountDeleted?(owner, origin)
+    }
+    if let baseURL = api.baseURL {
+      await offlineCache?.clearPublicData(origin: baseURL)
+    }
+    await flushPendingCacheOperations()
+    clearPendingAccountDeletion(owner: owner, origin: origin)
+    message =
+      reconciled
+      ? String(
+        appLocalized:
+          "Your account deletion was confirmed after reconnecting, and local data has been cleared.")
+      : String(appLocalized: "Your account has been permanently deleted.")
+  }
+
+  private func markPendingAccountDeletion(owner: String, origin: String) {
+    let record = PendingDeletionRecord(owner: owner, origin: origin, createdAt: Date())
+    if let encoded = try? JSONEncoder().encode(record) {
+      userDefaults.set(encoded, forKey: pendingDeletionDefaultsKey)
+    }
+  }
+
+  private func readPendingAccountDeletion() -> PendingDeletionRecord? {
+    guard let data = userDefaults.data(forKey: pendingDeletionDefaultsKey),
+      let record = try? JSONDecoder().decode(PendingDeletionRecord.self, from: data)
+    else { return nil }
+    if Date().timeIntervalSince(record.createdAt) > 24 * 60 * 60 {
+      userDefaults.removeObject(forKey: pendingDeletionDefaultsKey)
+      return nil
+    }
+    return record
+  }
+
+  private func clearPendingAccountDeletion(owner: String, origin: String?) {
+    guard let current = readPendingAccountDeletion() else { return }
+    if current.owner == owner && (origin == nil || current.origin == origin) {
+      userDefaults.removeObject(forKey: pendingDeletionDefaultsKey)
+    }
+  }
+
+  private func reconcilePendingAccountDeletion(activeOwner: String?) async {
+    guard let pending = readPendingAccountDeletion(),
+      let baseURL = api.baseURL,
+      pending.origin == baseURL.absoluteString
+    else { return }
+    if activeOwner == pending.owner {
+      clearPendingAccountDeletion(owner: pending.owner, origin: pending.origin)
+      return
+    }
+    onAccountDeleted?(pending.owner, pending.origin)
+    await offlineCache?.clearPublicData(origin: baseURL)
+    await flushPendingCacheOperations()
+    clearPendingAccountDeletion(owner: pending.owner, origin: pending.origin)
   }
 
   func isBookmarked(_ id: Int64) -> Bool {
@@ -1305,6 +1466,10 @@ final class AccountStore {
       // and prune any other owner's files, while preserving this owner's cached favorites.
       invalidatePrivateData(preservingOwnerOnDisk: value.publicId)
     }
+    if deleteAccountLockedOwner != value.publicId {
+      deleteAccountLockedOwner = nil
+      deleteAccountLockedUntil = .distantPast
+    }
     user = value
     offlineCachedOwner = nil
     suspendedOfflineOwner = nil
@@ -1323,6 +1488,8 @@ final class AccountStore {
   private func expire() {
     api.clearSession()
     invalidatePrivateData()
+    deleteAccountLockedOwner = nil
+    deleteAccountLockedUntil = .distantPast
     user = nil
     hasVerifiedIdentity = true
   }

@@ -10,8 +10,11 @@ import { syntheticPlace } from '@/features/dev/placeFixtures'
 import type { PlaceBrowse } from '@/features/places/usePlaceBrowse'
 import type { User } from '@/shared/api/users'
 import * as api from '@/shared/api/session'
+import * as adminApi from '@/features/admin/api'
 import * as places from '@/shared/api/privatePlaces'
 import { ApiError } from '@/shared/api/ApiError'
+import { BrowserDraftJournal } from '@/features/contributions/DraftJournal'
+import { clearPendingAccountDeletion, readPendingAccountDeletion } from './pendingDeletion'
 
 const account = (id: string): User => ({
     publicId: id,
@@ -47,6 +50,7 @@ beforeEach(() => {
 })
 afterEach(() => {
     cleanup()
+    clearPendingAccountDeletion()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
 })
@@ -407,4 +411,141 @@ it('shows localized feedback when password change hits code 42934', async () => 
     expect(await screen.findByRole('alert')).toHaveTextContent(
         'Too many password change attempts. Try again later.',
     )
+})
+
+it('deletes the account after password confirmation, awaits draft purge, and shows busy state without login flicker', async () => {
+    server = account('A')
+    const deleteGate = deferred<void>()
+    const purgeGate = deferred<void>()
+    const deleteSpy = vi.spyOn(api, 'deleteAccount').mockImplementation(async () => {
+        await deleteGate.promise
+        server = null
+    })
+    const clearSpy = vi
+        .spyOn(BrowserDraftJournal.prototype, 'clearOwner')
+        .mockImplementation(() => purgeGate.promise)
+    setup()
+    await openAccount()
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete Account' }))
+    expect(screen.getByText('This action is permanent and cannot be undone')).toBeInTheDocument()
+    const submitBtn = screen.getByRole('button', { name: 'Delete Account Permanently' })
+    expect(submitBtn).toBeDisabled()
+
+    fireEvent.change(screen.getByLabelText('Current Password'), { target: { value: 'my-pass' } })
+    expect(submitBtn).toBeEnabled()
+    fireEvent.click(submitBtn)
+
+    try {
+        // In-flight deletion shows dedicated deleting status (never "Checking your session…" or Login button).
+        expect(await screen.findByText('Deleting your account…')).toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: 'Login' })).not.toBeInTheDocument()
+        expect(screen.getByRole('button', { name: 'Back to account' })).toBeDisabled()
+        expect(readPendingAccountDeletion()).toBe('A')
+
+        await act(async () => {
+            deleteGate.resolve()
+            await Promise.resolve()
+        })
+        await waitFor(() => expect(clearSpy).toHaveBeenCalledWith('A'))
+        // Must not report success until serialized draft erasure finishes.
+        expect(
+            screen.queryByText('Your account has been permanently deleted.'),
+        ).not.toBeInTheDocument()
+
+        await act(async () => {
+            purgeGate.resolve()
+            await Promise.resolve()
+        })
+        await waitFor(() => expect(deleteSpy).toHaveBeenCalledWith({ password: 'my-pass' }))
+        expect(await screen.findByRole('heading', { name: 'Login' })).toBeInTheDocument()
+        expect(screen.getByRole('alert')).toHaveTextContent(
+            'Your account has been permanently deleted.',
+        )
+        expect(readPendingAccountDeletion()).toBeNull()
+    } finally {
+        deleteGate.resolve()
+        purgeGate.resolve()
+    }
+})
+
+it('shows localized feedback and a live reactive 42935 cooldown countdown across session epoch remounts', async () => {
+    server = account('A')
+    const deleteSpy = vi
+        .spyOn(api, 'deleteAccount')
+        .mockRejectedValueOnce(new ApiError(400, '当前密码错误', { code: 4006 }))
+        .mockRejectedValueOnce(new ApiError(403, '管理员账号无法自主注销', { code: 4031 }))
+        .mockRejectedValueOnce(
+            new ApiError(429, 'Too many attempts', {
+                code: 42935,
+                body: JSON.stringify({ code: 42935, data: { retryAfterSeconds: 90 } }),
+            }),
+        )
+    setup()
+    await openAccount()
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete Account' }))
+
+    fireEvent.change(screen.getByLabelText('Current Password'), { target: { value: 'wrong' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Account Permanently' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Current password is incorrect. Please try again.',
+    )
+
+    fireEvent.change(screen.getByLabelText('Current Password'), { target: { value: 'admin' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Account Permanently' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Admin accounts cannot be self-deleted.',
+    )
+
+    fireEvent.change(screen.getByLabelText('Current Password'), { target: { value: 'again' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Account Permanently' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Too many account deletion attempts. Try again later.',
+    )
+    const cooldownBtn = await screen.findByRole('button', { name: /Try again in (89|90)s/ })
+    expect(cooldownBtn).toBeDisabled()
+    expect(readPendingAccountDeletion()).toBeNull()
+    expect(deleteSpy).toHaveBeenCalledTimes(3)
+})
+
+it('confirms deletion and clears drafts when the delete response is lost after server commit', async () => {
+    server = account('A')
+    vi.spyOn(api, 'deleteAccount').mockImplementation(async () => {
+        server = null
+        throw new TypeError('Failed to fetch')
+    })
+    const clearSpy = vi.spyOn(BrowserDraftJournal.prototype, 'clearOwner').mockResolvedValue()
+    setup()
+    await openAccount()
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete Account' }))
+    fireEvent.change(screen.getByLabelText('Current Password'), { target: { value: 'my-pass' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Account Permanently' }))
+
+    await waitFor(() => expect(clearSpy).toHaveBeenCalledWith('A'))
+    expect(await screen.findByRole('heading', { name: 'Login' })).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent(
+        'Your account deletion was confirmed after reconnecting, and local data has been cleared.',
+    )
+    expect(readPendingAccountDeletion()).toBeNull()
+})
+
+it('shows an upfront notice for admin accounts on the Delete Account screen', async () => {
+    server = account('ADMIN-1')
+    vi.spyOn(adminApi, 'readUsers').mockResolvedValue({
+        page: 0,
+        size: 1,
+        totalPages: 1,
+        totalElements: 1,
+        items: [],
+    })
+    setup()
+    await openAccount()
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete Account' }))
+    expect(
+        await screen.findByText(
+            'Admin accounts cannot be self-deleted. Contact another administrator if changes are needed.',
+        ),
+    ).toBeInTheDocument()
+    expect(
+        screen.queryByRole('button', { name: 'Delete Account Permanently' }),
+    ).not.toBeInTheDocument()
 })

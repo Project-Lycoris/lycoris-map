@@ -25,6 +25,7 @@ const user = z.object({
     role: z.string(),
     deleted: z.boolean(),
     deletedAt: z.string().nullable(),
+    selfDeleted: z.boolean().optional(),
 })
 export const userPageSchema = z.object({
     page: z.number().int().nonnegative(),

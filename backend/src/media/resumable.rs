@@ -259,6 +259,12 @@ async fn start(
 
     let row = loop {
         let mut tx = state.db.begin().await?;
+        if !crate::users::lock_active_user_for_write(&mut tx, user.0.user.id).await? {
+            return Err(UploadError::new(
+                StatusCode::UNAUTHORIZED,
+                "Account session is no longer active",
+            ));
+        }
         // Serialize per-account quota admission, including concurrent new UUIDs.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5345))")
             .bind(owner_uuid.to_string())
@@ -434,6 +440,12 @@ async fn chunk(
         }
     })?;
     let mut tx = state.db.begin().await?;
+    if !crate::users::lock_active_user_for_write(&mut tx, user.0.user.id).await? {
+        return Err(UploadError::new(
+            StatusCode::UNAUTHORIZED,
+            "Account session is no longer active",
+        ));
+    }
     let upload = parse_upload_id(&upload)?;
     let mut row = locked(&mut tx, &user, id, upload).await?;
     if row.status == "COMPLETED" {
@@ -547,6 +559,12 @@ async fn complete_upload(
 ) -> Result<Json<Receipt>> {
     visible(&state, &user, id).await?;
     let mut tx: Transaction<'_, Postgres> = state.db.begin().await?;
+    if !crate::users::lock_active_user_for_write(&mut tx, user.0.user.id).await? {
+        return Err(UploadError::new(
+            StatusCode::UNAUTHORIZED,
+            "Account session is no longer active",
+        ));
+    }
     let upload = parse_upload_id(&upload)?;
     let mut row = locked(&mut tx, &user, id, upload).await?;
     if row.status == "COMPLETED" {

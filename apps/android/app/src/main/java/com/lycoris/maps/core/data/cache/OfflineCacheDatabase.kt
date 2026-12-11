@@ -33,6 +33,7 @@ interface OfflineReadCache {
     suspend fun loadPublicMarkers(origin: String, language: Language, bounds: GeoBounds): List<Marker>
     suspend fun loadPublicMarker(origin: String, language: Language, id: Long): Marker?
     suspend fun removePublicMarker(origin: String, id: Long)
+    suspend fun clearPublic(origin: String) {}
 
     fun privateGeneration(): Long
     /**
@@ -109,6 +110,9 @@ interface OfflineCacheDao {
 
     @Query("DELETE FROM cached_public_places WHERE origin = :origin AND markerId = :id")
     suspend fun deletePublic(origin: String, id: Long)
+
+    @Query("DELETE FROM cached_public_places WHERE origin = :origin")
+    suspend fun clearPublic(origin: String)
 
     @Query(
         "DELETE FROM cached_public_places WHERE origin = :origin AND language = :language " +
@@ -215,6 +219,11 @@ class RoomOfflineReadCache(
     override suspend fun removePublicMarker(origin: String, id: Long) {
         if (origin.isBlank() || id <= 0L) return
         runCacheOp { dao.deletePublic(origin, id) }
+    }
+
+    override suspend fun clearPublic(origin: String) {
+        if (origin.isBlank()) return
+        runCacheOp { dao.clearPublic(origin) }
     }
 
     override fun privateGeneration(): Long = privateGen.get()

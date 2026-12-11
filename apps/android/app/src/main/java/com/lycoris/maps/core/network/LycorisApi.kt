@@ -46,6 +46,9 @@ data class EmailCodeReceipt(val retryAfterSeconds: Int, val expiresInSeconds: In
 class ChangePasswordRequest(val oldPassword: String, val newPassword: String)
 
 @Serializable
+class DeleteAccountRequest(val password: String)
+
+@Serializable
 data class UpdateProfileRequest(val nickname: String? = null, val pronouns: String? = null, val signature: String? = null)
 
 @Serializable
@@ -140,6 +143,9 @@ interface LycorisApi {
 
     @POST("api/me/password")
     suspend fun changePassword(@Body request: ChangePasswordRequest): Response<AuthEnvelope<Unit>>
+
+    @POST("api/me/delete")
+    suspend fun deleteAccount(@Body request: DeleteAccountRequest): Response<AuthEnvelope<Unit>>
 
     @POST("api/logout")
     suspend fun logout(): Response<AuthEnvelope<Unit>>

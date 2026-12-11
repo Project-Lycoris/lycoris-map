@@ -26,6 +26,17 @@ class PhotoFiles(val directory: File) {
 
     fun delete(photo: EncodedPhoto) { runCatching { file(photo).delete() } }
 
+    /** Deletes a validated filename inside [directory] (used when purging corrupt/unreadable checkpoints). */
+    fun deleteByFilename(filename: String) {
+        if (filename.isBlank() || '/' in filename || '\\' in filename || ".." in filename) return
+        runCatching {
+            val candidate = File(directory, filename)
+            if (candidate.canonicalFile.parentFile == directory.canonicalFile && candidate.isFile) {
+                candidate.delete()
+            }
+        }
+    }
+
     companion object {
         fun hash(file: File): String {
             val digest = MessageDigest.getInstance("SHA-256")

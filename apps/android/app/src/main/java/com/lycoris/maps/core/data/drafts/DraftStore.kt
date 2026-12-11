@@ -22,13 +22,20 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.serialization.encodeToString
 
+data class RawDraftRecord(val id: String, val payload: String)
+
 interface DraftStore {
     fun observe(origin: String, owner: String): Flow<List<ContributionDraft>>
     suspend fun get(id: String): ContributionDraft?
     suspend fun list(origin: String, owner: String): List<ContributionDraft>
+    suspend fun listRawForOwner(origin: String, owner: String): List<RawDraftRecord> =
+        list(origin, owner).map { RawDraftRecord(it.id, LycorisJson.encodeToString(it)) }
     suspend fun insert(draft: ContributionDraft)
     suspend fun update(expected: ContributionDraft, next: ContributionDraft): ContributionDraft
     suspend fun delete(expected: ContributionDraft)
+    suspend fun deleteForOwner(origin: String, owner: String) {
+        list(origin, owner).forEach { runCatching { delete(it) } }
+    }
 }
 
 /** Shared by coordinator and worker engine, so local edits cannot race a live upload. */
@@ -61,6 +68,8 @@ interface DraftDao {
     suspend fun update(id: String, origin: String, owner: String, expectedRevision: Long, nextRevision: Long, updatedAt: Long, payload: String): Int
     @Query("DELETE FROM contribution_drafts WHERE id = :id AND origin = :origin AND owner = :owner AND revision = :revision")
     suspend fun delete(id: String, origin: String, owner: String, revision: Long): Int
+    @Query("DELETE FROM contribution_drafts WHERE origin = :origin AND owner = :owner")
+    suspend fun deleteForOwner(origin: String, owner: String): Int
 }
 
 @Database(entities = [DraftEntity::class], version = 1, exportSchema = true)
@@ -79,6 +88,8 @@ class RoomDraftStore(private val dao: DraftDao) : DraftStore {
         dao.observe(origin, owner).map { values -> values.mapNotNull(::decodeOrNull) }
     override suspend fun get(id: String): ContributionDraft? = dao.get(id)?.let(::decode)
     override suspend fun list(origin: String, owner: String): List<ContributionDraft> = dao.list(origin, owner).mapNotNull(::decodeOrNull)
+    override suspend fun listRawForOwner(origin: String, owner: String): List<RawDraftRecord> =
+        dao.list(origin, owner).map { RawDraftRecord(it.id, it.payload) }
     override suspend fun insert(draft: ContributionDraft) { dao.insert(encode(draft)) }
     override suspend fun update(expected: ContributionDraft, next: ContributionDraft): ContributionDraft {
         if (expected.id != next.id || expected.owner != next.owner || expected.origin != next.origin) throw DraftStorageFailure()
@@ -89,6 +100,9 @@ class RoomDraftStore(private val dao: DraftDao) : DraftStore {
     }
     override suspend fun delete(expected: ContributionDraft) {
         if (dao.delete(expected.id, expected.origin, expected.owner, expected.revision) != 1) throw DraftStorageFailure()
+    }
+    override suspend fun deleteForOwner(origin: String, owner: String) {
+        dao.deleteForOwner(origin, owner)
     }
     private fun encode(draft: ContributionDraft): DraftEntity {
         if (!draft.isValidCheckpoint()) throw DraftStorageFailure()
