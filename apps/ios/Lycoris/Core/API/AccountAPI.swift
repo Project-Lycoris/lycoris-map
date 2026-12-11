@@ -27,12 +27,16 @@ struct AccountFailure: Error, Equatable, Sendable {
     case 4005: return String(appLocalized: "Usernames can't contain @.")
     case 4006: return String(appLocalized: "Current password is incorrect. Please try again.")
     case 4031: return String(appLocalized: "Admin accounts cannot be self-deleted.")
+    case 4091:
+      return String(
+        appLocalized: "You have already reported this place. An administrator is reviewing it.")
     case 40021: return String(appLocalized: "Verification code is invalid or expired.")
     case 40022: return String(appLocalized: "Enter a valid email address.")
     case 42931: return String(appLocalized: "Too many incorrect codes. Try again in one hour.")
     case 42932: return String(appLocalized: "Please wait before requesting another code.")
     case 42933: return String(appLocalized: "Too many sign-in attempts. Try again later.")
     case 42935: return String(appLocalized: "Too many account deletion attempts. Try again later.")
+    case 42936: return String(appLocalized: "Too many reports submitted. Try again later.")
     case 50321:
       return String(appLocalized: "Email verification is temporarily unavailable. Try again later.")
     default: break
@@ -323,6 +327,18 @@ private struct EmptyAccountEnvelope: Decodable {
   let data: RetryAfterData?
 }
 
+private struct CreatedReportReceipt: Decodable {
+  let id: Int64
+  let markerId: Int64
+  let reason: String
+  let status: String
+}
+
+private struct CreatedReportEnvelope: Decodable {
+  let code: Int
+  let data: CreatedReportReceipt?
+}
+
 extension AccountServing {
   func user(_ request: AccountRequest = AccountRequest(path: "api/me")) async throws -> AccountUser
   {
@@ -341,11 +357,49 @@ extension AccountServing {
       throw AccountFailure(status: 502)
     }
     guard envelope.code == 0 else {
+      let inferredStatus =
+        switch envelope.code {
+        case 42935, 42936: 429
+        case 4031: 403
+        case 4091: 409
+        default: 400
+        }
       throw AccountFailure(
-        status: envelope.code == 42935 ? 429 : (envelope.code == 4031 ? 403 : 400),
+        status: inferredStatus,
         code: envelope.code,
         retryAfterSeconds: envelope.data?.retryAfterSeconds)
     }
+  }
+
+  /// Validates a report-creation response: preserves HTTP 200 error envelopes (`code != 0`,
+  /// including `42936` retryAfterSeconds) and requires a valid creation receipt on `code == 0`.
+  func createReport(_ request: AccountRequest, expectedMarkerID: Int64) async throws -> Int64 {
+    let data = try await send(request)
+    guard let header = try? JSONDecoder().decode(EmptyAccountEnvelope.self, from: data) else {
+      throw AccountFailure(status: 502)
+    }
+    guard header.code == 0 else {
+      let inferredStatus =
+        switch header.code {
+        case 42935, 42936: 429
+        case 4031: 403
+        case 4091: 409
+        default: 400
+        }
+      throw AccountFailure(
+        status: inferredStatus,
+        code: header.code,
+        retryAfterSeconds: header.data?.retryAfterSeconds)
+    }
+    guard let envelope = try? JSONDecoder().decode(CreatedReportEnvelope.self, from: data),
+      envelope.code == 0,
+      let receipt = envelope.data,
+      receipt.id > 0,
+      receipt.markerId == expectedMarkerID
+    else {
+      throw AccountFailure(status: 502)
+    }
+    return receipt.id
   }
 
   func places(_ path: String, language: String) async throws -> [Marker] {
@@ -382,5 +436,28 @@ enum AccountValidation {
   static func profile(nickname: String, pronouns: String, signature: String) -> Bool {
     nickname.unicodeScalars.count <= 255 && pronouns.unicodeScalars.count <= 64
       && signature.unicodeScalars.count <= 200
+  }
+}
+
+enum PlaceReportReason: String, CaseIterable, Identifiable, Sendable {
+  case permanentlyClosed = "permanently_closed"
+  case wrongLocation = "wrong_location"
+  case inaccurateInfo = "inaccurate_info"
+  case duplicate = "duplicate"
+  case inappropriate = "inappropriate"
+  case other = "other"
+
+  static let detailMaxScalars = 500
+  var id: String { rawValue }
+
+  func localizedLabel(language: AppLanguage = AppLanguage.current()) -> String {
+    switch self {
+    case .permanentlyClosed: String(appLocalized: "Permanently closed or gone", language: language)
+    case .wrongLocation: String(appLocalized: "Wrong location on map", language: language)
+    case .inaccurateInfo: String(appLocalized: "Inaccurate or outdated details", language: language)
+    case .duplicate: String(appLocalized: "Duplicate place", language: language)
+    case .inappropriate: String(appLocalized: "Inappropriate or unsafe content", language: language)
+    case .other: String(appLocalized: "Other issue", language: language)
+    }
   }
 }

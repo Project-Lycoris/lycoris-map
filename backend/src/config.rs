@@ -79,6 +79,9 @@ pub const DEFAULT_UGC_MARKER_EDIT_RATE_LIMIT_WINDOW: Duration = Duration::from_s
 /// UGC 图片提交限流默认：每普通用户 40 次 / 3600 秒。
 pub const DEFAULT_UGC_MARKER_IMAGE_RATE_LIMIT_MAX: u32 = 40;
 pub const DEFAULT_UGC_MARKER_IMAGE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(3600);
+/// 点位举报限流：每普通用户 10 次 / 3600 秒（管理员豁免）。
+pub const MARKER_REPORT_RATE_LIMIT_MAX: u32 = 10;
+pub const MARKER_REPORT_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(3600);
 /// BCrypt 默认工作因子，对齐 Java `BCryptPasswordEncoder` 默认值 10。
 pub const DEFAULT_BCRYPT_COST: u32 = 10;
 /// 本地与测试配置（[`Config::new`]）使用的管理员重置密码；源码公开，绝不用于部署环境。

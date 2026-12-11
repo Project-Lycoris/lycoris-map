@@ -4,6 +4,7 @@ import com.lycoris.maps.core.model.Marker
 import com.lycoris.maps.core.model.Submission
 import com.lycoris.maps.core.model.User
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 import okhttp3.MultipartBody
 import okhttp3.RequestBody
 import retrofit2.Response
@@ -47,6 +48,19 @@ class ChangePasswordRequest(val oldPassword: String, val newPassword: String)
 
 @Serializable
 class DeleteAccountRequest(val password: String)
+
+@Serializable
+data class ReportPlaceRequest(val reason: String, val detail: String? = null)
+
+@Serializable
+data class CreatedReportReceipt(
+    val id: Long,
+    val markerId: Long,
+    val reason: String,
+    val detail: String? = null,
+    val status: String,
+    val createdAt: String,
+)
 
 @Serializable
 data class UpdateProfileRequest(val nickname: String? = null, val pronouns: String? = null, val signature: String? = null)
@@ -168,6 +182,9 @@ interface LycorisApi {
 
     @DELETE("api/markers/{id}")
     suspend fun deleteMarker(@Path("id") id: Long): Response<Unit>
+
+    @POST("api/markers/{id}/reports")
+    suspend fun reportMarker(@Path("id") id: Long, @Body request: ReportPlaceRequest): Response<AuthEnvelope<JsonElement>>
 
     @POST("api/markers/{id}/favorite")
     suspend fun addFavorite(@Path("id") id: Long): Response<Unit>

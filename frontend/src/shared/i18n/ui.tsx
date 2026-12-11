@@ -391,6 +391,33 @@ export const uiMessages = {
     'Admin accounts cannot be self-deleted. Contact another administrator if changes are needed.':
         '管理员账号无法自主注销。如需变更权限或停用账号，请联系其他管理员。',
     'Too many account deletion attempts. Try again later.': '注销尝试次数过多，请稍后再试。',
+    'Report an issue': '举报问题',
+    'Report “{title}” for administrator review.': '举报“{title}”，提交后将由管理员核实处理。',
+    'What is wrong with this place?': '这个点位存在什么问题？',
+    'Permanently closed or gone': '设施已关闭或不存在',
+    'Wrong location on map': '地图位置不准确',
+    'Inaccurate or outdated details': '信息有误或已过时',
+    'Duplicate place': '重复点位',
+    'Inappropriate or unsafe content': '不当、虚假或不安全内容',
+    'Other issue': '其他问题',
+    'Additional details (optional)': '补充说明（选填）',
+    'Details (required)': '具体说明（必填）',
+    'Share what changed or what needs correction…': '请描述具体情况或需要更正的信息…',
+    'Submit report': '提交举报',
+    'Submitting…': '正在提交…',
+    'Report submitted. Thank you for helping keep the map accurate.':
+        '举报已提交，感谢你帮助我们维护地图信息准确。',
+    'Please select a reason for your report.': '请选择举报原因。',
+    'Please describe the issue when selecting Other.': '选择“其他问题”时请填写具体说明。',
+    'Details must be 500 characters or fewer.': '补充说明不能超过 500 个字符。',
+    'You have already reported this place. An administrator is reviewing it.':
+        '您已举报过该点位，管理员正在处理中。',
+    'Too many reports submitted. Try again later.': '举报过于频繁，请稍后再试。',
+    'This place is no longer available to report.': '该点位当前不可举报或已下架。',
+    'Please check your report details and try again.': '请检查举报内容后重试。',
+    'Could not submit your report. Try again.': '提交举报失败，请稍后重试。',
+    Close: '关闭',
+    Cancel: '取消',
 } as const
 export type UiKey = keyof typeof uiMessages
 export function localize(

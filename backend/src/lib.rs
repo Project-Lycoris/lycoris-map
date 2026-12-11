@@ -25,6 +25,7 @@ pub mod multipart;
 pub mod origin;
 pub mod password;
 pub mod ratelimit;
+pub mod reports;
 pub mod routes;
 pub mod session;
 pub mod users;

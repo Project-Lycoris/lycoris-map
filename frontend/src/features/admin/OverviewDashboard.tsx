@@ -19,6 +19,7 @@ import {
     BarChart3,
     ClipboardCheck,
     Eye,
+    Flag,
     MapPin,
     RefreshCw,
     TrendingUp,
@@ -143,6 +144,20 @@ export function OverviewDashboard() {
                         />
                         <span>{ui.message('Refresh')}</span>
                     </ShadcnButton>
+
+                    {stats && (stats.summary.pendingReports ?? 0) > 0 && (
+                        <ShadcnButton
+                            variant="outline"
+                            size="sm"
+                            onClick={() => navigate(`/admin/reports?lang=${ui.language}`)}
+                        >
+                            <Flag className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{ui.message('Open reports')}</span>
+                            <Badge variant="warning" className="ml-0.5">
+                                {stats.summary.pendingReports}
+                            </Badge>
+                        </ShadcnButton>
+                    )}
 
                     <ShadcnButton
                         size="sm"

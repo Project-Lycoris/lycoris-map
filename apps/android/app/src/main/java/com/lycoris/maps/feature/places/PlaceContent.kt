@@ -19,6 +19,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Directions
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -171,6 +172,7 @@ fun PlaceDetailContent(
     onNavigate: () -> Unit,
     onShare: () -> Unit,
     onEdit: () -> Unit,
+    onReport: (() -> Unit)? = null,
     canDelete: Boolean = false,
     deleteBusy: Boolean = false,
     onDelete: (() -> Unit)? = null,
@@ -273,6 +275,24 @@ fun PlaceDetailContent(
                     if (place.id in account.favoriteIds) lycorisString(R.string.action_remove_bookmark, chinese)
                     else lycorisString(R.string.action_bookmark_place, chinese),
                     tint = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+        if (place.publiclyVisible && onReport != null) {
+            TextButton(
+                onClick = onReport,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Icon(
+                    Icons.Rounded.Flag,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    lycorisString(R.string.action_report_place, chinese),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }

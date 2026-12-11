@@ -5,6 +5,7 @@ import {
     ArrowLeft,
     ClipboardCheck,
     Command,
+    Flag,
     History,
     Languages,
     LayoutDashboard,
@@ -82,6 +83,7 @@ export function useAdminTheme() {
 export function AdminShell({
     user,
     pendingCount,
+    pendingReportsCount,
     theme,
     onToggleTheme,
     onBackToMap,
@@ -90,6 +92,7 @@ export function AdminShell({
 }: {
     user: User | null | undefined
     pendingCount?: number | undefined
+    pendingReportsCount?: number | undefined
     theme: 'light' | 'dark'
     onToggleTheme: () => void
     onBackToMap: () => void
@@ -128,6 +131,12 @@ export function AdminShell({
                         matchRoot: true,
                     },
                     {
+                        path: '/admin/reports',
+                        labelKey: 'Reports',
+                        icon: Flag,
+                        badge: pendingReportsCount,
+                    },
+                    {
                         path: '/admin/all',
                         labelKey: 'All places',
                         icon: MapPin,
@@ -150,7 +159,7 @@ export function AdminShell({
                 ],
             },
         ],
-        [pendingCount],
+        [pendingCount, pendingReportsCount],
     )
 
     const allNavItems = useMemo(() => groups.flatMap((group) => group.items), [groups])

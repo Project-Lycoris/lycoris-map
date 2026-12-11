@@ -1,0 +1,271 @@
+.report-place-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal);
+    background: rgba(20, 14, 28, 0.44);
+}
+
+.report-place-dialog {
+    position: fixed;
+    left: 50%;
+    top: calc(var(--map-viewport-offset-top, 0px) + var(--map-viewport-height, 100dvh) / 2);
+    transform: translate(-50%, -50%);
+    z-index: calc(var(--z-modal) + 1);
+    width: min(460px, calc(100vw - 24px));
+    max-height: calc(var(--map-viewport-height, 100dvh) - 32px);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: 20px;
+    border: 1px solid var(--ui-border-subtle);
+    background: var(--ui-panel-opaque);
+    color: var(--ui-text-primary);
+    box-shadow: var(--ui-shadow-lg);
+    outline: none;
+}
+
+@media (forced-colors: active) {
+    .report-place-dialog {
+        border: 1px solid CanvasText;
+    }
+}
+
+.report-place-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 20px 20px 12px;
+    border-bottom: 1px solid var(--ui-border-subtle);
+}
+
+.report-place-heading {
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.report-place-title {
+    margin: 0;
+    font: 600 1.125rem/1.35 var(--ui-font-heading);
+    color: var(--ui-text-primary);
+}
+
+.report-place-description {
+    margin: 4px 0 0;
+    font: 400 0.875rem/1.45 var(--ui-font-body);
+    color: var(--ui-text-secondary);
+    overflow-wrap: anywhere;
+}
+
+.report-place-close {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    margin: -4px -6px 0 0;
+    border-radius: 50%;
+    color: var(--ui-text-secondary);
+}
+
+@media (hover: hover) {
+    .report-place-close:hover:not(:disabled) {
+        background: var(--ui-card-hover);
+        color: var(--ui-text-primary);
+    }
+}
+
+.report-place-form {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1 1 auto;
+}
+
+.report-place-body {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+.report-place-fieldset {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.report-place-legend {
+    margin-bottom: 4px;
+    font: 600 0.875rem/1.4 var(--ui-font-nav);
+    color: var(--ui-text-secondary);
+}
+
+.report-reason-option {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    padding: 10px 12px;
+    border: 1.5px solid var(--ui-border-subtle);
+    border-radius: var(--ui-control-radius);
+    background: var(--ui-card-surface);
+    color: var(--ui-text-primary);
+    font: 500 0.9375rem/1.35 var(--ui-font-body);
+    cursor: pointer;
+    transition:
+        border-color 0.15s ease,
+        background-color 0.15s ease;
+}
+
+.report-reason-option:has(input:checked) {
+    border-color: var(--ui-brand-deep);
+    background: var(--ui-brand-soft);
+}
+
+.report-reason-option:has(input:focus-visible) {
+    outline: 2px solid var(--ui-brand-deep);
+    outline-offset: 2px;
+}
+
+.report-reason-option input {
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    flex: none;
+    accent-color: var(--ui-brand-deep);
+}
+
+.report-detail-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.report-detail-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.report-detail-label {
+    font: 600 0.875rem/1.4 var(--ui-font-nav);
+    color: var(--ui-text-secondary);
+}
+
+.report-detail-counter {
+    font: 400 0.75rem/1.3 var(--ui-font-body);
+    color: var(--ui-text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.report-detail-textarea {
+    width: 100%;
+    min-height: 88px;
+    padding: 10px 12px;
+    border: 1.5px solid var(--ui-border-strong);
+    border-radius: var(--ui-control-radius);
+    background: var(--ui-card-surface);
+    color: var(--ui-text-primary);
+    font: 400 1rem/1.45 var(--ui-font-body);
+    resize: vertical;
+}
+
+.report-detail-textarea:focus-visible {
+    outline: 2px solid var(--ui-brand-deep);
+    outline-offset: 1px;
+}
+
+.report-place-error {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: var(--ui-control-radius);
+    border: 1px solid var(--ui-danger);
+    background: var(--ui-danger-bg);
+    color: var(--ui-danger);
+    font: 500 0.875rem/1.45 var(--ui-font-body);
+}
+
+.report-place-cooldown {
+    margin: 0;
+    color: var(--ui-text-secondary);
+    font: 500 0.8125rem/1.4 var(--ui-font-body);
+    font-variant-numeric: tabular-nums;
+}
+
+.report-place-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    padding: 12px 20px calc(16px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--ui-border-subtle);
+}
+
+.report-place-cancel,
+.report-place-submit {
+    min-height: 44px;
+    padding: 0 18px;
+    border-radius: var(--ui-control-radius);
+    font: 600 0.9375rem/1 var(--ui-font-nav);
+}
+
+.report-place-cancel {
+    border: 1px solid var(--ui-border-strong);
+    background: transparent;
+    color: var(--ui-text-primary);
+}
+
+.report-place-submit {
+    border: 0;
+    background: var(--ui-brand-deep);
+    color: var(--ui-on-brand);
+}
+
+.report-place-submit:disabled,
+.report-place-cancel:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.place-report-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 4px;
+    border-top: 1px solid var(--ui-border-subtle);
+}
+
+.place-report-trigger {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 40px;
+    padding: 6px 10px;
+    margin-left: -10px;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--ui-text-secondary);
+    font: 500 0.875rem/1.3 var(--ui-font-nav);
+}
+
+@media (hover: hover) {
+    .place-report-trigger:hover {
+        background: var(--ui-card-hover);
+        color: var(--ui-text-primary);
+    }
+}
+
+.place-report-status {
+    margin: 0;
+    color: var(--ui-brand-deep);
+    font: 500 0.875rem/1.43 var(--ui-font-body);
+}

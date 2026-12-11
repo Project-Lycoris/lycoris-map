@@ -11,7 +11,8 @@ import { fullTime, relativeTime } from './time'
 import { localizedReason } from './reason'
 
 function actionBadgeVariant(action: string): 'success' | 'destructive' | 'warning' | 'secondary' {
-    if (action.includes('approve') || action.includes('restore')) return 'success'
+    if (action.includes('approve') || action.includes('restore') || action === 'report_resolve')
+        return 'success'
     if (action.includes('reject') || action.includes('disable') || action.includes('deactivate'))
         return 'destructive'
     if (action.includes('reset') || action.includes('edit')) return 'warning'

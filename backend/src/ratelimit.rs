@@ -24,6 +24,15 @@ end
 return {count, redis.call('PTTL', KEYS[1])}
 "#;
 
+/// 归还单槽额度（用于并发重复请求冲突时回退多余计数，不为负且保留原 TTL）。
+const RELEASE_SUBJECT_SCRIPT: &str = r#"
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+if current > 0 then
+  redis.call('DECR', KEYS[1])
+end
+return 1
+"#;
+
 /// 幂等限流：KEYS `[count_key, dedup_key]`，ARGV `[max_attempts, window_ms]`；
 /// 若 `dedup_key` 已存在则直接放行（不重复扣减配额）；否则若 `count >= max_attempts`
 /// 返回限流与剩余 TTL，未达上限时原子递增并写入 `dedup_key`，其过期时间严格受当前计数窗口
@@ -201,6 +210,20 @@ impl RegisterRateLimiter {
             },
             Ok(Err(_)) | Err(_) => RateLimitOutcome::Unavailable,
         }
+    }
+
+    /// 并发冲突/未命中时归还 1 次槽位，不为负且不重置窗口 TTL。
+    pub async fn release_subject(&self, subject: &str) {
+        let key = format!("{}:{}", self.namespace, subject);
+        let _ = tokio::time::timeout(
+            self.command_timeout,
+            self.redis.eval::<i64, _, _, _>(
+                RELEASE_SUBJECT_SCRIPT,
+                vec![key],
+                Vec::<String>::new(),
+            ),
+        )
+        .await;
     }
 
     /// 按 `(subject, request_id)` 原子幂等扣减配额：同一幂等键的并发重放只消耗 1 次额度。

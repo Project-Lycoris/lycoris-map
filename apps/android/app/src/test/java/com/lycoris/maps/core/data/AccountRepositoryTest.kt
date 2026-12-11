@@ -1,6 +1,7 @@
 package com.lycoris.maps.core.data
 
 import com.lycoris.maps.core.model.Language
+import com.lycoris.maps.core.model.ReportReason
 import com.lycoris.maps.core.network.ApiClients
 import com.lycoris.maps.core.network.ApiFailure
 import com.lycoris.maps.core.network.MemoryCookiePersistence
@@ -461,5 +462,117 @@ class AccountRepositoryTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test fun reportPlaceSubmitsValidPayloadAndValidatesInputsLocally() = withRepository { server, repository, _ ->
+        login(server, repository)
+        try {
+            repository.reportPlace(42L, ReportReason.OTHER, "   ")
+            fail("Expected detailRequired")
+        } catch (error: ApiFailure.InvalidInput) {
+            assertEquals("detailRequired", error.field)
+        }
+        try {
+            repository.reportPlace(42L, ReportReason.INACCURATE_INFO, "a".repeat(501))
+            fail("Expected detailLength")
+        } catch (error: ApiFailure.InvalidInput) {
+            assertEquals("detailLength", error.field)
+        }
+        assertEquals(1, server.requestCount)
+
+        server.enqueue(
+            MockResponse().setBody(
+                """{"code":0,"message":"ok","data":{"id":99,"markerId":42,"reason":"wrong_location","detail":"Moved east","status":"PENDING","createdAt":"2026-12-11T08:00:00Z"}}""",
+            ),
+        )
+        val receipt = repository.reportPlace(42L, ReportReason.WRONG_LOCATION, "  Moved east  ")
+        assertEquals(99L, receipt.id)
+        assertEquals("wrong_location", receipt.reason)
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("/api/markers/42/reports", req.path)
+        val body = req.body.readUtf8()
+        assertTrue(body.contains("\"reason\":\"wrong_location\""))
+        assertTrue(body.contains("\"detail\":\"Moved east\""))
+    }
+
+    @Test fun reportPlaceMapsDuplicateRateLimitNonZeroEnvelopeAnd401Properly() = withRepository { server, repository, jar ->
+        login(server, repository)
+
+        server.enqueue(
+            MockResponse().setResponseCode(409)
+                .setBody("""{"code":4091,"message":"duplicate"}"""),
+        )
+        try {
+            repository.reportPlace(42L, ReportReason.DUPLICATE, null)
+            fail("Expected 4091")
+        } catch (error: ApiFailure.Http) {
+            assertEquals(409, error.status)
+            assertEquals(4091, error.serviceCode)
+        }
+        assertNull(repository.state.value.failure)
+        assertEquals("user-a", repository.state.value.user?.publicId)
+
+        server.enqueue(
+            MockResponse().setResponseCode(429)
+                .setHeader("Retry-After", "120")
+                .setBody("""{"code":42936,"message":"too many","data":{"retryAfterSeconds":120}}"""),
+        )
+        try {
+            repository.reportPlace(42L, ReportReason.PERMANENTLY_CLOSED, null)
+            fail("Expected 42936")
+        } catch (error: ApiFailure.Http) {
+            assertEquals(429, error.status)
+            assertEquals(42936, error.serviceCode)
+            assertEquals(120, error.retryAfterSeconds)
+        }
+        assertNull(repository.state.value.failure)
+
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setBody("""{"code":42936,"message":"too many","data":{"retryAfterSeconds":120}}"""),
+        )
+        try {
+            repository.reportPlace(42L, ReportReason.DUPLICATE, null)
+            fail("Expected HTTP 200 rate-limit envelope rejection")
+        } catch (error: ApiFailure.Http) {
+            assertEquals(429, error.status)
+            assertEquals(42936, error.serviceCode)
+            assertEquals(120, error.retryAfterSeconds)
+        }
+
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setBody("""{"code":0,"message":"ok","data":null}"""),
+        )
+        try {
+            repository.reportPlace(42L, ReportReason.DUPLICATE, null)
+            fail("Expected null creation receipt rejection")
+        } catch (_: ApiFailure.InvalidResponse) {
+            // Expected.
+        }
+
+        val staleIdentity = repository.identity()!!
+        server.enqueue(MockResponse().setBody(userB).setHeader("Set-Cookie", "session=synthetic-b; Path=/; Max-Age=600; HttpOnly"))
+        repository.login("synthetic-b", "synthetic-password")
+        server.takeRequest()
+        val countBeforeStale = server.requestCount
+        try {
+            repository.reportPlace(42L, ReportReason.DUPLICATE, null, expectedIdentity = staleIdentity)
+            fail("Expected SessionChanged for stale dialog identity")
+        } catch (_: ApiFailure.SessionChanged) {
+            // Expected.
+        }
+        assertEquals(countBeforeStale, server.requestCount)
+
+        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"code":401,"message":"expired"}"""))
+        try {
+            repository.reportPlace(42L, ReportReason.DUPLICATE, null)
+            fail("Expected 401")
+        } catch (error: ApiFailure.Http) {
+            assertEquals(401, error.status)
+        }
+        assertNull(repository.state.value.user)
+        assertFalse(jar.hasCookies())
     }
 }

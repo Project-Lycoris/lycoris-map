@@ -216,4 +216,31 @@
     <string name="location_unavailable">暂时无法获取位置，请重试或移动地图。</string>
     <string name="voice_unavailable">此设备暂不支持离线语音输入，请使用文字搜索。</string>
     <string name="voice_perm_required">麦克风权限不可用，请检查权限或使用文字搜索。</string>
+
+    <!-- Place Reporting -->
+    <string name="action_report_place">举报问题</string>
+    <string name="report_place_title">举报问题</string>
+    <string name="report_place_subtitle">举报“%1$s”，提交后将由管理员核实处理。</string>
+    <string name="report_place_prompt">这个点位存在什么问题？</string>
+    <string name="report_reason_permanently_closed">设施已关闭或不存在</string>
+    <string name="report_reason_wrong_location">地图位置不准确</string>
+    <string name="report_reason_inaccurate_info">信息有误或已过时</string>
+    <string name="report_reason_duplicate">重复点位</string>
+    <string name="report_reason_inappropriate">不当、虚假或不安全内容</string>
+    <string name="report_reason_other">其他问题</string>
+    <string name="report_detail_optional">补充说明（选填）</string>
+    <string name="report_detail_required">具体说明（必填）</string>
+    <string name="report_detail_placeholder">请描述具体情况或需要更正的信息…</string>
+    <string name="report_submit">提交举报</string>
+    <string name="report_submitting">正在提交…</string>
+    <string name="report_submitted_notice">举报已提交，感谢你帮助我们维护地图信息准确。</string>
+    <string name="report_error_select_reason">请选择举报原因。</string>
+    <string name="report_error_detail_required">选择“其他问题”时请填写具体说明。</string>
+    <string name="report_error_detail_too_long">补充说明不能超过 500 个字符。</string>
+    <string name="report_error_duplicate">您已举报过该点位，管理员正在处理中。</string>
+    <string name="report_error_rate_limited">举报过于频繁，请稍后再试。</string>
+    <string name="report_error_unavailable">该点位当前不可举报或已下架。</string>
+    <string name="report_error_session_expired">登录状态已失效，请重新登录后再试。</string>
+    <string name="report_error_generic">提交举报失败，请稍后重试。</string>
+    <string name="report_retry_in">%1$d 秒后重试</string>
 </resources>

@@ -1,6 +1,13 @@
 import Foundation
 import Observation
 
+enum ReportPlaceResult: Equatable, Sendable {
+  case submitted
+  case failed(String)
+  case rateLimited(message: String, retryAfterSeconds: Int)
+  case sessionExpired(String)
+}
+
 /// Owns identity and private UI data together. Async reads must validate their
 /// captured epoch before publishing, even when transport cancellation was requested.
 @MainActor @Observable
@@ -11,6 +18,9 @@ final class AccountStore {
   private(set) var isChecking = false { didSet { resumeAccountWaiters() } }
   private(set) var isBusy = false { didSet { resumeAccountWaiters() } }
   private(set) var isDeletingAccount = false
+  private(set) var isReportingPlace = false
+  private(set) var reportLockedUntil: Date = .distantPast
+  private(set) var reportLockedOwner: String?
   private(set) var hasChecked = false
   private(set) var hasVerifiedIdentity = false
   private(set) var epoch = UUID()
@@ -751,6 +761,89 @@ final class AccountStore {
       clearPendingAccountDeletion(owner: owner, origin: origin)
       message = failureMessage(error)
       return false
+    }
+  }
+
+  func activeReportLockUntil() -> Date {
+    guard let owner = user?.publicId, owner == reportLockedOwner, reportLockedUntil > Date() else {
+      return .distantPast
+    }
+    return reportLockedUntil
+  }
+
+  func reportPlace(markerID: Int64, reason: PlaceReportReason, detail: String?) async
+    -> ReportPlaceResult
+  {
+    if let detail, detail.unicodeScalars.contains("\u{0}") {
+      return .failed(String(appLocalized: "Check your details and try again."))
+    }
+    let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let normalizedDetail = (trimmed?.isEmpty == false) ? trimmed : nil
+    if let normalizedDetail, normalizedDetail.unicodeScalars.count > PlaceReportReason.detailMaxScalars {
+      return .failed(String(appLocalized: "Details must be 500 characters or fewer."))
+    }
+    if reason == .other && normalizedDetail == nil {
+      return .failed(String(appLocalized: "Please describe the issue when selecting Other."))
+    }
+    guard !isReportingPlace else {
+      return .failed(String(appLocalized: "Could not submit your report. Try again."))
+    }
+    guard let owner = user?.publicId else {
+      return .sessionExpired(String(appLocalized: "Please log in again."))
+    }
+    let token = epoch
+    isReportingPlace = true
+    defer { isReportingPlace = false }
+
+    var fields: [String: String] = ["reason": reason.rawValue]
+    if let normalizedDetail {
+      fields["detail"] = normalizedDetail
+    }
+    do {
+      // Confirm the live session cookie still belongs to the account shown in the sheet
+      // before submitting the report, matching updateProfile / changePassword / deleteAccount.
+      try await verifyOwner(owner, token: token)
+      let request = try AccountRequest.json("api/markers/\(markerID)/reports", fields: fields)
+      _ = try await api.createReport(request, expectedMarkerID: markerID)
+      guard matches(owner, token) else {
+        return .sessionExpired(String(appLocalized: "Please log in again."))
+      }
+      return .submitted
+    } catch {
+      guard matches(owner, token) else {
+        if let failure = error as? AccountFailure, failure.status == 409 {
+          return .sessionExpired(failure.message)
+        }
+        return .sessionExpired(String(appLocalized: "Please log in again."))
+      }
+      if let failure = error as? AccountFailure {
+        if failure.status == 401 {
+          expire()
+          return .sessionExpired(failure.message)
+        }
+        if failure.code == 4091 || failure.status == 409 {
+          return .failed(
+            String(
+              appLocalized:
+                "You have already reported this place. An administrator is reviewing it."))
+        }
+        if failure.code == 42936 || failure.status == 429 {
+          let delay = max(1, min(86_400, failure.retryAfterSeconds ?? 60))
+          reportLockedOwner = owner
+          reportLockedUntil = Date().addingTimeInterval(Double(delay))
+          return .rateLimited(
+            message: String(appLocalized: "Too many reports submitted. Try again later."),
+            retryAfterSeconds: delay)
+        }
+        if failure.status == 404 {
+          return .failed(String(appLocalized: "This place is no longer available to report."))
+        }
+        if failure.status == 400 {
+          return .failed(String(appLocalized: "Check your details and try again."))
+        }
+        return .failed(failure.message)
+      }
+      return .failed(failureMessage(error))
     }
   }
 
@@ -1522,6 +1615,8 @@ final class AccountStore {
     submissions = []
     submissionsSupported = true
     avatar = nil
+    reportLockedOwner = nil
+    reportLockedUntil = .distantPast
     closeDetail()
     if let cache = offlineCache {
       let origin = api.baseURL

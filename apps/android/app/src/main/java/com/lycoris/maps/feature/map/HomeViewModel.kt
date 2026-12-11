@@ -62,6 +62,9 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
     val allowInitialCenter = saved.getStateFlow("allowInitialCenter", true)
     val pickingLocation = saved.getStateFlow("pickingLocation", false)
     val draftId = saved.getStateFlow<String?>("draftId", null)
+    val reportMarkerId = saved.getStateFlow<Long?>("reportMarkerId", null)
+    private val reportLockMutable = MutableStateFlow<Pair<String, Long>?>(null)
+    val reportLock: StateFlow<Pair<String, Long>?> = reportLockMutable.asStateFlow()
     private val deletingMarkerIdMutable = MutableStateFlow<Long?>(null)
     val deletingMarkerId: StateFlow<Long?> = deletingMarkerIdMutable.asStateFlow()
     private var viewportJob: Job? = null
@@ -96,6 +99,7 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
                         saved["pickingLocation"] = false
                         saved["repickDraftId"] = null
                         saved["draftId"] = null
+                        saved["reportMarkerId"] = null
                         if (user == null && page.value in setOf(SecondaryPage.CREATED, SecondaryPage.SUBMISSIONS, SecondaryPage.CONTRIBUTION)) {
                             saved["page"] = null
                         }
@@ -191,9 +195,11 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
         return ++navigationGeneration
     }
     private fun hasPendingAccountAction(): Boolean = saved.get<Long>("pendingFavorite") != null ||
-        saved.get<Boolean>("pendingContribution") == true || saved.get<Long>("pendingEdit") != null
+        saved.get<Boolean>("pendingContribution") == true || saved.get<Long>("pendingEdit") != null ||
+        saved.get<Long>("pendingReport") != null
     private fun abandonPendingAccountAction() {
-        saved["pendingFavorite"] = null; saved["pendingContribution"] = false; saved["pendingEdit"] = null; saved["returnPage"] = null
+        saved["pendingFavorite"] = null; saved["pendingContribution"] = false; saved["pendingEdit"] = null
+        saved["pendingReport"] = null; saved["returnPage"] = null
     }
     private fun leaveAccountForNavigation() {
         if (page.value == SecondaryPage.ACCOUNT) abandonPendingAccountAction()
@@ -208,7 +214,7 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
 
     fun selectSection(value: MainSection) {
         beginNavigation()
-        abandonPendingAccountAction(); saved["page"] = null; saved["pickingLocation"] = false; saved["repickDraftId"] = null
+        abandonPendingAccountAction(); saved["page"] = null; saved["pickingLocation"] = false; saved["repickDraftId"] = null; saved["reportMarkerId"] = null
         places.closeDetail(); saved["section"] = value
         if (value == MainSection.BOOKMARKS) {
             if (accounts.state.value.user != null) viewModelScope.launch { accounts.refreshFavorites(preferences.value.language) }
@@ -234,7 +240,7 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
     }
     fun detail(id: Long) {
         retryUnverifiedSession()
-        beginNavigation(); leaveAccountForNavigation(); saved["pickingLocation"] = false; saved["repickDraftId"] = null; saved["allowInitialCenter"] = false; saved["page"] = SecondaryPage.DETAIL; saved["markerId"] = id; places.loadDetail(id, preferences.value.language)
+        beginNavigation(); leaveAccountForNavigation(); saved["pickingLocation"] = false; saved["repickDraftId"] = null; saved["reportMarkerId"] = null; saved["allowInitialCenter"] = false; saved["page"] = SecondaryPage.DETAIL; saved["markerId"] = id; places.loadDetail(id, preferences.value.language)
     }
     fun account() {
         retryUnverifiedSession()
@@ -246,6 +252,12 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
         if (accounts.state.value.user == null) { saved["pendingFavorite"] = id; account(); return }
         action { accounts.toggleFavorite(id, preferences.value.language) }
     }
+    fun startReport(id: Long) {
+        if (accounts.state.value.user == null) { saved["pendingReport"] = id; account(); return }
+        saved["reportMarkerId"] = id
+    }
+    fun dismissReport() { saved["reportMarkerId"] = null }
+    fun setReportRateLimit(ownerKey: String, untilMs: Long) { reportLockMutable.value = ownerKey to untilMs }
     fun contribute() {
         beginNavigation()
         leaveAccountForNavigation(); saved["allowInitialCenter"] = false
@@ -317,9 +329,13 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
         val favorite = saved.get<Long>("pendingFavorite"); saved["pendingFavorite"] = null
         val contribute = saved.get<Boolean>("pendingContribution") == true; saved["pendingContribution"] = false
         val edit = saved.get<Long>("pendingEdit"); saved["pendingEdit"] = null
+        val report = saved.get<Long>("pendingReport"); saved["pendingReport"] = null
         reloadPage(page.value)
         favorite?.let { id -> action { accounts.setFavorite(id, desired = true, language = preferences.value.language) } }
         if (contribute) this.contribute()
+        if (report != null && page.value == SecondaryPage.DETAIL) {
+            saved["reportMarkerId"] = report
+        }
         if (edit != null) pendingEditLookup = actionJob {
             places.loadDetail(edit, preferences.value.language)
             // Identity/language observers may replace this read. Follow the current result;
@@ -353,8 +369,11 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
         beginNavigation()
         val previous = if (page.value == SecondaryPage.ACCOUNT) saved.get<SecondaryPage>("returnPage") else null
         saved["page"] = previous
-        if (previous != SecondaryPage.DETAIL) places.closeDetail()
-        saved["pendingFavorite"] = null; saved["pendingContribution"] = false; saved["pendingEdit"] = null; saved["returnPage"] = null
+        if (previous != SecondaryPage.DETAIL) {
+            places.closeDetail()
+            saved["reportMarkerId"] = null
+        }
+        saved["pendingFavorite"] = null; saved["pendingContribution"] = false; saved["pendingEdit"] = null; saved["pendingReport"] = null; saved["returnPage"] = null
         reloadPage(previous)
     }
     private fun reloadPage(target: SecondaryPage?) {

@@ -43,6 +43,7 @@ enum MapModal: Identifiable {
   case settingsHome
   case mapAppearance(GeoPoint?)
   case link(QueuedPlaceLink)
+  case report(PlacePresentation)
 
   var id: String {
     switch self {
@@ -54,6 +55,7 @@ enum MapModal: Identifiable {
     case .settings(let destination): "settings-\(destination.rawValue)"
     case .mapAppearance: "map-appearance"
     case .link(let pending): "link-\(pending.link.id)"
+    case .report(let place): "report-\(place.id)"
     }
   }
 }
@@ -186,7 +188,7 @@ enum MapLinkDisposition: Equatable {
       // If SwiftUI has not yet presented the pending modal, replace it in-place rather
       // than toggling modal -> nil (which could coalesce without firing `onDismiss`).
       return isModalPresented ? .dismissAndQueue(link) : .openNow(link)
-    case .settings(.range), .settingsHome, .account, .contribution:
+    case .settings(.range), .settingsHome, .account, .contribution, .report:
       return .error
     }
   }

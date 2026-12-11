@@ -3848,6 +3848,237 @@
           }
         }
       }
+    },
+    "Report an issue": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "举报问题"
+          }
+        }
+      }
+    },
+    "Report “%@” for administrator review.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "举报“%@”，提交后将由管理员核实处理。"
+          }
+        }
+      }
+    },
+    "What is wrong with this place?": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个点位存在什么问题？"
+          }
+        }
+      }
+    },
+    "Permanently closed or gone": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设施已关闭或不存在"
+          }
+        }
+      }
+    },
+    "Wrong location on map": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "地图位置不准确"
+          }
+        }
+      }
+    },
+    "Inaccurate or outdated details": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "信息有误或已过时"
+          }
+        }
+      }
+    },
+    "Inappropriate or unsafe content": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不当、虚假或不安全内容"
+          }
+        }
+      }
+    },
+    "Other issue": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他问题"
+          }
+        }
+      }
+    },
+    "Additional details (optional)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "补充说明（选填）"
+          }
+        }
+      }
+    },
+    "Details (required)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "具体说明（必填）"
+          }
+        }
+      }
+    },
+    "Share what changed or what needs correction…": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请描述具体情况或需要更正的信息…"
+          }
+        }
+      }
+    },
+    "Submit report": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提交举报"
+          }
+        }
+      }
+    },
+    "Report submitted. Thank you for helping keep the map accurate.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "举报已提交，感谢你帮助我们维护地图信息准确。"
+          }
+        }
+      }
+    },
+    "Please select a reason for your report.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选择举报原因。"
+          }
+        }
+      }
+    },
+    "Please describe the issue when selecting Other.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择“其他问题”时请填写具体说明。"
+          }
+        }
+      }
+    },
+    "Details must be 500 characters or fewer.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "补充说明不能超过 500 个字符。"
+          }
+        }
+      }
+    },
+    "You have already reported this place. An administrator is reviewing it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "您已举报过该点位，管理员正在处理中。"
+          }
+        }
+      }
+    },
+    "Too many reports submitted. Try again later.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "举报过于频繁，请稍后再试。"
+          }
+        }
+      }
+    },
+    "This place is no longer available to report.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该点位当前不可举报或已下架。"
+          }
+        }
+      }
+    },
+    "Could not submit your report. Try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提交举报失败，请稍后重试。"
+          }
+        }
+      }
+    },
+    "Try again in %ds": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d 秒后重试"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

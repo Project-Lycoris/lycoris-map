@@ -524,6 +524,87 @@ struct AccountTests {
     #expect(try journal.list(owner: "account-b", origin: origin).count == 1)
     #expect(FileManager.default.fileExists(atPath: journal.photoURL(photoBID).path))
   }
+
+  @Test func reportPlaceValidatesLocallyAndSubmitsTrimmedPayload() async {
+    let api = AccountFixture()
+    let store = AccountStore(api: api)
+    await store.restore()
+
+    let missingDetail = await store.reportPlace(markerID: 42, reason: .other, detail: "   ")
+    #expect(
+      missingDetail
+        == .failed(String(appLocalized: "Please describe the issue when selecting Other.")))
+    let tooLong = await store.reportPlace(
+      markerID: 42, reason: .inaccurateInfo, detail: String(repeating: "a", count: 501))
+    #expect(
+      tooLong == .failed(String(appLocalized: "Details must be 500 characters or fewer.")))
+    #expect(await api.reportFields == nil)
+
+    let ok = await store.reportPlace(
+      markerID: 42, reason: .wrongLocation, detail: "  Moved east  ")
+    #expect(ok == .submitted)
+    #expect(await api.reportFields?["reason"] == "wrong_location")
+    #expect(await api.reportFields?["detail"] == "Moved east")
+  }
+
+  @Test func reportPlaceHandlesDuplicateRateLimitNonZeroEnvelopeAnd401() async {
+    let api = AccountFixture()
+    let store = AccountStore(api: api)
+    await store.restore()
+
+    await api.setReportFailure(AccountFailure(status: 409, code: 4091))
+    let dup = await store.reportPlace(markerID: 42, reason: .duplicate, detail: nil)
+    #expect(
+      dup
+        == .failed(
+          String(
+            appLocalized:
+              "You have already reported this place. An administrator is reviewing it.")))
+    #expect(store.user?.publicId == "account-a")
+    #expect(store.message == nil)
+
+    await api.setReportFailure(AccountFailure(status: 429, code: 42936, retryAfterSeconds: 90))
+    let limited = await store.reportPlace(markerID: 42, reason: .permanentlyClosed, detail: nil)
+    #expect(
+      limited
+        == .rateLimited(
+          message: String(appLocalized: "Too many reports submitted. Try again later."),
+          retryAfterSeconds: 90))
+    #expect(store.activeReportLockUntil() > Date())
+
+    await api.setRawReportResponse(Data(#"{"code":42936,"message":"too many","data":{"retryAfterSeconds":75}}"#.utf8))
+    let rateEnvelope = await store.reportPlace(markerID: 42, reason: .duplicate, detail: nil)
+    #expect(
+      rateEnvelope
+        == .rateLimited(
+          message: String(appLocalized: "Too many reports submitted. Try again later."),
+          retryAfterSeconds: 75))
+
+    await api.setRawReportResponse(Data(#"{"code":0,"message":"ok","data":null}"#.utf8))
+    let missingReceipt = await store.reportPlace(markerID: 42, reason: .duplicate, detail: nil)
+    #expect(missingReceipt == .failed(AccountFailure(status: 502).message))
+
+    await api.setReportFailure(AccountFailure(status: 401))
+    let expired = await store.reportPlace(markerID: 42, reason: .duplicate, detail: nil)
+    #expect(expired == .sessionExpired(String(appLocalized: "Please log in again.")))
+    #expect(store.user == nil)
+    #expect(store.activeReportLockUntil() == .distantPast)
+  }
+
+  @Test func reportPlaceRefusesSubmissionWhenLiveSessionBelongsToAnotherAccount() async {
+    let api = AccountFixture()
+    let store = AccountStore(api: api)
+    await store.restore()
+    #expect(store.user?.publicId == "account-a")
+
+    // Service session switches to account-b behind the UI's back; verifyOwner must catch it
+    // before POSTing the report.
+    await api.switchUser("account-b")
+    let result = await store.reportPlace(markerID: 42, reason: .duplicate, detail: nil)
+    #expect(result == .sessionExpired(AccountFailure(status: 409).message))
+    #expect(await api.reportFields == nil)
+    #expect(store.user?.publicId == "account-b")
+  }
 }
 
 private struct DisconnectedAccountAPI: AccountServing {
@@ -549,11 +630,16 @@ private actor AccountFixture: AccountServing {
   var pathFailures: [String: AccountFailure] = [:]
   var deletePassword: String?
   var rawDeleteResponse: Data?
+  var rawReportResponse: Data?
+  var reportFields: [String: String]?
+  var reportFailure: AccountFailure?
   var commitThenDropDelete = false
   func lockVerification() { verificationLocked = true }
   func reject(_ path: String, with failure: AccountFailure) { pathFailures[path] = failure }
   func clearRejection(_ path: String) { pathFailures.removeValue(forKey: path) }
   func setRawDeleteResponse(_ data: Data?) { rawDeleteResponse = data }
+  func setRawReportResponse(_ data: Data?) { rawReportResponse = data }
+  func setReportFailure(_ failure: AccountFailure?) { reportFailure = failure }
   func setCommitThenDropDelete(_ enabled: Bool) { commitThenDropDelete = enabled }
   func rejectFavorite(_ status: Int) { favoriteFailure = status }
   func rejectFavoritesRead(_ status: Int) { favoritesReadFailure = status }
@@ -670,6 +756,22 @@ private actor AccountFixture: AccountServing {
       if let favoriteFailure { throw AccountFailure(status: favoriteFailure) }
       favorite = request.method == "POST"
       return Data()
+    case "api/markers/42/reports":
+      if let body = request.body {
+        reportFields = try JSONDecoder().decode([String: String].self, from: body)
+      }
+      if let reportFailure {
+        let error = reportFailure
+        self.reportFailure = nil
+        throw error
+      }
+      if let raw = rawReportResponse {
+        rawReportResponse = nil
+        return raw
+      }
+      return Data(
+        #"{"code":0,"message":"ok","data":{"id":99,"markerId":42,"reason":"wrong_location","detail":"Moved east","status":"PENDING","createdAt":"2026-12-11T08:00:00Z"}}"#
+          .utf8)
     default: throw AccountFailure(status: 404)
     }
   }

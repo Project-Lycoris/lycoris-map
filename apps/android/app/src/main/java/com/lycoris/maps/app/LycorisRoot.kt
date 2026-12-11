@@ -96,6 +96,8 @@ fun LycorisRoot(model: HomeViewModel) {
     val allowInitialCenter by model.allowInitialCenter.collectAsStateWithLifecycle()
     val picking by model.pickingLocation.collectAsStateWithLifecycle()
     val draftId by model.draftId.collectAsStateWithLifecycle()
+    val reportMarkerId by model.reportMarkerId.collectAsStateWithLifecycle()
+    val reportLock by model.reportLock.collectAsStateWithLifecycle()
     val deletingMarkerId by model.deletingMarkerId.collectAsStateWithLifecycle()
     val drafts by model.container.contributions.drafts.collectAsStateWithLifecycle()
     val zh = preferences.language == Language.ZH
@@ -292,6 +294,7 @@ fun LycorisRoot(model: HomeViewModel) {
                                             }
                                         },
                                         onEdit = { model.edit(place) },
+                                        onReport = { model.startReport(place.id) },
                                         canDelete = isOwner,
                                         deleteBusy = deletingMarkerId == place.id || account.busy,
                                         onDelete = { model.deletePlace(place.id) },
@@ -419,6 +422,33 @@ fun LycorisRoot(model: HomeViewModel) {
             text = { Text(devices.voice.transcript.ifBlank { lycorisString(R.string.voice_prompt, preferences.language) }) },
             confirmButton = { TextButton(devices.cancelVoice) { Text(lycorisString(R.string.action_cancel, preferences.language)) } },
         )
+        val reportPlace = detail.place?.takeIf {
+            page == SecondaryPage.DETAIL && reportMarkerId == it.id && it.publiclyVisible && account.user != null
+        }
+        if (reportPlace != null) {
+            val ownerKey = "${account.epoch}:${account.user?.publicId}"
+            val openingIdentity = remember(reportPlace.id, account.epoch, account.user?.publicId) {
+                model.accounts.identity()
+            }
+            val activeLockUntil = reportLock?.takeIf { it.first == ownerKey }?.second ?: 0L
+            ReportPlaceDialog(
+                place = reportPlace,
+                accounts = model.accounts,
+                expectedIdentity = openingIdentity,
+                language = preferences.language,
+                lockUntilMs = activeLockUntil,
+                onRateLimited = { until -> model.setReportRateLimit(ownerKey, until) },
+                onDismiss = model::dismissReport,
+                onSubmitted = { noticeText ->
+                    model.dismissReport()
+                    model.message(noticeText)
+                },
+                onSessionExpired = { noticeText ->
+                    model.dismissReport()
+                    model.message(noticeText)
+                },
+            )
+        }
     }
 }
 
