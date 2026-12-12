@@ -31,13 +31,13 @@
                 <strong>本页目录</strong>
                 <a href="#use">各项功能使用的信息</a><a href="#services">哪些服务会参与处理</a
                 ><a href="#retention">信息保存在哪里、保存多久</a
-                ><a href="#rights">如何管理你的信息</a><a href="#delete-account">注销账号</a
+                ><a href="#rights">如何管理你的信息</a><a href="#delete-account">注销账号与数据</a
                 ><a href="#safety">未成年人、安全和更新</a>
             </nav>
             <main id="content">
                 <h1>夏水仙隐私政策</h1>
                 <p>
-                    适用于夏水仙（Lycoris Maps）的 iPhone 和 iPad 版本。更新及生效日期为
+                    适用于夏水仙（Lycoris Maps）的 iPhone、iPad 和 Android 版本。更新及生效日期为
                     <time datetime="2026-12-12">2026 年 12 月 12 日</time>。
                 </p>
                 <p>
@@ -49,14 +49,21 @@
                     >。
                 </p>
                 <p>
+                    <a href="#delete-account"
+                        >申请删除账号及相关数据 · Delete your account and data</a
+                    >
+                </p>
+                <p>
                     <strong>不用登录也能查地点。</strong>
                     你可以拒绝定位并手动移动地图。使用语音搜索时，设备在本地识别声音，识别出的搜索文字会用于联网查询。提交公开地点前，请留意照片和文字中是否含有个人信息。
                 </p>
                 <h2 id="use">你使用不同功能时，我们会处理什么</h2>
                 <h3>浏览、搜索与查找附近</h3>
                 <p>
-                    打开地图时，夏水仙会联网获取公开地点。为显示你正在查看的区域、按条件筛选并返回相应语言的结果，我们的服务会接收地图范围、所选类别、应用语言和你输入的搜索词。底图由
-                    Apple 地图提供。
+                    打开地图时，夏水仙会联网获取公开地点。为显示你正在查看的区域、按条件筛选并返回相应语言的结果，我们的服务会接收地图范围、所选类别、应用语言和你输入的搜索词。iPhone
+                    和 iPad 使用 Apple 地图。Android 的 Google Play 版本使用
+                    MapLibre，通过夏水仙的地图服务加载 OpenStreetMap
+                    底图。请求中包含地图图块编号和缩放级别。
                 </p>
                 <p>
                     首次打开地图时，系统可能询问你是否允许在使用 App
@@ -68,7 +75,9 @@
                 </p>
                 <h3>语音搜索与外部导航</h3>
                 <p>
-                    点击语音搜索时，夏水仙会请求麦克风和语音识别权限。音频交给设备端识别，不会作为录音上传给夏水仙。识别出的文字和键盘输入的文字一样，会发送到我们的服务以匹配地点。设备不支持本地识别或你未授权时，仍可打字搜索。
+                    点击语音搜索时，夏水仙会请求麦克风权限。iPhone 和 iPad
+                    还会请求语音识别权限，Android
+                    调用系统的设备端语音识别服务。音频交给设备端识别，不会作为录音上传给夏水仙。识别出的文字和键盘输入的文字一样，会发送到我们的服务以匹配地点。设备不支持本地识别或你未授权时，仍可打字搜索。
                 </p>
                 <p>
                     当你选择外部地图应用导航时，我们将目的地坐标以及相应应用需要的地点名称传给你选择的应用。跳转链接不包含你的设备当前位置。外部应用可能另行请求定位，以计算路线。
@@ -128,6 +137,17 @@
                         </dd>
                     </div>
                     <div>
+                        <dt>
+                            <a href="https://www.openstreetmap.org/copyright"
+                                >OpenStreetMap 贡献者</a
+                            >提供的地图数据
+                        </dt>
+                        <dd>
+                            Google Play 版本使用 MapLibre
+                            显示地图，通过夏水仙的服务请求底图。请求会涉及网络地址、地图图块编号、缩放级别和应用版本。地图请求不附带夏水仙账号的登录凭据。
+                        </dd>
+                    </div>
+                    <div>
                         <dt><a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a></dt>
                         <dd>
                             转发网络请求和响应，提供网络安全与图片分发。可能涉及连接
@@ -155,8 +175,14 @@
                         </dd>
                     </div>
                     <div>
-                        <dt>你选用的 Apple 地图、高德地图、百度地图或 Google 地图</dt>
-                        <dd>你主动发起导航时接收目的地信息，后续处理适用该地图服务的隐私规则</dd>
+                        <dt>
+                            你选用的 Apple 地图、高德地图、百度地图、腾讯地图、Google 地图等导航服务
+                        </dt>
+                        <dd>
+                            你主动发起导航时接收目的地信息，Android
+                            设备没有合适的导航应用时，可通过浏览器在 OpenStreetMap
+                            上查看目的地。后续处理适用相应地图服务的隐私规则
+                        </dd>
                     </div>
                 </dl>
                 <p>
@@ -181,7 +207,11 @@
                 </p>
                 <h2 id="rights">如何管理你的信息</h2>
                 <p>
-                    你可以在账号页查看和编辑资料、更换头像或修改密码。要关闭定位、麦克风或语音识别，请在设备的「设置」中打开「隐私与安全性」，选择相应权限并关闭夏水仙的访问。撤回同意不影响撤回前已依法完成的处理。
+                    你可以在账号页查看和编辑资料、更换头像或修改密码。要关闭定位、麦克风或语音识别，在
+                    iPhone 或 iPad
+                    的「设置」中打开「隐私与安全性」，选择相应权限并关闭夏水仙的访问。在 Android
+                    系统设置的「应用」中选择夏水仙（Lycoris
+                    Maps），打开「权限」并关闭相应权限。不同设备的菜单名称可能不同。撤回同意不影响撤回前已依法完成的处理。
                 </p>
                 <p>
                     要查阅、复制、更正、补充或删除个人信息，限制或拒绝有关处理，撤回其他同意，或对处理结果提出异议，请发送邮件至<a
@@ -190,9 +220,33 @@
                     >。说明涉及的功能和希望我们处理的事项即可。我们会在必要范围内核验身份并及时答复。涉及人工更正、删除个人信息、注销账号以及个人信息安全投诉举报的，我们会在
                     15 个工作日内核查和处理。无法满足请求时，我们会解释原因和可用的申诉途径。
                 </p>
-                <h3 id="delete-account">注销账号</h3>
+                <h2 id="delete-account">申请删除夏水仙账号及相关数据</h2>
                 <p>
-                    打开账号页，选择「注销账号」，输入当前密码并点击「永久注销账号」。注销不可恢复。退出登录或卸载应用不会注销账号。
+                    <strong>已卸载应用或无法登录时，也可以直接发邮件。</strong>
+                    请尽量使用注册邮箱向<a
+                        href="mailto:eleanor_1018@outlook.com?subject=Lycoris%20Maps%20account%20deletion"
+                        >eleanor_1018@outlook.com</a
+                    >发送主题为「夏水仙账号注销」的邮件，说明用户名和希望删除的账号及相关数据。请勿发送密码、验证码或证件照片。我们会在必要范围内核验身份，在
+                    15 个工作日内核查和处理，并通过邮件答复。
+                </p>
+                <p lang="en">
+                    <strong>Delete your Lycoris Maps account and associated data.</strong>
+                    Email
+                    <a
+                        href="mailto:eleanor_1018@outlook.com?subject=Lycoris%20Maps%20account%20deletion"
+                        >eleanor_1018@outlook.com</a
+                    >
+                    from your registered email address if possible. Include your username and the
+                    deletion request. You do not need the app. Never send passwords or verification
+                    codes. We verify ownership and handle requests within 15 working days. Your
+                    profile, credentials, bookmarks and non-public places are deleted. Active public
+                    places, including text and photos, and some submission and moderation records
+                    can remain without account attribution. Include a place link to request removal
+                    of specific content.
+                </p>
+                <p>
+                    <strong>在应用内注销。</strong
+                    >打开账号页，选择「注销账号」，输入当前密码并点击「永久注销账号」。注销不可恢复。退出登录或卸载应用不会注销账号。
                 </p>
                 <p>
                     当前版本注销后会清除账号资料、登录凭据、收藏以及私有、待审核、已驳回或已停用的自建地点。已审核且仍有效的公开地点、部分历史投稿和审核记录会移除账号署名后保留。<strong
@@ -200,7 +254,10 @@
                     >
                     如需处理具体内容，请通过<a href="mailto:eleanor_1018@outlook.com"
                         >eleanor_1018@outlook.com</a
-                    >提供地点链接及相关说明。
+                    >提供地点链接及相关说明。公开地点在仍有效并用于提供地点信息期间保留，必要的审核和安全记录按核实争议、防范滥用和法定期限的需要保存。详见<a
+                        href="#retention"
+                        >保存期限</a
+                    >。
                 </p>
                 <h2 id="safety">未成年人、安全和更新</h2>
                 <p>
@@ -215,7 +272,7 @@
         </div>
         <footer>
             <div class="wrap">
-                <span>夏水仙 · iPhone 和 iPad</span>
+                <span>夏水仙 · iPhone、iPad 和 Android</span>
                 <a href="https://beian.miit.gov.cn/">APP 备案号　辽ICP备2026022983号-2A</a>
                 <div data-site-filings></div>
             </div>
