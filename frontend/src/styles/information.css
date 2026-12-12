@@ -1,0 +1,262 @@
+:root {
+    color-scheme: light dark;
+    --paper: light-dark(#fffdfd, #1c1a1f);
+    --ink: light-dark(#29232f, #f8f1fa);
+    --muted: light-dark(#655d6c, #c7bdcd);
+    --line: light-dark(#e8e0ec, #443b4c);
+    --link: light-dark(#6634ac, #d4b5ff);
+    --soft: light-dark(#f7f1fc, #30273a);
+    font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    font-size: 100%;
+    background: var(--paper);
+    color: var(--ink);
+}
+body {
+    margin: 0;
+    overflow-wrap: anywhere;
+    line-height: 1.85;
+}
+a {
+    color: var(--link);
+    text-underline-offset: 0.22em;
+    text-decoration-thickness: 1px;
+}
+a:hover {
+    text-decoration-thickness: 2px;
+}
+:focus-visible {
+    outline: 3px solid var(--link);
+    outline-offset: 4px;
+}
+.skip {
+    position: absolute;
+    top: -8rem;
+    left: 1rem;
+    background: var(--paper);
+    padding: 1rem;
+}
+.skip:focus {
+    top: 0;
+}
+.wrap {
+    width: min(65rem, 90%);
+    margin: auto;
+}
+header {
+    border-bottom: 1px solid var(--line);
+}
+header .wrap,
+header nav,
+.brand,
+footer .wrap,
+[data-site-filings] {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+}
+header .wrap {
+    justify-content: space-between;
+    gap: 0.65rem;
+    padding: 1.15rem 0;
+}
+header nav {
+    column-gap: 1.6rem;
+}
+header a,
+.contents a {
+    text-decoration: none;
+    color: var(--muted);
+}
+header a:hover,
+.contents a:hover {
+    color: var(--link);
+    text-decoration: underline;
+}
+.brand {
+    gap: 0.7rem;
+    color: var(--ink);
+    font-size: 1.3rem;
+    font-weight: 700;
+}
+header nav a {
+    padding: 0.4rem 0;
+    border-bottom: 2px solid transparent;
+}
+header nav [aria-current] {
+    color: var(--link);
+    border-color: currentColor;
+    font-weight: 600;
+}
+.layout {
+    display: grid;
+    grid-template-columns: 14rem minmax(0, 1fr);
+    column-gap: clamp(2rem, 6vw, 5rem);
+    margin-block: clamp(2rem, 5vw, 4.5rem);
+}
+.contents {
+    align-self: start;
+    position: sticky;
+    top: 2rem;
+    display: grid;
+    gap: 0.68rem;
+    font-size: 0.94rem;
+    line-height: 1.65;
+    margin-top: 0.7rem;
+}
+.contents strong {
+    margin-bottom: 0.3rem;
+}
+main {
+    max-width: 46rem;
+    font-size: 1.06rem;
+}
+h1,
+h2,
+h3 {
+    line-height: 1.45;
+    text-wrap: pretty;
+    scroll-margin-top: 1rem;
+}
+h1 {
+    font-size: clamp(1.8rem, 4vw, 2.55rem);
+    margin: 0 0 1rem;
+    letter-spacing: -0.02em;
+}
+h1 + p {
+    color: var(--muted);
+}
+h2 {
+    font-size: 1.45rem;
+    border-top: 1px solid var(--line);
+    padding-top: 1.8rem;
+    margin: 2.2rem 0 1rem;
+}
+h3 {
+    font-size: 1.14rem;
+    margin: 1.45rem 0 0.55rem;
+}
+p {
+    margin: 0.55rem 0 1rem;
+}
+ul {
+    padding-left: 1.3em;
+}
+li {
+    margin: 0.5rem 0;
+}
+li::marker {
+    color: var(--link);
+}
+#contact + ul {
+    padding: 0.9rem 1.4rem;
+    background: var(--soft);
+    list-style: none;
+    border-radius: 1rem;
+}
+#contact + ul a {
+    display: inline-block;
+}
+dl div {
+    padding: 0.8rem 0;
+    border-bottom: 1px solid var(--line);
+}
+dt {
+    font-weight: 650;
+}
+dd {
+    color: var(--muted);
+    margin: 0.25rem 0 0;
+}
+.back {
+    display: inline-block;
+    margin-top: 1rem;
+}
+footer {
+    border-top: 1px solid var(--line);
+    padding: 1.6rem 0 2rem;
+    font-size: 0.88rem;
+    color: var(--muted);
+}
+footer .wrap,
+[data-site-filings] {
+    gap: 0.4rem 1.3rem;
+}
+footer a {
+    color: inherit;
+}
+footer img {
+    margin-right: 0.35rem;
+    vertical-align: text-bottom;
+}
+@media (max-width: 52rem), (max-height: 30rem) {
+    .layout {
+        display: block;
+    }
+    .contents {
+        position: static;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.35rem 1rem;
+        font-size: 0.9rem;
+        margin: 0 0 1.8rem;
+    }
+    .contents strong {
+        display: none;
+    }
+    .contents a {
+        text-decoration: underline;
+        text-decoration-color: var(--line);
+        padding: 0.2rem 0;
+    }
+}
+@media (max-width: 38rem) {
+    header .wrap {
+        display: block;
+        padding: 0.85rem 0 0.55rem;
+    }
+    header nav {
+        justify-content: space-between;
+        column-gap: 0.5rem;
+        margin-top: 0.6rem;
+        font-size: 0.93rem;
+    }
+    .wrap {
+        width: 89%;
+    }
+    main {
+        font-size: 1rem;
+    }
+    h2 {
+        font-size: 1.28rem;
+    }
+    #contact + ul {
+        padding: 0.45rem 1rem;
+    }
+}
+@media print {
+    header,
+    .contents,
+    .back {
+        display: none;
+    }
+    .layout {
+        display: block;
+    }
+    main {
+        font-size: 11pt;
+    }
+    h1,
+    h2,
+    h3 {
+        break-after: avoid;
+    }
+}
+time,
+main a[href^='mailto:'],
+main a[href='https://beian.miit.gov.cn/'] {
+    display: inline-block;
+    max-width: 100%;
+}
+p a[href^='mailto:'] {
+    margin-inline: 0.2em;
+}

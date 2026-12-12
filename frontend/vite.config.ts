@@ -24,6 +24,13 @@ export default defineConfig({
     plugins: [react(), tailwindcss(), placeFixtureServer()],
     build: {
         rolldownOptions: {
+            // Public information pages must be readable without starting the map or signing in.
+            input: {
+                index: fileURLToPath(new URL('./index.html', import.meta.url)),
+                privacy: fileURLToPath(new URL('./privacy/index.html', import.meta.url)),
+                support: fileURLToPath(new URL('./support/index.html', import.meta.url)),
+                community: fileURLToPath(new URL('./community/index.html', import.meta.url)),
+            },
             output: {
                 codeSplitting: {
                     groups: [
