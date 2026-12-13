@@ -136,6 +136,9 @@ impl MediaError {
     }
 }
 
+#[cfg(test)]
+type TestHookSlot = Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
 /// 图片存储核心。`Clone` 廉价（`PathBuf` + `Arc<Semaphore>`），可放入共享状态。
 ///
 /// 上传保存（`permits`）、缩略图解码渲染（`rendition_permits`）与原图流式摘要
@@ -151,10 +154,9 @@ pub struct ImageStore {
     pub(super) source_locks: super::renditions::SourceLocks,
     pub(super) rendition_io_lock: Arc<std::sync::Mutex<()>>,
     #[cfg(test)]
-    pub(super) before_publish_hook: Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    pub(super) before_publish_hook: TestHookSlot,
     #[cfg(test)]
-    pub(super) before_stale_cleanup_hook:
-        Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    pub(super) before_stale_cleanup_hook: TestHookSlot,
     #[cfg(test)]
     pub(super) fail_index_persist: Arc<std::sync::atomic::AtomicBool>,
 }
