@@ -1,5 +1,10 @@
-import { fireEvent, render } from '@testing-library/react'
+import { cleanup, fireEvent, render } from '@testing-library/react'
+import { afterEach, describe, expect, it } from 'vitest'
 import { AdminPhoto } from './AdminPhoto'
+
+afterEach(() => {
+    cleanup()
+})
 
 describe('AdminPhoto', () => {
     it('falls back from variant to original and resets fallback when src changes', () => {

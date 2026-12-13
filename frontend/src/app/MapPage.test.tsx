@@ -208,11 +208,15 @@ it('copies only a public place link, offers navigation apps without auto-opening
         'src',
         '/uploads/markers/synthetic.webp',
     )
-    fireEvent.error(document.querySelector<HTMLImageElement>('.place-photo img')!)
-    await waitFor(
-        () => expect(document.querySelector<HTMLImageElement>('.place-photo img')).not.toBeNull(),
-        { timeout: 3000 },
-    )
+    vi.useFakeTimers()
+    try {
+        fireEvent.error(document.querySelector<HTMLImageElement>('.place-photo img')!)
+        act(() => {
+            vi.advanceTimersByTime(1500)
+        })
+    } finally {
+        vi.useRealTimers()
+    }
     fireEvent.error(document.querySelector<HTMLImageElement>('.place-photo img')!)
     expect(document.querySelector('.place-photo')).toHaveAttribute('data-state', 'failed')
     expect(screen.getByText('Photo unavailable')).toBeInTheDocument()
@@ -362,11 +366,15 @@ it('shares the selected Nearby item, uses its destination and offers retry for a
     const photo = item.querySelector('.place-photo img')!
     expect(photo).toHaveAttribute('src', '/uploads/markers/synthetic.webp?variant=thumb')
     fireEvent.error(photo)
-    fireEvent.error(item.querySelector<HTMLImageElement>('.place-photo img')!)
-    await waitFor(
-        () => expect(item.querySelector<HTMLImageElement>('.place-photo img')).not.toBeNull(),
-        { timeout: 3000 },
-    )
+    vi.useFakeTimers()
+    try {
+        fireEvent.error(item.querySelector<HTMLImageElement>('.place-photo img')!)
+        act(() => {
+            vi.advanceTimersByTime(1500)
+        })
+    } finally {
+        vi.useRealTimers()
+    }
     fireEvent.error(item.querySelector<HTMLImageElement>('.place-photo img')!)
     expect(item.querySelector('.place-photo')).toHaveAttribute('data-state', 'failed')
     expect(within(item).getByRole('button', { name: 'Try again' })).toBeInTheDocument()
