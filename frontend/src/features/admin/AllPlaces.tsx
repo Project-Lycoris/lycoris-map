@@ -19,6 +19,7 @@ import { markerTextSchema, type MarkerText } from '@/shared/api/markerWrites'
 import { FacilityTags } from '@/features/places/FacilityTags'
 import { VenueTag } from '@/features/places/VenueTag'
 import { categoryLabels, openingHours, publicImageUrl } from '@/features/places/model'
+import { AdminPhoto } from './AdminPhoto'
 import { cn } from '@/shared/lib/cn'
 import {
     Alert,
@@ -503,9 +504,10 @@ export function AllPlaces() {
                                             }}
                                         >
                                             {image ? (
-                                                <img
+                                                <AdminPhoto
                                                     className="h-11 w-11 shrink-0 rounded-lg border border-[var(--sa-border)] object-cover"
                                                     src={image}
+                                                    variant="thumb"
                                                     alt=""
                                                     loading="lazy"
                                                 />
@@ -873,9 +875,10 @@ function AllPlaceDetail({
                             rel="noreferrer"
                             className="block w-fit overflow-hidden rounded-lg border border-[var(--sa-border)]"
                         >
-                            <img
+                            <AdminPhoto
                                 className="max-h-72 max-w-full object-contain"
                                 src={image}
+                                variant="detail"
                                 alt={ui.message('Photo')}
                             />
                         </a>

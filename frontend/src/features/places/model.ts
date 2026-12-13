@@ -41,10 +41,18 @@ export function openingHours(
     if (start === end) return language === 'zh' ? '全天开放' : 'Open 24 hours'
     return `${start}–${end}`
 }
+const managedMarkerImagePattern = /^\/uploads\/markers\/[A-Za-z0-9_.-]+\.(?:jpe?g|png|webp|gif)$/i
+
 export function publicImageUrl(value: string | null): string | null {
     if (!value || !/^\/uploads\/markers\/[A-Za-z0-9_.-]+$/.test(value)) return null
     if (value.split('/').some((part) => part === '.' || part === '..')) return null
     return value
+}
+export function isManagedMarkerImage(value: string): boolean {
+    return managedMarkerImagePattern.test(value)
+}
+export function managedImageVariantUrl(value: string, variant: 'thumb' | 'detail'): string {
+    return isManagedMarkerImage(value) ? `${value}?variant=${variant}` : value
 }
 export function placeShareUrl(origin: string, id: number, language: Language): string {
     if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Invalid marker ID')

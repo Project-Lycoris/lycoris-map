@@ -183,6 +183,7 @@ export const uiMessages = {
     'Could not load places. Try again.': '点位加载失败，请重试。',
     'This place is unavailable.': '此点位暂不可用。',
     'This place link is invalid.': '点位链接无效。',
+    'Photo unavailable': '图片暂时无法加载',
     'Try again': '重试',
     Retry: '重试',
     Share: '分享',

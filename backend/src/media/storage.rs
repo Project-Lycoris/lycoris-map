@@ -138,14 +138,25 @@ impl MediaError {
 
 /// 图片存储核心。`Clone` 廉价（`PathBuf` + `Arc<Semaphore>`），可放入共享状态。
 ///
-/// 上传保存（`permits`）与缩略图/原图摘要渲染（`rendition_permits`）使用独立许可池，
-/// 避免公开图片读取的缩略图计算饿死已登录用户的上传请求。
+/// 上传保存（`permits`）、缩略图解码渲染（`rendition_permits`）与原图流式摘要
+/// （`hash_permits`，仅 64 KiB 固定缓冲）使用独立许可池，避免公开图片读取饿死上传，
+/// 也避免原图回退被高内存缩略图解码阻塞成级联 503。
 #[derive(Clone)]
 pub struct ImageStore {
     root: PathBuf,
     permits: Arc<Semaphore>,
     rendition_permits: Arc<Semaphore>,
+    hash_permits: Arc<Semaphore>,
     pub(super) renditions: super::renditions::RenditionCache,
+    pub(super) source_locks: super::renditions::SourceLocks,
+    pub(super) rendition_io_lock: Arc<std::sync::Mutex<()>>,
+    #[cfg(test)]
+    pub(super) before_publish_hook: Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    #[cfg(test)]
+    pub(super) before_stale_cleanup_hook:
+        Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    #[cfg(test)]
+    pub(super) fail_index_persist: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ImageStore {
@@ -169,7 +180,16 @@ impl ImageStore {
             root: canonical,
             permits: Arc::new(Semaphore::new(max_concurrent)),
             rendition_permits: Arc::new(Semaphore::new(max_concurrent)),
+            hash_permits: Arc::new(Semaphore::new(max_concurrent.max(4))),
             renditions: Default::default(),
+            source_locks: Default::default(),
+            rendition_io_lock: Arc::new(std::sync::Mutex::new(())),
+            #[cfg(test)]
+            before_publish_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            before_stale_cleanup_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            fail_index_persist: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -184,11 +204,24 @@ impl ImageStore {
     }
 
     pub(super) async fn image_permit(&self) -> Result<OwnedSemaphorePermit, MediaError> {
-        // Wait with no decoded pixels/large byte buffers allocated. Bound the wait so
-        // a cold nearby list does not turn every simultaneous thumbnail into a 503.
+        // Wait with no decoded pixels/large byte buffers allocated. Allow enough queue
+        // headroom for a cold nearby list to drain without turning thumbnails into 503s,
+        // while staying well below the 30s HTTP request timeout.
         tokio::time::timeout(
-            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(12),
             self.rendition_permits.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| MediaError::Busy)?
+        .map_err(|_| MediaError::Busy)
+    }
+
+    pub(super) async fn hash_permit(&self) -> Result<OwnedSemaphorePermit, MediaError> {
+        // Original SHA-256 streaming uses only a 64 KiB fixed stack buffer (no decoded
+        // pixel allocations), so it never needs to contend with thumbnail decode permits.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            self.hash_permits.clone().acquire_owned(),
         )
         .await
         .map_err(|_| MediaError::Busy)?
@@ -336,40 +369,38 @@ impl ImageStore {
     ) -> Result<(), MediaError> {
         validate_filename(filename)?;
         let source_key = format!("{}/{}", directory.as_str(), filename);
-        let mut cached_paths = self.renditions.evict_source(&source_key);
+        let renditions = self.renditions.clone();
+        let source_locks = self.source_locks.clone();
+        let rendition_io_lock = self.rendition_io_lock.clone();
         let filename = filename.to_owned();
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || {
-            if let Some(path) = resolve_in_root(&root, directory, &filename)? {
-                let mut rendition_paths =
-                    super::renditions::rendition_paths_for_source(&root, &path);
-                rendition_paths.append(&mut cached_paths);
-                rendition_paths.sort();
-                rendition_paths.dedup();
-                match std::fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(MediaError::Io(error)),
+            source_locks.with_lock(&source_key, || {
+                let _io_guard = rendition_io_lock.lock().map_err(|_| MediaError::Task)?;
+                let (evicted_metas, evicted_digests, other_lru_digests) =
+                    renditions.evict_source_and_collect_other_digests(&source_key);
+                let source_path = resolve_in_root(&root, directory, &filename)?;
+                let deletion_paths = super::renditions::rendition_paths_for_source_deletion(
+                    &root,
+                    &source_key,
+                    source_path.as_deref(),
+                    &evicted_metas,
+                    &evicted_digests,
+                    &other_lru_digests,
+                );
+                if let Some(path) = source_path {
+                    match std::fs::remove_file(path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(MediaError::Io(error)),
+                    }
                 }
-                super::renditions::remove_rendition_paths(&root, &rendition_paths)?;
-            } else {
-                super::renditions::remove_rendition_paths(&root, &cached_paths)?;
-            }
-            Ok(())
+                super::renditions::remove_rendition_paths(&root, &deletion_paths)?;
+                Ok(())
+            })
         })
         .await
         .map_err(|_| MediaError::Task)??;
-
-        // 二次驱逐：防止并发请求在原图 unlink 前一刻把派生路径重新写入 LRU。
-        let late_paths = self.renditions.evict_source(&source_key);
-        if !late_paths.is_empty() {
-            let root = self.root.clone();
-            tokio::task::spawn_blocking(move || {
-                super::renditions::remove_rendition_paths(&root, &late_paths)
-            })
-            .await
-            .map_err(|_| MediaError::Task)??;
-        }
         Ok(())
     }
 
@@ -448,7 +479,7 @@ fn validate_prefix(prefix: &str) -> Result<(), MediaError> {
 ///
 /// 该字符集天然排除 `/`、`\`、`:`、`%`（含百分号编码穿越）与空白；绝对路径与
 /// Windows 盘符同样因含分隔符/冒号被拒。
-fn validate_filename(filename: &str) -> Result<(), MediaError> {
+pub(super) fn validate_filename(filename: &str) -> Result<(), MediaError> {
     if filename.is_empty() || filename == "." || filename == ".." {
         return Err(MediaError::InvalidName);
     }
@@ -495,7 +526,7 @@ pub fn parse_media_url(url: &str) -> Option<(MediaDirectory, &str)> {
 ///
 /// 不合法（越界、符号链接、非普通文件、缺失）返回 `Ok(None)`；目录/文件名校验
 /// 由调用方在进入阻塞任务前完成。canonical 结果必须仍在 canonical root 内。
-fn resolve_in_root(
+pub(super) fn resolve_in_root(
     root: &Path,
     directory: MediaDirectory,
     filename: &str,
@@ -809,6 +840,578 @@ mod tests {
             store.permits.available_permits(),
             1,
             "阻塞任务结束后许可必须归还"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_restart_disk_index_and_original_hash_do_not_contend_with_decode_permit() {
+        use super::super::renditions::ImageVariant;
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let input = {
+            let image = image::RgbImage::from_fn(96, 64, |x, y| {
+                image::Rgb([(x * 2) as u8, (y * 3) as u8, 100])
+            });
+            let mut output = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 85)
+                .write_image(image.as_raw(), 96, 64, ExtendedColorType::Rgb8)
+                .unwrap();
+            output
+        };
+
+        let store1 = ImageStore::new(dir.path(), 1).expect("构造 ImageStore 失败");
+        let saved = store1
+            .save(MediaDirectory::Markers, "restart", input.clone())
+            .await
+            .unwrap();
+        let saved_fresh_orig = store1
+            .save(MediaDirectory::Markers, "fresh", input)
+            .await
+            .unwrap();
+
+        // Warm all 3 variants in store1, then drop store1 to simulate a server restart.
+        let mut warmed_keys = Vec::new();
+        for variant in [
+            ImageVariant::Original,
+            ImageVariant::Thumb,
+            ImageVariant::Detail,
+        ] {
+            let opened = store1.open("markers", &saved.filename).await.unwrap();
+            let prepared = store1
+                .prepare(opened, "markers", &saved.filename, variant)
+                .await
+                .unwrap();
+            warmed_keys.push((variant, prepared.object_key));
+        }
+        drop(store1);
+
+        // Fresh store with cold in-memory LRU and zero available decode permits.
+        let store2 = ImageStore::new(dir.path(), 1).expect("重建 ImageStore 失败");
+        let _held_decode = store2
+            .rendition_permits
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        assert_eq!(store2.rendition_permits.available_permits(), 0);
+
+        // Every previously warmed variant must hit the persistent disk index immediately
+        // without acquiring `rendition_permits` or timing out with Busy.
+        for (variant, expected_key) in warmed_keys {
+            let opened = store2.open("markers", &saved.filename).await.unwrap();
+            let prepared = store2
+                .prepare(opened, "markers", &saved.filename, variant)
+                .await
+                .expect("冷启动命中磁盘索引不应受缩略图解码许可阻塞");
+            assert_eq!(prepared.object_key, expected_key);
+        }
+
+        // Even a brand-new cold Original must succeed while decode permits are saturated.
+        let opened_fresh = store2
+            .open("markers", &saved_fresh_orig.filename)
+            .await
+            .unwrap();
+        let prepared_fresh = store2
+            .prepare(
+                opened_fresh,
+                "markers",
+                &saved_fresh_orig.filename,
+                ImageVariant::Original,
+            )
+            .await
+            .expect("冷原图流式哈希不应被缩略图解码许可阻塞");
+        assert!(prepared_fresh.object_key.starts_with("media/v1/"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_delete_during_inflight_prepare_does_not_recreate_artifacts() {
+        use super::super::renditions::ImageVariant;
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let store = ImageStore::new(dir.path(), 1).expect("构造 ImageStore 失败");
+        let input = {
+            let image = image::RgbImage::from_fn(120, 80, |x, y| {
+                image::Rgb([(x * 2) as u8, (y * 3) as u8, 42])
+            });
+            let mut output = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 85)
+                .write_image(image.as_raw(), 120, 80, ExtendedColorType::Rgb8)
+                .unwrap();
+            output
+        };
+        let saved = store
+            .save(MediaDirectory::Markers, "race", input)
+            .await
+            .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *store.before_publish_hook.lock().unwrap() = Some(Arc::new(move || {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+        }));
+
+        let store_for_prepare = store.clone();
+        let filename_for_prepare = saved.filename.clone();
+        let prepare_task = tokio::spawn(async move {
+            let opened = store_for_prepare
+                .open("markers", &filename_for_prepare)
+                .await
+                .unwrap();
+            store_for_prepare
+                .prepare(
+                    opened,
+                    "markers",
+                    &filename_for_prepare,
+                    ImageVariant::Thumb,
+                )
+                .await
+        });
+
+        // Wait until `prepare` has finished decoding and is paused right before publication.
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        // Delete completes while `prepare` is in flight.
+        store
+            .remove_file(MediaDirectory::Markers, &saved.filename)
+            .await
+            .unwrap();
+        assert!(!dir.path().join("markers").join(&saved.filename).exists());
+
+        // Resume `prepare`; revalidation under `source_lock` must abort without publishing.
+        release_tx.send(()).unwrap();
+        let outcome = prepare_task.await.unwrap();
+        assert!(
+            matches!(outcome, Err(MediaError::NotFound)),
+            "删除后正在进行的 prepare 必须返回 NotFound，而非复活磁盘或缓存副本"
+        );
+
+        let renditions_dir = dir.path().join(".renditions-v1");
+        if renditions_dir.exists() {
+            let entries: Vec<_> = std::fs::read_dir(&renditions_dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            assert!(
+                entries.is_empty(),
+                "删除后不得在 .renditions-v1 留下任何缩略图或索引，残留: {entries:?}"
+            );
+        }
+        let source_key = format!("markers/{}", saved.filename);
+        assert!(
+            !store.renditions.has_source(&source_key),
+            "删除后不得向内存 LRU 写入已删源图的缓存项"
+        );
+        assert_eq!(store.source_locks.len(), 0, "任务结束后不得残留源锁");
+    }
+
+    fn test_jpeg(width: u32, height: u32, blue: u8) -> Vec<u8> {
+        let image = image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x * 2) as u8, (y * 3) as u8, blue])
+        });
+        let mut output = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 85)
+            .write_image(image.as_raw(), width, height, ExtendedColorType::Rgb8)
+            .unwrap();
+        output
+    }
+
+    #[tokio::test]
+    async fn index_persist_failure_leaves_no_undeletable_blob_across_replacement_and_restart() {
+        use super::super::renditions::ImageVariant;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let store1 = ImageStore::new(dir.path(), 1).expect("构造 ImageStore 失败");
+        let saved = store1
+            .save(MediaDirectory::Markers, "idxfail", test_jpeg(100, 80, 10))
+            .await
+            .unwrap();
+
+        // 1) Injected index write failure aborts before writing any blob.
+        store1.fail_index_persist.store(true, Ordering::SeqCst);
+        let failed = store1
+            .prepare(
+                store1.open("markers", &saved.filename).await.unwrap(),
+                "markers",
+                &saved.filename,
+                ImageVariant::Thumb,
+            )
+            .await;
+        assert!(failed.is_err(), "索引持久化失败时不得发布未登记缩略图");
+        let renditions_dir = dir.path().join(".renditions-v1");
+        if renditions_dir.exists() {
+            let entries: Vec<_> = std::fs::read_dir(&renditions_dir)
+                .unwrap()
+                .flatten()
+                .collect();
+            assert!(
+                entries.is_empty(),
+                "索引落盘失败后不得遗留孤立缩略图块: {entries:?}"
+            );
+        }
+
+        // 2) Warm generation A normally, replace source with B, fail index write for B,
+        // then restart and delete: all artifacts must be completely removed.
+        store1.fail_index_persist.store(false, Ordering::SeqCst);
+        store1
+            .prepare(
+                store1.open("markers", &saved.filename).await.unwrap(),
+                "markers",
+                &saved.filename,
+                ImageVariant::Thumb,
+            )
+            .await
+            .unwrap();
+
+        std::fs::write(
+            dir.path().join("markers").join(&saved.filename),
+            test_jpeg(140, 90, 200),
+        )
+        .unwrap();
+        store1.fail_index_persist.store(true, Ordering::SeqCst);
+        assert!(
+            store1
+                .prepare(
+                    store1.open("markers", &saved.filename).await.unwrap(),
+                    "markers",
+                    &saved.filename,
+                    ImageVariant::Thumb,
+                )
+                .await
+                .is_err()
+        );
+        drop(store1);
+
+        let store2 = ImageStore::new(dir.path(), 1).expect("重建 ImageStore 失败");
+        store2
+            .remove_file(MediaDirectory::Markers, &saved.filename)
+            .await
+            .unwrap();
+        let remaining: Vec<_> = std::fs::read_dir(&renditions_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "替换并重启后删除原图不得残留历代或未登记缩略图，残留: {remaining:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_rendition_blob_survives_concurrent_and_sequential_delete_of_other_source() {
+        use super::super::renditions::ImageVariant;
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let store = ImageStore::new(dir.path(), 2).expect("构造 ImageStore 失败");
+        let identical = test_jpeg(160, 120, 77);
+        let source_a = store
+            .save(MediaDirectory::Markers, "shared-a", identical.clone())
+            .await
+            .unwrap();
+        let source_b = store
+            .save(MediaDirectory::Markers, "shared-b", identical.clone())
+            .await
+            .unwrap();
+
+        // Warm A so shared blob exists on disk.
+        let prep_a = store
+            .prepare(
+                store.open("markers", &source_a.filename).await.unwrap(),
+                "markers",
+                &source_a.filename,
+                ImageVariant::Thumb,
+            )
+            .await
+            .unwrap();
+        let shared_digest = prep_a.digest.clone();
+        let blob_path = dir.path().join(".renditions-v1").join(&shared_digest);
+        assert!(blob_path.is_file());
+
+        // Concurrently publish B while deleting A: B must succeed without NotFound and retain the blob.
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *store.before_publish_hook.lock().unwrap() = Some(Arc::new(move || {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+        }));
+
+        let store_b = store.clone();
+        let b_name = source_b.filename.clone();
+        let task_b = tokio::spawn(async move {
+            let opened = store_b.open("markers", &b_name).await.unwrap();
+            store_b
+                .prepare(opened, "markers", &b_name, ImageVariant::Thumb)
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let store_del = store.clone();
+        let a_name = source_a.filename.clone();
+        let task_del_a = tokio::spawn(async move {
+            store_del
+                .remove_file(MediaDirectory::Markers, &a_name)
+                .await
+        });
+
+        // Release B so publish(B) and remove_file(A) race on the shared blob digest.
+        release_tx.send(()).unwrap();
+        let (res_b, res_del_a) = tokio::join!(task_b, task_del_a);
+        res_del_a.unwrap().unwrap();
+        let prep_b = res_b
+            .unwrap()
+            .expect("并发删除同内容另一源文件时，当前源发布缩略图不得返回 NotFound");
+        assert_eq!(prep_b.digest, shared_digest);
+        assert!(blob_path.is_file(), "B 仍引用共享缩略图块时不得被 A 删除");
+
+        *store.before_publish_hook.lock().unwrap() = None;
+
+        // Sequential delete of a third identical source C must also preserve the blob for B.
+        let source_c = store
+            .save(MediaDirectory::Markers, "shared-c", identical)
+            .await
+            .unwrap();
+        let prep_c = store
+            .prepare(
+                store.open("markers", &source_c.filename).await.unwrap(),
+                "markers",
+                &source_c.filename,
+                ImageVariant::Thumb,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prep_c.digest, shared_digest);
+        store
+            .remove_file(MediaDirectory::Markers, &source_c.filename)
+            .await
+            .unwrap();
+        assert!(
+            blob_path.is_file(),
+            "顺序删除 C 时因 B 仍有 .meta 引用，共享缩略图块必须保留"
+        );
+        drop(store);
+
+        // Cold store still serves B from disk index, then deleting B removes the final blob.
+        let cold = ImageStore::new(dir.path(), 1).expect("重建 ImageStore 失败");
+        let prep_b_cold = cold
+            .prepare(
+                cold.open("markers", &source_b.filename).await.unwrap(),
+                "markers",
+                &source_b.filename,
+                ImageVariant::Thumb,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prep_b_cold.digest, shared_digest);
+
+        cold.remove_file(MediaDirectory::Markers, &source_b.filename)
+            .await
+            .unwrap();
+        let remaining: Vec<_> = std::fs::read_dir(dir.path().join(".renditions-v1"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "最后一个引用者 B 删除后，共享缩略图与所有索引必须彻底清空，残留: {remaining:?}"
+        );
+        assert_eq!(cold.source_locks.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn source_locks_pruned_on_early_exits_and_cancellation() {
+        use super::super::renditions::ImageVariant;
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let store = ImageStore::new(dir.path(), 1).expect("构造 ImageStore 失败");
+        let saved = store
+            .save(MediaDirectory::Markers, "lockleak", test_jpeg(64, 64, 33))
+            .await
+            .unwrap();
+
+        // 1) Failed revalidation during disk lookup (source deleted after `open`) must prune lock.
+        let opened_for_reval = store.open("markers", &saved.filename).await.unwrap();
+        std::fs::remove_file(dir.path().join("markers").join(&saved.filename)).unwrap();
+        let reval_err = store
+            .prepare(
+                opened_for_reval,
+                "markers",
+                &saved.filename,
+                ImageVariant::Thumb,
+            )
+            .await;
+        assert!(matches!(reval_err, Err(MediaError::NotFound)));
+        assert_eq!(
+            store.source_locks.len(),
+            0,
+            "revalidation 失败后不得残留源锁"
+        );
+
+        // 2) Disk miss followed by async cancellation while waiting for decode permit must prune lock.
+        let saved2 = store
+            .save(MediaDirectory::Markers, "lockcancel", test_jpeg(64, 64, 44))
+            .await
+            .unwrap();
+        let held_permit = store.rendition_permits.clone().try_acquire_owned().unwrap();
+        let store_cancel = store.clone();
+        let name_cancel = saved2.filename.clone();
+        let handle = tokio::spawn(async move {
+            let opened = store_cancel.open("markers", &name_cancel).await.unwrap();
+            let _ = store_cancel
+                .prepare(opened, "markers", &name_cancel, ImageVariant::Thumb)
+                .await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        handle.abort();
+        let _ = handle.await;
+        drop(held_permit);
+        assert_eq!(
+            store.source_locks.len(),
+            0,
+            "磁盘未命中后取消任务不得残留源锁"
+        );
+
+        // 3) Disk miss followed by permit failure (Busy) must prune lock.
+        store.rendition_permits.close();
+        let busy = store
+            .prepare(
+                store.open("markers", &saved2.filename).await.unwrap(),
+                "markers",
+                &saved2.filename,
+                ImageVariant::Thumb,
+            )
+            .await;
+        assert!(matches!(busy, Err(MediaError::Busy)));
+        assert_eq!(store.source_locks.len(), 0, "permit 失败后不得残留源锁");
+    }
+
+    #[tokio::test]
+    async fn stale_memory_hit_does_not_delete_fresh_index_after_concurrent_regeneration() {
+        use super::super::renditions::ImageVariant;
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let store = ImageStore::new(dir.path(), 1).expect("构造 ImageStore 失败");
+        let saved = store
+            .save(
+                MediaDirectory::Markers,
+                "stalerace",
+                test_jpeg(180, 120, 88),
+            )
+            .await
+            .unwrap();
+
+        let warmed = store
+            .prepare(
+                store.open("markers", &saved.filename).await.unwrap(),
+                "markers",
+                &saved.filename,
+                ImageVariant::Thumb,
+            )
+            .await
+            .unwrap();
+        let renditions_dir = dir.path().join(".renditions-v1");
+        let blob_path = renditions_dir.join(&warmed.digest);
+        assert!(blob_path.is_file());
+
+        // Prune the rendition blob on disk while leaving the LRU entry & `.meta` stale.
+        std::fs::remove_file(&blob_path).unwrap();
+
+        // Pause Request 1 right after fast-path stale detection, before serialized cleanup.
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *store.before_stale_cleanup_hook.lock().unwrap() = Some(Arc::new(move || {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+        }));
+
+        let store1 = store.clone();
+        let filename1 = saved.filename.clone();
+        let req1 = tokio::spawn(async move {
+            let opened = store1.open("markers", &filename1).await.unwrap();
+            store1
+                .prepare(opened, "markers", &filename1, ImageVariant::Thumb)
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        // Clear hook so Request 2 (a concurrent cold/fresh publisher) regenerates the blob & `.meta`.
+        *store.before_stale_cleanup_hook.lock().unwrap() = None;
+        let publisher = ImageStore::new(dir.path(), 1).expect("构造并发发布 ImageStore 失败");
+        let regen = publisher
+            .prepare(
+                publisher.open("markers", &saved.filename).await.unwrap(),
+                "markers",
+                &saved.filename,
+                ImageVariant::Thumb,
+            )
+            .await
+            .unwrap();
+        assert_eq!(regen.digest, warmed.digest);
+        assert!(blob_path.is_file());
+
+        // Close Request 1's decode permit pool before resuming: if Request 1 mistakenly treated
+        // the regenerated entry as stale or deleted the fresh `.meta`, it would hit Busy or lose
+        // the `.meta` index! Instead it must re-check under lock and serve Ready with `.meta` intact.
+        store.rendition_permits.close();
+        release_tx.send(()).unwrap();
+        let res1 = req1
+            .await
+            .unwrap()
+            .expect("并发重建后，挂起的过期内存命中应复用新缩略图而不删除新索引");
+        assert_eq!(res1.digest, warmed.digest);
+
+        let meta_count = std::fs::read_dir(&renditions_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".meta"))
+            .count();
+        assert_eq!(meta_count, 1, "并发重建后的持久 .meta 索引必须完好保留");
+
+        // Replace source, restart, and delete: both the regenerated blob & `.meta` must be removed.
+        std::fs::write(
+            dir.path().join("markers").join(&saved.filename),
+            test_jpeg(200, 140, 123),
+        )
+        .unwrap();
+        drop(publisher);
+        drop(store);
+        let cold = ImageStore::new(dir.path(), 1).expect("重建 ImageStore 失败");
+        cold.remove_file(MediaDirectory::Markers, &saved.filename)
+            .await
+            .unwrap();
+        let remaining: Vec<_> = std::fs::read_dir(&renditions_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "替换重启后删除原图不得残留任何未登记缩略图或索引，残留: {remaining:?}"
         );
     }
 }

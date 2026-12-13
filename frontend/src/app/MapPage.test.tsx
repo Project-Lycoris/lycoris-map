@@ -196,7 +196,7 @@ it('renders a legacy shared coordinate target and gives markerId precedence over
         expect.objectContaining({ credentials: 'omit' }),
     )
 })
-it('copies only a public place link, offers navigation apps without auto-opening one, and removes broken photos', async () => {
+it('copies only a public place link, offers navigation apps without auto-opening one, and offers retry for failed photos', async () => {
     app('/maps?markerId=1&lang=en&lat=0&lng=0')
     const writeText = vi.fn(async () => {})
     vi.stubGlobal('navigator', { clipboard: { writeText } })
@@ -204,8 +204,19 @@ it('copies only a public place link, offers navigation apps without auto-opening
     const photo = document.querySelector<HTMLImageElement>('.place-photo img')!
     expect(photo).toHaveAttribute('src', '/uploads/markers/synthetic.webp?variant=detail')
     fireEvent.error(photo)
+    expect(document.querySelector<HTMLImageElement>('.place-photo img')).toHaveAttribute(
+        'src',
+        '/uploads/markers/synthetic.webp',
+    )
     fireEvent.error(document.querySelector<HTMLImageElement>('.place-photo img')!)
-    expect(document.querySelector('.place-photo')).toBeNull()
+    await waitFor(
+        () => expect(document.querySelector<HTMLImageElement>('.place-photo img')).not.toBeNull(),
+        { timeout: 3000 },
+    )
+    fireEvent.error(document.querySelector<HTMLImageElement>('.place-photo img')!)
+    expect(document.querySelector('.place-photo')).toHaveAttribute('data-state', 'failed')
+    expect(screen.getByText('Photo unavailable')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Share' }))
     expect(await screen.findByText('Link copied.')).toBeInTheDocument()
     expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/maps?markerId=1&lang=en`)
@@ -340,7 +351,7 @@ it('windows a long Nearby list and restores a far item after mobile detail witho
     expect(screen.getByRole('list', { name: 'Nursing Rooms in 1km' }).scrollTop).toBe(offset)
     expect(screen.getAllByRole('listitem').length).toBeLessThan(25)
 })
-it('shares the selected Nearby item, uses its destination and hides a failed image', async () => {
+it('shares the selected Nearby item, uses its destination and offers retry for a failed image', async () => {
     app('/?panel=nearby&lang=en')
     const writeText = vi.fn(async () => {})
     vi.stubGlobal('navigator', { clipboard: { writeText } })
@@ -352,7 +363,13 @@ it('shares the selected Nearby item, uses its destination and hides a failed ima
     expect(photo).toHaveAttribute('src', '/uploads/markers/synthetic.webp?variant=thumb')
     fireEvent.error(photo)
     fireEvent.error(item.querySelector<HTMLImageElement>('.place-photo img')!)
-    expect(item.querySelector('.place-photo')).toBeNull()
+    await waitFor(
+        () => expect(item.querySelector<HTMLImageElement>('.place-photo img')).not.toBeNull(),
+        { timeout: 3000 },
+    )
+    fireEvent.error(item.querySelector<HTMLImageElement>('.place-photo img')!)
+    expect(item.querySelector('.place-photo')).toHaveAttribute('data-state', 'failed')
+    expect(within(item).getByRole('button', { name: 'Try again' })).toBeInTheDocument()
     const navigate = within(item).getByRole('button', { name: 'Navigate' })
     fireEvent.click(navigate)
     const chooser = screen.getByRole('dialog', { name: 'Choose a navigation app' })

@@ -5,6 +5,7 @@ import { Dialog } from 'radix-ui'
 import { ArrowLeft, Check, Keyboard, MapPin, RefreshCw, Search, X } from 'lucide-react'
 import { CategoryBadge } from '@/shared/ui/design-primitives'
 import { categoryBadges, categoryLabels, publicImageUrl } from '@/features/places/model'
+import { AdminPhoto } from './AdminPhoto'
 import { ApiError } from '@/shared/api/ApiError'
 import { readAccountPlace } from '@/shared/api/privatePlaces'
 import type { MarkerText } from '@/shared/api/markerWrites'
@@ -1091,9 +1092,10 @@ export function ReviewQueue() {
                                             }
                                         >
                                             {image ? (
-                                                <img
+                                                <AdminPhoto
                                                     className="h-11 w-11 shrink-0 rounded-lg border border-[var(--sa-border)] object-cover"
                                                     src={image}
+                                                    variant="thumb"
                                                     alt=""
                                                     loading="lazy"
                                                 />

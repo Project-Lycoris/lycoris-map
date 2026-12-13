@@ -8,6 +8,7 @@ import type { Marker } from '@/shared/api/markers'
 import { FacilityTags } from '@/features/places/FacilityTags'
 import { VenueTag } from '@/features/places/VenueTag'
 import { categoryLabels, openingHours, publicImageUrl } from '@/features/places/model'
+import { AdminPhoto } from './AdminPhoto'
 import { cn } from '@/shared/lib/cn'
 import {
     Alert,
@@ -408,9 +409,10 @@ function NewPlaceDetail({ item }: { item: Extract<ReviewItem, { kind: 'marker' }
                     rel="noreferrer"
                     className="block w-fit overflow-hidden rounded-lg border border-[var(--sa-border)]"
                 >
-                    <img
+                    <AdminPhoto
                         className="max-h-72 max-w-full object-contain"
                         src={image}
+                        variant="detail"
                         alt={ui.message('Photo')}
                     />
                 </a>
@@ -576,9 +578,10 @@ function ImageDetail({ item }: { item: Extract<ReviewItem, { kind: 'image' }> })
                     rel="noreferrer"
                     className="block w-fit overflow-hidden rounded-lg border border-[var(--sa-border)]"
                 >
-                    <img
+                    <AdminPhoto
                         className="max-h-80 max-w-full object-contain"
                         src={image}
+                        variant="detail"
                         alt={ui.message('Photo')}
                     />
                 </a>
@@ -620,10 +623,12 @@ function ImageDetail({ item }: { item: Extract<ReviewItem, { kind: 'image' }> })
                                         rel="noreferrer"
                                         className="block overflow-hidden rounded-lg border border-[var(--sa-border)]"
                                     >
-                                        <img
+                                        <AdminPhoto
                                             className="aspect-square w-full object-cover"
                                             src={src}
+                                            variant="thumb"
                                             alt={ui.message('Photo')}
+                                            loading="lazy"
                                         />
                                     </a>
                                 </li>

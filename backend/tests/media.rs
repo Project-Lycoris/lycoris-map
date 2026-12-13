@@ -717,3 +717,158 @@ async fn replaced_source_changes_rendition_identity_and_missing_source_is_not_re
     std::fs::remove_file(saved_path(dir.path(), &saved)).unwrap();
     assert!(store.open("markers", &saved.filename).await.is_err());
 }
+
+#[tokio::test]
+async fn disk_index_recovers_pruned_renditions_and_remove_file_cleans_meta_after_restart() {
+    use lycoris_backend::media::ImageVariant;
+
+    let dir = TempDir::new().unwrap();
+    let store1 = store(dir.path());
+    let saved = store1
+        .save(MediaDirectory::Markers, "cleanup", rgb_jpeg(800, 600))
+        .await
+        .unwrap();
+
+    let mut rendition_paths = Vec::new();
+    for variant in [
+        ImageVariant::Original,
+        ImageVariant::Thumb,
+        ImageVariant::Detail,
+    ] {
+        let prepared = store1
+            .prepare(
+                store1.open("markers", &saved.filename).await.unwrap(),
+                "markers",
+                &saved.filename,
+                variant,
+            )
+            .await
+            .unwrap();
+        if variant != ImageVariant::Original {
+            rendition_paths.push(dir.path().join(".renditions-v1").join(prepared.digest));
+        }
+    }
+    drop(store1);
+
+    let renditions_dir = dir.path().join(".renditions-v1");
+    let before = list_files(&renditions_dir);
+    assert!(
+        before.iter().filter(|name| name.ends_with(".meta")).count() == 3,
+        "应落盘 original/thumb/detail 三个索引文件，实际: {before:?}"
+    );
+    assert!(rendition_paths.iter().all(|path| path.is_file()));
+
+    // Simulate operator pruning a rendition blob while leaving its `.meta` index behind.
+    std::fs::remove_file(&rendition_paths[0]).unwrap();
+    let store2 = store(dir.path());
+    let regenerated = store2
+        .prepare(
+            store2.open("markers", &saved.filename).await.unwrap(),
+            "markers",
+            &saved.filename,
+            ImageVariant::Thumb,
+        )
+        .await
+        .expect("磁盘缩略图被清理后应能自动失效旧索引并重建");
+    assert!(
+        dir.path()
+            .join(".renditions-v1")
+            .join(&regenerated.digest)
+            .is_file()
+    );
+    drop(store2);
+
+    // Cold-process deletion must remove the source, all rendition blobs, AND all `.meta` indexes.
+    let store3 = store(dir.path());
+    store3
+        .remove_file(MediaDirectory::Markers, &saved.filename)
+        .await
+        .unwrap();
+    assert!(!saved_path(dir.path(), &saved).exists());
+    let remaining = list_files(&renditions_dir);
+    assert!(
+        remaining.is_empty(),
+        "删除原图后 .renditions-v1 中的缩略图与 .meta 索引应全部清除，残留: {remaining:?}"
+    );
+}
+
+#[tokio::test]
+async fn cold_delete_removes_all_historical_generation_renditions_and_indexes() {
+    use lycoris_backend::media::ImageVariant;
+
+    let dir = TempDir::new().unwrap();
+    let store1 = store(dir.path());
+    let saved = store1
+        .save(MediaDirectory::Markers, "multigen", rgb_jpeg(900, 600))
+        .await
+        .unwrap();
+
+    // Generation A: warm original, thumb, and detail.
+    let mut gen_a_digests = Vec::new();
+    for variant in [
+        ImageVariant::Original,
+        ImageVariant::Thumb,
+        ImageVariant::Detail,
+    ] {
+        let prepared = store1
+            .prepare(
+                store1.open("markers", &saved.filename).await.unwrap(),
+                "markers",
+                &saved.filename,
+                variant,
+            )
+            .await
+            .unwrap();
+        if variant != ImageVariant::Original {
+            gen_a_digests.push(prepared.digest);
+        }
+    }
+
+    // Overwrite the same filename with distinct content (Generation B) and warm all 3 variants.
+    std::fs::write(saved_path(dir.path(), &saved), rgb_jpeg(1100, 700)).unwrap();
+    let mut gen_b_digests = Vec::new();
+    for variant in [
+        ImageVariant::Original,
+        ImageVariant::Thumb,
+        ImageVariant::Detail,
+    ] {
+        let prepared = store1
+            .prepare(
+                store1.open("markers", &saved.filename).await.unwrap(),
+                "markers",
+                &saved.filename,
+                variant,
+            )
+            .await
+            .unwrap();
+        if variant != ImageVariant::Original {
+            gen_b_digests.push(prepared.digest);
+        }
+    }
+    assert_ne!(gen_a_digests, gen_b_digests);
+    drop(store1);
+
+    let renditions_dir = dir.path().join(".renditions-v1");
+    let before = list_files(&renditions_dir);
+    assert_eq!(
+        before.iter().filter(|name| name.ends_with(".meta")).count(),
+        6,
+        "两代源图应各落盘 3 个 .meta 索引，实际: {before:?}"
+    );
+    for digest in gen_a_digests.iter().chain(gen_b_digests.iter()) {
+        assert!(renditions_dir.join(digest).is_file());
+    }
+
+    // Cold process deletes the source: BOTH generation A and generation B blobs & indexes must be removed.
+    let store2 = store(dir.path());
+    store2
+        .remove_file(MediaDirectory::Markers, &saved.filename)
+        .await
+        .unwrap();
+    assert!(!saved_path(dir.path(), &saved).exists());
+    let remaining = list_files(&renditions_dir);
+    assert!(
+        remaining.is_empty(),
+        "冷启动删除替换过的源图后，历代缩略图与 .meta 索引必须全部清除，残留: {remaining:?}"
+    );
+}
