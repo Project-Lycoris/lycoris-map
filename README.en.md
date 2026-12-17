@@ -12,11 +12,14 @@
 
 **Across mountains and seas, together — a community-built accessibility map.**
 
-English | [简体中文](README.md) &nbsp;&nbsp; [**Open the map → lycoris-map.com**](https://lycoris-map.com)
+English | [简体中文](README.md) &nbsp;&nbsp; [**Open the map → lycoris-map.com**](https://lycoris-map.com) &nbsp;&nbsp; [**Download on the App Store →**](https://apps.apple.com/app/id6813043934)
 
 <p>
   <a href="https://lycoris-map.com">
     <img src="https://img.shields.io/badge/Web-lycoris--map.com-6A2FCB?style=for-the-badge" alt="Open live web app at lycoris-map.com" />
+  </a>
+  <a href="https://apps.apple.com/app/id6813043934">
+    <img src="https://img.shields.io/badge/App%20Store-Download-1D1D1F?style=for-the-badge&logo=apple&logoColor=white" alt="Download Lycoris Maps on the App Store" />
   </a>
   <img src="https://img.shields.io/badge/Accessibility-WCAG%202.2%20AA-2E6F40?style=for-the-badge" alt="WCAG 2.2 AA accessibility target" />
   <img src="https://img.shields.io/badge/Platforms-Web%20%2F%20iOS%2018%2B%20%2F%20Android%208%2B-6B4E71?style=for-the-badge" alt="Supports Web, iOS 18+, and Android 8+" />
@@ -78,8 +81,8 @@ For wheelchair users, people with reduced mobility, caregivers traveling with in
 | Component | Status | Stack | Guide |
 | :--- | :--- | :--- | :--- |
 | **Web** | Live | React / TypeScript / Vite / TanStack Query / Cloudflare Pages Worker | [frontend/README.md](frontend/README.md) |
-| **iOS** | TestFlight | Swift 6 / SwiftUI / MapKit / Universal Links (iOS 18+) | [apps/ios/README.md](apps/ios/README.md) |
-| **Android** | APK Releases | Kotlin / Jetpack Compose / Room / WorkManager (Android 8.0+) | [apps/android/README.md](apps/android/README.md) |
+| **iOS** | [Live on App Store](https://apps.apple.com/app/id6813043934) | Swift 6 / SwiftUI / MapKit / Universal Links (iOS 18+) | [apps/ios/README.md](apps/ios/README.md) |
+| **Android** | [APK Releases](https://github.com/Project-Lycoris/lycoris-map/releases/latest) | Kotlin / Jetpack Compose / Room / WorkManager (Android 8.0+) | [apps/android/README.md](apps/android/README.md) |
 | **Backend** | Live | Rust / Axum / SQLx / PostgreSQL / PostGIS / Redis / Cloudflare R2 | [backend/README.md](backend/README.md) |
 
 ```mermaid
@@ -116,7 +119,7 @@ pnpm dev
 
 You don't need to write code to help make outings easier for everyone:
 
-- **📍 Map your neighborhood**: Add or update accessible toilets, nursing rooms, and friendly clinics directly on [lycoris-map.com](https://lycoris-map.com) with clear photos and opening hours.
+- **📍 Map your neighborhood**: Add or update accessible toilets, nursing rooms, and friendly clinics directly on [lycoris-map.com](https://lycoris-map.com) or the [iOS app on the App Store](https://apps.apple.com/app/id6813043934) with clear photos and opening hours.
 - **♿ Report accessibility barriers**: If something gets in the way of screen readers, keyboard control, high contrast, or large text, please [open an issue](https://github.com/Project-Lycoris/lycoris-map/issues)—accessibility regressions are top priority.
 - **🛠️ Code, design, and localization**: Pull requests across Web, iOS, Android, Rust backend, UI/UX, and translations are warmly welcome.
 

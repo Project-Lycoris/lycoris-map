@@ -2,6 +2,8 @@
 
 Native SwiftUI and MapKit app for iPhone and iPad. The deployment target is iOS 18 (with Liquid Glass on iOS 26+ and system material fallbacks on iOS 18–25); Swift 6 mode and complete concurrency checking are enabled. There are no external package dependencies.
 
+Available on the [App Store](https://apps.apple.com/app/id6813043934) ([China mainland](https://apps.apple.com/cn/app/id6813043934)).
+
 ## Build and run
 
 Open `Lycoris.xcodeproj` in Xcode and select the Lycoris scheme. Use a simulator or configure your signing team for a physical device. From `apps/ios/`:
@@ -40,7 +42,7 @@ The map stays alive while panels change. API/storage coordinates remain WGS84; p
 
 ## Distribution
 
-For TestFlight, configure the `com.lycoris.maps` app record and signing team, select a device build, then use **Product → Archive** and Organizer to validate and distribute it. Increment the build number for each upload. Simulator builds and successful unit tests are not distribution artifacts.
+For TestFlight and App Store releases, configure the `com.lycoris.maps` app record and signing team, select a device build, then use **Product → Archive** and Organizer to validate and distribute it. Increment the build number for each upload. Simulator builds and successful unit tests are not distribution artifacts.
 
 Before shipping, check iPhone/iPad layouts, VoiceOver, larger text, Reduce Motion/Transparency, permissions, navigation return, account flows, and interrupted uploads on devices. Review the privacy manifest and store disclosures against the shipping behavior.
 

@@ -12,11 +12,14 @@
 
 **一起跨越山与海，社区共建的无障碍设施地图**
 
-简体中文 | [English](README.en.md) &nbsp;&nbsp; [**立即打开地图 → lycoris-map.cn**](https://lycoris-map.cn)
+简体中文 | [English](README.en.md) &nbsp;&nbsp; [**立即打开地图 → lycoris-map.cn**](https://lycoris-map.cn) &nbsp;&nbsp; [**App Store 下载 →**](https://apps.apple.com/cn/app/id6813043934)
 
 <p>
   <a href="https://lycoris-map.cn">
     <img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E8%AE%BF%E9%97%AE-lycoris--map.cn-6A2FCB?style=for-the-badge" alt="在线访问 lycoris-map.cn" />
+  </a>
+  <a href="https://apps.apple.com/cn/app/id6813043934">
+    <img src="https://img.shields.io/badge/App%20Store-%E7%AB%8B%E5%8D%B3%E4%B8%8B%E8%BD%BD-1D1D1F?style=for-the-badge&logo=apple&logoColor=white" alt="在 App Store 下载夏水仙（iOS）" />
   </a>
   <img src="https://img.shields.io/badge/%E6%97%A0%E9%9A%9C%E7%A2%8D%E6%A0%87%E5%87%86-WCAG%202.2%20AA-2E6F40?style=for-the-badge" alt="遵循 WCAG 2.2 AA 无障碍标准" />
   <img src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81%E5%B9%B3%E5%8F%B0-%E7%BD%91%E9%A1%B5%E7%89%88%20%2F%20iOS%2018%2B%20%2F%20Android%208%2B-6B4E71?style=for-the-badge" alt="支持网页版、iOS 18+ 与 Android 8+" />
@@ -78,8 +81,8 @@
 | 模块 | 状态 | 技术栈 | 文档 |
 | :--- | :--- | :--- | :--- |
 | **网页端** | 已上线 | React / TypeScript / Vite / TanStack Query / Cloudflare Pages Worker | [frontend/README.md](frontend/README.md) |
-| **iOS** | TestFlight 测试中 | Swift 6 / SwiftUI / MapKit / Universal Links（iOS 18+） | [apps/ios/README.md](apps/ios/README.md) |
-| **Android** | 已发布 APK | Kotlin / Jetpack Compose / Room / WorkManager（Android 8.0+） | [apps/android/README.md](apps/android/README.md) |
+| **iOS** | [App Store 已上线](https://apps.apple.com/cn/app/id6813043934) | Swift 6 / SwiftUI / MapKit / Universal Links（iOS 18+） | [apps/ios/README.md](apps/ios/README.md) |
+| **Android** | [已发布 APK](https://github.com/Project-Lycoris/lycoris-map/releases/latest) | Kotlin / Jetpack Compose / Room / WorkManager（Android 8.0+） | [apps/android/README.md](apps/android/README.md) |
 | **后端服务** | 已上线 | Rust / Axum / SQLx / PostgreSQL / PostGIS / Redis / Cloudflare R2 | [backend/README.md](backend/README.md) |
 
 ```mermaid
@@ -116,7 +119,7 @@ pnpm dev
 
 无论你会不会写代码，都欢迎一起把这张地图做得更可靠：
 
-- **📍 补充身边的设施**：直接在 [lycoris-map.cn](https://lycoris-map.cn) 标注你身边的无障碍卫生间、母婴室与友好医疗机构，上传清晰的入口或内部照片并完善开放时间。
+- **📍 补充身边的设施**：直接在 [lycoris-map.cn](https://lycoris-map.cn) 或 [iOS 客户端（App Store）](https://apps.apple.com/cn/app/id6813043934) 标注你身边的无障碍卫生间、母婴室与友好医疗机构，上传清晰的入口或内部照片并完善开放时间。
 - **♿ 反馈无障碍障碍**：如果你在使用屏幕阅读器、高对比度、大字号或键盘操作时遇到任何不便，请直接 [提交 Issue](https://github.com/Project-Lycoris/lycoris-map/issues)，无障碍缺陷享有最高修复优先级。
 - **🛠️ 代码、设计与翻译**：欢迎浏览 Issue 或提交 Pull Request，参与网页端、iOS、Android、Rust 后端改进与多语言校对。
 
