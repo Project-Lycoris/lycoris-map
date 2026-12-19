@@ -67,7 +67,9 @@ class ContributionWorker(
         return try {
             when (engine.resume(id)) {
                 ContributionRunResult.DONE, ContributionRunResult.PAUSED -> Result.success()
-                ContributionRunResult.RETRY -> if (runAttemptCount < ContributionEngine.MAX_RETRIES) Result.retry() else Result.failure()
+                // The engine persists a bounded budget per creation/photo. WorkManager's
+                // runAttemptCount spans all of them and may already exceed that budget.
+                ContributionRunResult.RETRY -> Result.retry()
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { Result.failure() } // A corrupt/unwritable database must not provoke a blind mutation retry.

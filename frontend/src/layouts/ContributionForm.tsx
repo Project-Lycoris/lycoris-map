@@ -25,6 +25,7 @@ export type ContributionFormProps = {
     onPhotos?: ((files: File[]) => void) | undefined
     onRemovePhoto?: ((index: number) => void) | undefined
     onView?: (() => void) | undefined
+    onCopyDraft?: (() => void) | undefined
     onOpenDrafts?: (() => void) | undefined
 }
 
@@ -68,6 +69,7 @@ export function ContributionForm({
     onPhotos,
     onRemovePhoto,
     onView,
+    onCopyDraft,
     onOpenDrafts,
 }: ContributionFormProps) {
     const ui = useUi()
@@ -96,6 +98,8 @@ export function ContributionForm({
     }, [state?.error, state?.phase])
     const locked = !!state && state.phase !== 'draft'
     const busy = !!state && contributionBusy(state.phase)
+    const conflict = state?.phase === 'conflict'
+    const copy = conflict && !state?.base && !state?.saved
     const unconfirmed = state?.phase === 'save-uncertain' && !!state.base
     const is24h =
         draft.openingHour === '00' &&
@@ -105,16 +109,19 @@ export function ContributionForm({
     const hasHours = Boolean(
         draft.openingHour || draft.openingMinute || draft.closingHour || draft.closingMinute,
     )
-    const action =
-        state?.phase === 'complete'
-            ? 'View place'
-            : busy
-              ? 'Saving…'
-              : state?.saved
-                ? 'Retry photo'
-                : state?.phase === 'save-uncertain'
-                  ? 'Retry'
-                  : 'Submit'
+    const action = conflict
+        ? copy
+            ? 'Save as new draft'
+            : 'Drafts'
+        : state?.phase === 'complete'
+          ? 'View place'
+          : busy
+            ? 'Saving…'
+            : state?.saved
+              ? 'Retry photo'
+              : state?.phase === 'save-uncertain'
+                ? 'Retry'
+                : 'Submit'
     const update = <K extends keyof ContributionDraft>(key: K, value: ContributionDraft[K]) =>
         onChange({ ...draft, [key]: value })
     const categories = [
@@ -132,7 +139,10 @@ export function ContributionForm({
             onSubmit={(event) => {
                 event.preventDefault()
                 if (busy || unconfirmed) return
-                if (state?.phase === 'complete') onView?.()
+                if (conflict) {
+                    if (copy) onCopyDraft?.()
+                    else onOpenDrafts?.()
+                } else if (state?.phase === 'complete') onView?.()
                 else onSubmit?.()
             }}
         >

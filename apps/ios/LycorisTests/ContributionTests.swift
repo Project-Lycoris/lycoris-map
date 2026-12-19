@@ -4,6 +4,77 @@ import Testing
 @testable import Lycoris
 
 @MainActor struct ContributionTests {
+  @Test func purgeMayNotEraseAnotherOwnersUnreadableDraft() throws {
+    let io = FileManager.default
+    let root = io.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let journal = ContributionJournal(directory: root)
+    defer { try? io.removeItem(at: root) }
+    let origin = "https://example.test"
+    let point = try #require(GeoPoint(latitude: 31, longitude: 120))
+    let a = ContributionDraft(owner: "A", origin: origin, point: point, language: "zh")
+    var b = ContributionDraft(owner: "B", origin: origin, point: point, language: "zh")
+    b.fields.title = "not submitted"
+    let photo = UUID()
+    let bytes = try journal.savePhoto(Data(repeating: 1, count: 128), id: photo)
+    b.photoID = photo
+    b.photoHash = bytes.hash
+    b.photoSize = bytes.size
+    try journal.save(a)
+    try journal.save(b)
+    let url = root.appendingPathComponent("draft-\(b.id.uuidString).json")
+    let file = journal.photoURL(photo)
+    #expect(try journal.list(owner: "B", origin: origin).count == 1)
+    try io.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+    try #require((try? Data(contentsOf: url)) == nil)
+    journal.purgeOwner(owner: "A", origin: origin)
+    #expect(io.fileExists(atPath: url.path))
+    #expect(io.fileExists(atPath: file.path))
+    try io.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    #expect(try journal.list(owner: "A", origin: origin).isEmpty)
+    let restored = try #require(try journal.list(owner: "B", origin: origin).first)
+    #expect(try journal.photo(restored) == Data(repeating: 1, count: 128))
+  }
+
+  @Test func purgeRetainsPhotosUntilTheirCheckpointCanBeDeleted() throws {
+    let io = FileManager.default
+    let root = io.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? io.removeItem(at: root) }
+    let journal = ContributionJournal(directory: root)
+    let photo = UUID()
+    _ = try journal.savePhoto(Data([1]), id: photo)
+    let url = root.appendingPathComponent("draft.json")
+    try Data(#"{"owner":"A","origin":"current","photoID":"\#(photo.uuidString)"}"#.utf8)
+      .write(to: url)
+    try io.setAttributes([.immutable: true], ofItemAtPath: url.path)
+    defer { try? io.setAttributes([.immutable: false], ofItemAtPath: url.path) }
+    journal.purgeOwner(owner: "A", origin: "current")
+    #expect(io.fileExists(atPath: url.path))
+    #expect(io.fileExists(atPath: journal.photoURL(photo).path))
+    try io.setAttributes([.immutable: false], ofItemAtPath: url.path)
+    journal.purgeOwner(owner: "A", origin: "current")
+    #expect(!io.fileExists(atPath: url.path))
+    #expect(!io.fileExists(atPath: journal.photoURL(photo).path))
+  }
+
+  @Test func purgeRequiresKnownOwnerAndOriginBeforeDeletingRecoveryFiles() throws {
+    let io = FileManager.default
+    let root = io.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? io.removeItem(at: root) }
+    let journal = ContributionJournal(directory: root)
+    let photo = UUID()
+    _ = try journal.savePhoto(Data([1]), id: photo)
+    let urls = ["draft.json", "unreadable-a.json", "draft-other.json"].map {
+      root.appendingPathComponent($0)
+    }
+    try Data("broken".utf8).write(to: urls[0])
+    try Data(#"{"owner":"A"}"#.utf8).write(to: urls[1])
+    try Data(#"{"owner":"A","origin":"other","photoID":"\#(photo.uuidString)"}"#.utf8)
+      .write(to: urls[2])
+    journal.purgeOwner(owner: "A", origin: "current")
+    for url in urls { #expect(io.fileExists(atPath: url.path)) }
+    #expect(io.fileExists(atPath: journal.photoURL(photo).path))
+  }
+
   @Test func englishClientAndRestoredEnglishDraftSubmitChineseContent() throws {
     var draft = ContributionDraft(
       owner: "synthetic", origin: "https://example.test",

@@ -104,7 +104,7 @@ it('submits the phone map click coordinates and preserves them in the save recei
     const write = vi
         .spyOn(writes, 'createMarker')
         .mockImplementation(async (payload) =>
-            syntheticPlace({ ...payload, reviewStatus: 'PENDING' }),
+            syntheticPlace({ ...payload, userPublicId: 'A', reviewStatus: 'PENDING' }),
         )
     view.phone()
     fireEvent.click(screen.getByRole('button', { name: 'Contribute' }))
@@ -158,7 +158,13 @@ it('reopens the same submitting form from Contribute, without creating another r
     expect(screen.getByRole('textbox', { name: 'Title' })).toHaveValue('Synthetic')
     expect(screen.getByRole('button', { name: 'Saving…' })).toBeDisabled()
     await act(async () => {
-        finish(syntheticPlace({ reviewStatus: 'PENDING' }))
+        finish(
+            syntheticPlace({
+                ...write.mock.calls[0]![0],
+                userPublicId: 'A',
+                reviewStatus: 'PENDING',
+            }),
+        )
     })
     expect(await screen.findByRole('button', { name: 'View place' })).toHaveFocus()
     expect(write).toHaveBeenCalledTimes(1)

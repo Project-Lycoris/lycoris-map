@@ -177,6 +177,11 @@ export const uiMessages = {
     'Continue editing': '继续编辑',
     'Delete draft': '删除草稿',
     'Saved on this device.': '草稿保存在本机。',
+    'Save as new draft': '另存为新草稿',
+    'This draft changed or was removed in another window. Check your drafts before continuing.':
+        '另一窗口已更改或移除这份草稿，请先检查草稿列表。',
+    'This receipt does not match your submission. Check your places before starting a new draft.':
+        '返回的点位与本次投稿不符，已停止上传。请先核对自己的点位，再决定是否另存草稿。',
     'Could not save the draft on this device.': '本机草稿保存失败，请检查可用存储空间。',
     'Loading places…': '正在加载点位…',
     'No places found.': '未找到点位。',
@@ -385,8 +390,8 @@ export const uiMessages = {
         '社区内容保留：您已公开、审核通过且仍在生效的社区点位将保留在地图上，并彻底匿名化，不再关联您的账号。',
     'Enter your current password to continue.': '请输入当前密码以继续。',
     'Your account has been permanently deleted.': '您的账号已永久注销。',
-    'Your account deletion was confirmed after reconnecting, and local data has been cleared.':
-        '重新连接后已确认账号注销完成，本地数据已清理。',
+    'Account deletion could not be confirmed. Your drafts have been kept.':
+        '无法确认账号是否已注销，本机草稿已保留。',
     'Current password is incorrect. Please try again.': '当前密码错误，请重试。',
     'Admin accounts cannot be self-deleted.': '管理员账号无法自主注销。',
     'Admin accounts cannot be self-deleted. Contact another administrator if changes are needed.':

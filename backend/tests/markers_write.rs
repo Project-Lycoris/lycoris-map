@@ -362,11 +362,23 @@ async fn concurrent_create_with_same_client_request_id_returns_same_marker() {
     .await;
     assert_eq!(stored, 1, "同 key 只应有一行");
 
+    req.client_request_id = Some("race-key".to_string());
+    let mut moved = req.clone();
+    moved.lng = Some(116.0);
+    let pair = tokio::join!(
+        write.create_marker(&actor, "zh", req),
+        write.create_marker(&actor, "zh", moved),
+    );
+    assert!(matches!(
+        pair,
+        (Ok(_), Err(WriteError::Conflict(_))) | (Err(WriteError::Conflict(_)), Ok(_))
+    ));
+
     pool.close().await;
 }
 
 #[tokio::test]
-async fn create_replay_with_existing_key_ignores_changed_payload() {
+async fn create_replay_requires_original_normalized_content() {
     let (_temp, pool) = TempDatabase::create_migrated().await;
     let redis = connect_redis().await;
     let write = write_service(pool.clone(), redis, &unique_cache_namespace());
@@ -379,17 +391,35 @@ async fn create_replay_with_existing_key_ignores_changed_payload() {
         .await
         .unwrap();
 
-    // 同一 key 携带非法 category、单边开放时间与不同标题：仍直接返回原点位。
-    let mut changed = valid_create();
-    changed.client_request_id = Some("replay-key".to_string());
-    changed.category = Some("unknown".to_string());
-    changed.open_time_start = Some("08:00".to_string());
-    changed.title = Some("完全不同的标题".to_string());
-    let replay = write.create_marker(&actor, "zh", changed).await.unwrap();
-    assert_eq!(replay.id, original.id, "已有 key 必须返回同一 ID");
-    assert_eq!(replay.title, original.title, "重放不得修改原点位标题");
-    assert_eq!(replay.category, original.category);
-    assert_eq!(replay.version, original.version);
+    let mut equivalent = req.clone();
+    equivalent.client_request_id = Some(" replay-key ".into());
+    equivalent.is_public = Some(true);
+    equivalent.categories = Some(vec!["accessible_toilet".into()]);
+    equivalent.open_time_start = Some(String::new());
+    assert_eq!(
+        write
+            .create_marker(&actor, "en", equivalent)
+            .await
+            .unwrap()
+            .id,
+        original.id
+    );
+
+    for changed in [
+        MarkerCreateRequest {
+            lat: Some(39.0),
+            ..req.clone()
+        },
+        MarkerCreateRequest {
+            title: Some("另一个地点".into()),
+            ..req.clone()
+        },
+    ] {
+        assert!(matches!(
+            write.create_marker(&actor, "zh", changed).await,
+            Err(WriteError::Conflict(_))
+        ));
+    }
 
     // 重放仍先做最小必填字段检查：缺 title → 400，且不改变原点位。
     let mut missing = valid_create();
@@ -415,6 +445,33 @@ async fn create_replay_with_existing_key_ignores_changed_payload() {
             .await
             .unwrap();
     assert_eq!(title, original.title);
+
+    // A moderator can revise a place without invalidating the original creation receipt.
+    sqlx::query("UPDATE map_markers SET title = '审核修订' WHERE id = $1")
+        .bind(original.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let replay = write
+        .create_marker(&actor, "zh", req.clone())
+        .await
+        .unwrap();
+    assert_eq!(replay.id, original.id);
+    assert_eq!(replay.title, "审核修订");
+
+    // Legacy rows cannot be backfilled from a mutable marker. Fail closed on disagreement.
+    sqlx::query("UPDATE map_markers SET creation_fingerprint = NULL WHERE id = $1")
+        .bind(original.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        write.create_marker(&actor, "zh", req.clone()).await,
+        Err(WriteError::Conflict(_))
+    ));
+    req.title = Some(replay.title);
+    let legacy = write.create_marker(&actor, "zh", req).await.unwrap();
+    assert_eq!(legacy.id, original.id);
 
     pool.close().await;
 }

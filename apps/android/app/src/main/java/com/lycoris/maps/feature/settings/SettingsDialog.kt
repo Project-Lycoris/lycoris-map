@@ -163,15 +163,16 @@ private const val REPOSITORY_URL = "https://github.com/Project-Lycoris/lycoris-m
 @Composable
 private fun AboutDialog(language: Language, onDismiss: () -> Unit) {
     val uriHandler = LocalUriHandler.current
-    var linkFailed by remember { mutableStateOf(false) }
-    val openRepository = {
-        linkFailed = false
+    val site = if (language == Language.ZH) "https://lycoris-map.cn" else "https://lycoris-map.com"
+    var failedUrl by remember { mutableStateOf<String?>(null) }
+    fun openLink(url: String) {
+        failedUrl = null
         try {
-            uriHandler.openUri(REPOSITORY_URL)
+            uriHandler.openUri(url)
         } catch (_: IllegalArgumentException) {
-            linkFailed = true
+            failedUrl = url
         } catch (_: SecurityException) {
-            linkFailed = true
+            failedUrl = url
         }
     }
     AlertDialog(
@@ -187,7 +188,7 @@ private fun AboutDialog(language: Language, onDismiss: () -> Unit) {
                     painterResource(R.drawable.lycoris_mark), contentDescription = null,
                     modifier = Modifier.size(72.dp).clip(RoundedCornerShape(18.dp)),
                 )
-                Text("Lycoris Maps", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+                Text(lycorisString(R.string.about_name, language), style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
                 Text(
                     lycorisString(R.string.about_version, language, BuildConfig.VERSION_NAME),
                     style = MaterialTheme.typography.bodySmall,
@@ -201,20 +202,37 @@ private fun AboutDialog(language: Language, onDismiss: () -> Unit) {
                     textAlign = TextAlign.Center,
                 )
                 Text(lycorisString(R.string.about_description, language), textAlign = TextAlign.Center)
-                Button(onClick = openRepository, modifier = Modifier.fillMaxWidth().padding(top = 11.dp)) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    TextButton(onClick = { openLink("$site/privacy/") }) {
+                        Text(lycorisString(R.string.about_privacy, language))
+                    }
+                    TextButton(onClick = { openLink("$site/support/") }) {
+                        Text(lycorisString(R.string.about_support, language))
+                    }
+                    TextButton(onClick = { openLink("$site/community/") }) {
+                        Text(lycorisString(R.string.about_community, language))
+                    }
+                    TextButton(onClick = { openLink("https://beian.miit.gov.cn/") }) {
+                        Text(lycorisString(R.string.about_filing, language))
+                    }
+                }
+                Button(onClick = { openLink(REPOSITORY_URL) }, modifier = Modifier.fillMaxWidth().padding(top = 11.dp)) {
                     Text(lycorisString(R.string.about_github, language), textAlign = TextAlign.Center)
-                }
-                TextButton(onClick = openRepository) {
-                    Text("github.com/Project-Lycoris/lycoris-map", style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
-                }
-                if (linkFailed) {
-                    Text(lycorisString(R.string.about_link_failed, language), color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center)
                 }
                 Text(
                     lycorisString(R.string.about_thanks, language),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
+                )
+            }
+        },
+        title = failedUrl?.let { url ->
+            {
+                Text(
+                    lycorisString(R.string.about_link_failed, language, url),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
                 )
             }
         },

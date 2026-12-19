@@ -5,7 +5,7 @@ import { ApiError } from '@/shared/api/ApiError'
 import { combineSignals } from '@/shared/api/combineSignals'
 import { privateKeys, publicKeys, type PrivateScope } from '@/shared/query/keys'
 import { BrowserDraftJournal } from '@/features/contributions/DraftJournal'
-import { clearPendingAccountDeletion, markPendingAccountDeletion } from './pendingDeletion'
+import { clearPendingAccountDeletion, markConfirmedDeletionForCleanup } from './pendingDeletion'
 
 export type SessionSnapshot = {
     user: User | null
@@ -18,7 +18,6 @@ export type SessionSnapshot = {
     expired?: boolean
 }
 
-export type DeleteAccountResult = 'deleted' | 'confirmed_after_disconnect'
 export const sessionEventKey = 'lycoris.session.changed'
 const aborted = () => new DOMException('The account session changed', 'AbortError')
 let localQueue: Promise<unknown> = Promise.resolve()
@@ -331,7 +330,7 @@ export class SessionStore {
     deleteAccount = async (
         input: api.DeleteAccountInput,
         cleanupOwner?: (publicId: string) => Promise<void>,
-    ): Promise<DeleteAccountResult> => {
+    ): Promise<void> => {
         if (this.snapshot.busy) throw new Error('Please wait for the current account request.')
         const ownerPublicId = this.snapshot.scope?.publicId
         const runCleanup = async () => {
@@ -344,28 +343,31 @@ export class SessionStore {
             clearPendingAccountDeletion(ownerPublicId)
         }
         this.publish({ busyAction: 'delete' })
-        if (ownerPublicId) {
-            markPendingAccountDeletion(ownerPublicId)
-        }
         try {
-            await this.transition(() => api.deleteAccount(input), true, false)
+            await this.transition(
+                async () => {
+                    try {
+                        await api.deleteAccount(input)
+                    } catch (error) {
+                        // Session expiry after a lost response cannot prove deletion.
+                        if (
+                            !(error instanceof ApiError) ||
+                            error.status === 0 ||
+                            error.status === 408 ||
+                            error.status >= 500
+                        )
+                            throw new Error(
+                                'Account deletion could not be confirmed. Your drafts have been kept.',
+                            )
+                        throw error
+                    }
+                    if (ownerPublicId) markConfirmedDeletionForCleanup(ownerPublicId)
+                },
+                true,
+                false,
+            )
             await runCleanup().catch(() => undefined)
             await this.client.invalidateQueries({ queryKey: publicKeys.markers() })
-            return 'deleted'
-        } catch (error) {
-            const uncertain =
-                !(error instanceof ApiError) || error.status === 0 || error.status >= 500
-            if (uncertain && this.snapshot.status === 'anonymous') {
-                // Reconciling /api/me returned 401 after a dropped response: the server committed deletion.
-                await runCleanup().catch(() => undefined)
-                await this.client.invalidateQueries({ queryKey: publicKeys.markers() })
-                return 'confirmed_after_disconnect'
-            }
-            if (ownerPublicId && this.snapshot.status === 'authenticated') {
-                // The server account is still active (e.g. wrong password, rate limit, or request never ran).
-                clearPendingAccountDeletion(ownerPublicId)
-            }
-            throw error
         } finally {
             this.publish({ busyAction: null })
         }

@@ -13,6 +13,7 @@ vi.mock('@/shared/api/session', () => ({
     login: vi.fn(),
     register: vi.fn(),
     resetPassword: vi.fn(),
+    deleteAccount: vi.fn(),
     logout: vi.fn(),
     changePassword: vi.fn(),
 }))
@@ -303,3 +304,21 @@ it('marks session expired when /me returns 401 for an authenticated user, but no
     expect(store.getSnapshot().status).toBe('anonymous')
     expect(store.getSnapshot().expired).toBe(false)
 })
+
+it.each(['expired', 'switched'])(
+    'cannot confirm deletion when the preflight session is %s',
+    async (condition) => {
+        const store = new SessionStore(new QueryClient())
+        await store.refresh()
+        if (condition === 'expired')
+            vi.mocked(api.fetchMe).mockRejectedValueOnce(new ApiError(401, 'expired'))
+        else server = account('B')
+        const purge = vi.fn()
+        await expect(store.deleteAccount({ password: 'fixture' }, purge)).rejects.toThrow(
+            'Your session changed',
+        )
+        expect(api.deleteAccount).not.toHaveBeenCalled()
+        expect(purge).not.toHaveBeenCalled()
+        expect(localStorage.getItem('lycoris.pending_account_deletion')).toBeNull()
+    },
+)

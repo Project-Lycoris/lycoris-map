@@ -41,6 +41,7 @@ import com.lycoris.maps.core.media.PhotoFiles
 import com.lycoris.maps.core.media.PhotoImporter
 import com.lycoris.maps.core.media.PhotoPolicy
 import com.lycoris.maps.core.model.Marker
+import com.lycoris.maps.core.network.ApiFailure
 import com.lycoris.maps.core.network.CreateMarkerRequest
 import com.lycoris.maps.core.network.CreateUploadRequest
 import com.lycoris.maps.core.network.LycorisJson
@@ -61,6 +62,57 @@ class ContributionPersistenceTest {
     private fun fixture() = File(context.noBackupFilesDir, "contribution-instrumentation-${UUID.randomUUID()}").apply { mkdirs() }
     private fun open(directory: File) = Room.databaseBuilder(context, ContributionDatabase::class.java, File(directory, "drafts.db").absolutePath).build()
     private fun draft() = ContributionDraft(UUID.randomUUID().toString(), identity.publicId, identity.origin, 31.2, 121.5, ContributionFields(title = "Synthetic room fixture"))
+
+    @Test fun stageChangeMayNotSilentlyTerminateWork() = runBlocking {
+        val directory = fixture()
+        val database = open(directory)
+        try {
+            val files = PhotoFiles(File(directory, "photos").apply { mkdirs() })
+            val id = UUID.randomUUID().toString()
+            val photoFile = File(files.directory, "$id.jpg").apply { writeBytes(ByteArray(21) { it.toByte() }) }
+            val d = draft().copy(photo = EncodedPhoto(id, photoFile.name, 21, PhotoFiles.hash(photoFile), 320, 200))
+            val store = RoomDraftStore(database.drafts())
+            store.insert(d.copy(phase = DraftPhase.CREATING, frozenRequest = d.frozenBody()))
+            val success = SyntheticTransport(identity)
+            val transport = object : ContributionTransport by success {
+                var creates = 0
+                var uploads = 0
+                override suspend fun create(identity: SessionIdentity, frozenJson: String, language: String): Marker {
+                    if (++creates < ContributionEngine.MAX_RETRIES) throw ApiFailure.Network(false)
+                    return success.create(identity, frozenJson, language)
+                }
+                override suspend fun beginUpload(identity: SessionIdentity, markerId: Long, request: CreateUploadRequest): UploadReceipt {
+                    uploads++
+                    throw ApiFailure.Http(503)
+                }
+            }
+            val engine = ContributionEngine(store, DraftLocks(), transport, files)
+            fun worker(count: Int) = TestListenableWorkerBuilder<ContributionWorker>(context)
+                .setInputData(workDataOf(ContributionWorker.DRAFT_ID to d.id))
+                .setRunAttemptCount(count)
+                .setWorkerFactory(ContributionWorkerFactory { engine }).build()
+            val limit = ContributionEngine.MAX_RETRIES
+            // Five create failures, then successful creation and the first photo failure.
+            for (n in 0..limit) assertEquals("attempt $n", ListenableWorker.Result.retry(), worker(n).doWork())
+            val state = store.get(d.id)!!
+            assertEquals(DraftPhase.UPLOADING, state.phase)
+            assertEquals(2, state.attempts)
+            assertEquals(DraftProblem.NETWORK, state.problem)
+            assertFalse(state.paused)
+            assertEquals(0, state.uploadedPhotoCount)
+            assertTrue(photoFile.isFile)
+            for (n in limit + 1 until 2 * limit - 2) assertEquals(ListenableWorker.Result.retry(), worker(n).doWork())
+            assertEquals(ListenableWorker.Result.success(), worker(2 * limit - 2).doWork())
+            val stopped = store.get(d.id)!!
+            assertTrue(stopped.paused)
+            assertEquals(DraftProblem.RETRY_LIMIT, stopped.problem)
+            assertEquals(limit, stopped.attempts)
+            assertEquals(0, stopped.uploadedPhotoCount)
+            assertTrue(photoFile.isFile)
+            assertEquals(limit, transport.uploads)
+            assertEquals(limit, transport.creates)
+        } finally { database.close(); directory.deleteRecursively() }
+    }
 
     @Test fun roomReopenRetainsOwnerExactBodyReceiptAndRejectsStaleWrites() = runBlocking {
         val directory = fixture()

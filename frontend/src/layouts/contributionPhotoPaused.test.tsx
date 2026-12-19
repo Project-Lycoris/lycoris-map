@@ -33,7 +33,13 @@ async function photoPausedStore() {
     const scope = session.getSnapshot().scope!
     const marker = syntheticPlace({ id: 51, reviewStatus: 'PENDING', isPublic: true })
     const api = {
-        createMarker: vi.fn().mockResolvedValue(marker),
+        createMarker: vi.fn(async (input: import('@/shared/api/markerWrites').MarkerCreate) => ({
+            ...marker,
+            lat: input.lat,
+            lng: input.lng,
+            userPublicId: scope.publicId,
+            clientRequestId: input.clientRequestId,
+        })),
         proposeMarkerEdit: vi.fn().mockResolvedValue(marker),
     }
     const upload = vi.fn().mockResolvedValue(undefined)
