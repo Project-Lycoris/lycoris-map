@@ -413,9 +413,8 @@ struct ContributionJournal {
     if let id { try? FileManager.default.removeItem(at: photoURL(id)) }
   }
 
-  /// Permanently erases all drafts, legacy checkpoints, unreadable recovery backups, and
-  /// unreferenced/orphaned photos belonging to `(owner, origin)` while preserving healthy
-  /// drafts and photos belonging to other accounts on the same device.
+  /// Drafts share a directory. An unreadable checkpoint cannot establish ownership
+  /// or prove its photos are orphaned, even when the directory is writable.
   func purgeOwner(owner: String, origin: String) {
     guard
       let files = try? FileManager.default.contentsOfDirectory(
@@ -424,54 +423,57 @@ struct ContributionJournal {
 
     var preservedPhotoIDs = Set<UUID>()
     var photosToDelete = Set<UUID>()
-    var jsonFilesToDelete: [URL] = []
+    var canSweepOrphans = true
     let decoder = JSONDecoder()
 
-    struct PartialOwnerFields: Decodable {
-      let owner: String?
-      let origin: String?
+    // Recover ownership and only actual photo references, even if other fields
+    // in a legacy draft or backup are invalid.
+    struct References: Decodable {
+      struct Photo: Decodable { let id: UUID }
+      let owner: String
+      let origin: String
+      let photoID: UUID?
+      let queuedPhotos: [Photo]?
     }
 
     for url in files where url.pathExtension == "json" {
       let name = url.lastPathComponent
-      let isDraftFile =
-        name == "draft.json" || name.hasPrefix("draft-") || name.hasPrefix("unreadable-")
-      guard isDraftFile else { continue }
+      let backup = name.hasPrefix("unreadable-")
+      guard name == "draft.json" || name.hasPrefix("draft-") || backup else { continue }
       guard let data = try? Data(contentsOf: url) else {
-        jsonFilesToDelete.append(url)
+        canSweepOrphans = false
         continue
       }
-      if let draft = try? decoder.decode(ContributionDraft.self, from: data) {
-        if draft.owner == owner && draft.origin == origin {
-          jsonFilesToDelete.append(url)
-          if let id = draft.photoID { photosToDelete.insert(id) }
-          for photo in draft.remainingPhotos { photosToDelete.insert(photo.id) }
-        } else {
-          if let id = draft.photoID { preservedPhotoIDs.insert(id) }
-          for photo in draft.remainingPhotos { preservedPhotoIDs.insert(photo.id) }
+      var refs = try? decoder.decode(References.self, from: data)
+      if refs == nil && backup {
+        // Some interrupted recovery backups lack only the closing object brace.
+        refs = try? decoder.decode(References.self, from: data + Data("}".utf8))
+      }
+      guard let refs, !refs.owner.isEmpty, !refs.origin.isEmpty else {
+        canSweepOrphans = false
+        preservedPhotoIDs.formUnion(Self.extractUUIDs(from: data))
+        continue
+      }
+      var ids = Set((refs.queuedPhotos ?? []).map(\.id))
+      if let id = refs.photoID { ids.insert(id) }
+      if refs.owner == owner && refs.origin == origin {
+        do {
+          try FileManager.default.removeItem(at: url)
+          photosToDelete.formUnion(ids)
+        } catch {
+          // The checkpoint survived, so all photos it references must survive too.
+          preservedPhotoIDs.formUnion(ids)
+          canSweepOrphans = false
         }
       } else {
-        // Damaged checkpoint or `unreadable-*.json` backup: inspect partial JSON / raw text
-        // so we remove backups belonging to the deleted owner (or lacking any valid other owner).
-        let partial = try? decoder.decode(PartialOwnerFields.self, from: data)
-        let belongsToOther =
-          partial?.owner != nil && !(partial?.owner == owner && (partial?.origin == nil || partial?.origin == origin))
-        if belongsToOther {
-          for uuid in Self.extractUUIDs(from: data) { preservedPhotoIDs.insert(uuid) }
-        } else {
-          jsonFilesToDelete.append(url)
-          for uuid in Self.extractUUIDs(from: data) { photosToDelete.insert(uuid) }
-        }
+        preservedPhotoIDs.formUnion(ids)
       }
     }
 
-    for url in jsonFilesToDelete {
-      try? FileManager.default.removeItem(at: url)
-    }
     for id in photosToDelete where !preservedPhotoIDs.contains(id) {
       removePhoto(id)
     }
-    // Sweep orphaned `.jpg` files not referenced by any remaining healthy draft of another account.
+    guard canSweepOrphans else { return }
     for url in files where url.pathExtension.lowercased() == "jpg" {
       let stem = url.deletingPathExtension().lastPathComponent
       if let uuid = UUID(uuidString: stem) {

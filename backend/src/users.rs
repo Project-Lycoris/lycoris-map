@@ -778,6 +778,7 @@ pub async fn self_delete_account(
             r#"
             UPDATE public.map_markers
             SET user_public_id = NULL,
+                creation_fingerprint = NULL,
                 username = $2,
                 last_edited_by = CASE
                     WHEN last_edited_by_public_id = $1

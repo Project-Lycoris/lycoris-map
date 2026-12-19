@@ -440,13 +440,14 @@ it('deletes the account after password confirmation, awaits draft purge, and sho
         expect(await screen.findByText('Deleting your account…')).toBeInTheDocument()
         expect(screen.queryByRole('button', { name: 'Login' })).not.toBeInTheDocument()
         expect(screen.getByRole('button', { name: 'Back to account' })).toBeDisabled()
-        expect(readPendingAccountDeletion()).toBe('A')
+        expect(readPendingAccountDeletion()).toBeNull()
 
         await act(async () => {
             deleteGate.resolve()
             await Promise.resolve()
         })
         await waitFor(() => expect(clearSpy).toHaveBeenCalledWith('A'))
+        expect(readPendingAccountDeletion()).toBe('A')
         // Must not report success until serialized draft erasure finishes.
         expect(
             screen.queryByText('Your account has been permanently deleted.'),
@@ -507,7 +508,7 @@ it('shows localized feedback and a live reactive 42935 cooldown countdown across
     expect(deleteSpy).toHaveBeenCalledTimes(3)
 })
 
-it('confirms deletion and clears drafts when the delete response is lost after server commit', async () => {
+it('keeps drafts when the delete response is lost and the session becomes anonymous', async () => {
     server = account('A')
     vi.spyOn(api, 'deleteAccount').mockImplementation(async () => {
         server = null
@@ -520,12 +521,39 @@ it('confirms deletion and clears drafts when the delete response is lost after s
     fireEvent.change(screen.getByLabelText('Current Password'), { target: { value: 'my-pass' } })
     fireEvent.click(screen.getByRole('button', { name: 'Delete Account Permanently' }))
 
-    await waitFor(() => expect(clearSpy).toHaveBeenCalledWith('A'))
-    expect(await screen.findByRole('heading', { name: 'Login' })).toBeInTheDocument()
-    expect(screen.getByRole('alert')).toHaveTextContent(
-        'Your account deletion was confirmed after reconnecting, and local data has been cleared.',
-    )
+    expect(
+        await screen.findByText(
+            'Account deletion could not be confirmed. Your drafts have been kept.',
+        ),
+    ).toBeInTheDocument()
+    expect(clearSpy).not.toHaveBeenCalled()
     expect(readPendingAccountDeletion()).toBeNull()
+})
+
+it('does not purge a legacy unconfirmed deletion on an anonymous restart', async () => {
+    localStorage.setItem(
+        'lycoris.pending_account_deletion',
+        JSON.stringify({ publicId: 'A', createdAt: Date.now() }),
+    )
+    const clearSpy = vi.spyOn(BrowserDraftJournal.prototype, 'clearOwner').mockResolvedValue()
+    setup()
+    await openAccount()
+    await screen.findByRole('heading', { name: 'Login' })
+    expect(clearSpy).not.toHaveBeenCalled()
+    expect(readPendingAccountDeletion()).toBeNull()
+})
+
+it('retries an acknowledged cleanup on restart for the original owner only', async () => {
+    localStorage.setItem(
+        'lycoris.pending_account_deletion',
+        JSON.stringify({ publicId: 'A', createdAt: Date.now(), confirmed: true }),
+    )
+    server = account('B')
+    const clearSpy = vi.spyOn(BrowserDraftJournal.prototype, 'clearOwner').mockResolvedValue()
+    setup()
+    await waitFor(() => expect(clearSpy).toHaveBeenCalledWith('A'))
+    expect(clearSpy).not.toHaveBeenCalledWith('B')
+    await waitFor(() => expect(readPendingAccountDeletion()).toBeNull())
 })
 
 it('shows an upfront notice for admin accounts on the Delete Account screen', async () => {

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO map_markers (\n    lat, lng, category, title, description, source_language, is_public, is_active,\n    open_time_start, open_time_end, mark_image, username, user_public_id, client_request_id,\n    venue_type, review_status, last_edited_by, last_edited_by_public_id, last_edited_by_owner,\n    categories, opening_hours_note, created_at, updated_at)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,\n        'PENDING', $16, $17, true, $18, $19, now(), now())\nRETURNING\n    id, version, lat, lng, category, title, description, source_language,\n    is_public, username, user_public_id, client_request_id, is_active,\n    open_time_start, open_time_end, review_status, last_edited_by,\n    last_edited_by_public_id, last_edited_by_owner, mark_image, venue_type, categories, opening_hours_note, deactivated, created_at, updated_at\n",
+  "query": "INSERT INTO map_markers (\n    lat, lng, category, title, description, source_language, is_public, is_active,\n    open_time_start, open_time_end, mark_image, username, user_public_id, client_request_id,\n    venue_type, review_status, last_edited_by, last_edited_by_public_id, last_edited_by_owner,\n    categories, opening_hours_note, creation_fingerprint, created_at, updated_at)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,\n        'PENDING', $16, $17, true, $18, $19, $20, now(), now())\nRETURNING\n    id, version, lat, lng, category, title, description, source_language,\n    is_public, username, user_public_id, client_request_id, is_active,\n    open_time_start, open_time_end, review_status, last_edited_by,\n    last_edited_by_public_id, last_edited_by_owner, mark_image, venue_type, categories, opening_hours_note, deactivated, created_at, updated_at\n",
   "describe": {
     "columns": [
       {
@@ -310,7 +310,8 @@
         "Varchar",
         "Varchar",
         "TextArray",
-        "Text"
+        "Text",
+        "Bytea"
       ]
     },
     "nullable": [
@@ -342,5 +343,5 @@
       false
     ]
   },
-  "hash": "45594069f052be2df82d211c24997abf91cd680f97a9146c1bec66d734f02f4d"
+  "hash": "b57a7ace05f14cbc5a9f74b9ecbe65d5d19d0332e4655d249ab0207f5983f3b3"
 }

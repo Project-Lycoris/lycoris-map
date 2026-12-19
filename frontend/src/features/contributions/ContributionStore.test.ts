@@ -1,3 +1,5 @@
+import { IDBFactory } from 'fake-indexeddb'
+import { BrowserDraftJournal, DraftConflict } from './DraftJournal'
 import { QueryClient } from '@tanstack/react-query'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ContributionStore } from './ContributionStore'
@@ -8,7 +10,10 @@ import { syntheticPlace } from '@/features/dev/placeFixtures'
 import { draftText, emptyContributionDraft } from './draft'
 import { checkPhotoFile, checkPhotoSize } from './photo'
 
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+})
 async function setup() {
     vi.spyOn(sessionApi, 'fetchMe').mockResolvedValue({
         publicId: 'A',
@@ -25,7 +30,13 @@ async function setup() {
     const scope = session.getSnapshot().scope!
     const marker = syntheticPlace({ id: 51, reviewStatus: 'PENDING', isPublic: true })
     const api = {
-        createMarker: vi.fn().mockResolvedValue(marker),
+        createMarker: vi.fn(async (input: import('@/shared/api/markerWrites').MarkerCreate) => ({
+            ...marker,
+            lat: input.lat,
+            lng: input.lng,
+            userPublicId: scope.publicId,
+            clientRequestId: input.clientRequestId,
+        })),
         proposeMarkerEdit: vi.fn().mockResolvedValue(marker),
     }
     const upload = vi.fn().mockResolvedValue(undefined)
@@ -257,7 +268,7 @@ it('restores multiple photos and the saved marker after a reload without repeati
     expect(first.getSnapshot()).toMatchObject({
         phase: 'photo-paused',
         uploadedCount: 1,
-        saved: marker,
+        saved: { id: marker.id, clientRequestId: first.getSnapshot().requestId },
     })
     const id = first.getSnapshot().requestId
     await first.newDraft() // Flush pending persistence; the paused receipt remains in the library.
@@ -371,4 +382,187 @@ it('serializes purgeOwner behind queued draft writes and removes only the delete
     expect([...rows.values()].map((row) => row.owner)).toEqual(['B'])
     expect(store.getSnapshot().drafts).toEqual([])
     expect(store.getSnapshot().draft.title).toBe('')
+})
+
+async function sharedDraft() {
+    vi.stubGlobal('indexedDB', new IDBFactory())
+    const context = await setup()
+    const { client, session, api, upload, scope } = context
+    const journal = new BrowserDraftJournal()
+    const make = () =>
+        new ContributionStore(
+            client,
+            session,
+            api,
+            async () => {},
+            upload,
+            new BrowserDraftJournal(),
+        )
+    const a = make(),
+        b = make()
+    a.change({ ...emptyContributionDraft, title: 'First', category: 'medical' })
+    a.setPoint({ lat: 31, lng: 121 })
+    const id = a.getSnapshot().requestId
+    const list = () => journal.list(scope.publicId)
+    await vi.waitFor(async () => expect((await list())[0]?.snapshot.point?.lat).toBe(31))
+    expect(await b.resumeDraft(id)).toBe(true)
+    return { ...context, a, b, id, list, journal, make }
+}
+
+it('does not resurrect a completed draft on dispose, edit, or a late submission', async () => {
+    const { a, b, scope, id, make, list, upload, api } = await sharedDraft()
+    const closing = make()
+    expect(await closing.resumeDraft(id)).toBe(true)
+    await a.submit(scope)
+    await vi.waitFor(async () => expect(await list()).toHaveLength(0))
+    const put = vi.spyOn(BrowserDraftJournal.prototype, 'put')
+    closing.dispose()
+    expect(put).not.toHaveBeenCalled()
+    b.setPoint({ lat: 39, lng: 116 })
+    b.change({ ...b.getSnapshot().draft, title: 'Second' })
+    await b.photo(new File(['other'], 'other.png', { type: 'image/png' }))
+    await b.submit(scope)
+    await vi.waitFor(() => expect(b.getSnapshot().phase).toBe('conflict'))
+    expect(await list()).toHaveLength(0)
+    expect(api.createMarker).toHaveBeenCalledTimes(1)
+    expect(upload).not.toHaveBeenCalled()
+    b.copyConflictedDraft()
+    await vi.waitFor(async () => expect(await list()).toHaveLength(1))
+    expect((await list())[0]?.id).not.toBe(id)
+    expect(b.getSnapshot()).toMatchObject({
+        draft: { title: 'Second' },
+        point: { lat: 39, lng: 116 },
+        phase: 'draft',
+    })
+    expect(api.createMarker).toHaveBeenCalledTimes(1)
+})
+
+it('allows just one editor to advance the same revision and lets the other reopen it', async () => {
+    const { a, b, id, list, scope, api, journal } = await sharedDraft()
+    const initial = (await list())[0]!
+    b.change({ ...b.getSnapshot().draft, title: 'Newer' })
+    await vi.waitFor(async () => expect((await list())[0]?.snapshot.draft.title).toBe('Newer'))
+    await expect(journal.remove(id, scope.publicId, initial.revision)).rejects.toBeInstanceOf(
+        DraftConflict,
+    )
+    await a.submit(scope)
+    expect(api.createMarker).not.toHaveBeenCalled()
+    expect(a.getSnapshot().phase).toBe('conflict')
+    expect(await a.resumeDraft(id)).toBe(true)
+    expect(a.getSnapshot().draft.title).toBe('Newer')
+    await a.submit(scope)
+    expect(a.getSnapshot().phase).toBe('complete')
+    expect(api.createMarker).toHaveBeenCalledTimes(1)
+})
+
+it('serializes simultaneous IndexedDB writes and rejects stale changes after owner cleanup', async () => {
+    const { list, journal, scope } = await sharedDraft()
+    const initial = (await list())[0]!
+    const results = await Promise.allSettled([
+        journal.put(initial, initial.revision!),
+        new BrowserDraftJournal().put(initial, initial.revision!),
+    ])
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+    expect(results.find((r) => r.status === 'rejected')).toMatchObject({
+        reason: expect.any(DraftConflict),
+    })
+    await journal.clearOwner(scope.publicId)
+    await expect(journal.put(initial, 0)).rejects.toBeInstanceOf(DraftConflict)
+    expect(await list()).toHaveLength(0)
+})
+
+it.each(['location', 'owner', 'request', 'conflict'])(
+    'rejects a mismatched %s receipt before saving or uploading',
+    async (fault) => {
+        const { store, scope, api, upload, marker } = await setup()
+        const id = store.getSnapshot().requestId
+        await store.photo(new File(['p'], 'b.png', { type: 'image/png' }))
+        if (fault === 'conflict')
+            api.createMarker.mockRejectedValueOnce(new ApiError(409, 'conflict'))
+        else
+            api.createMarker.mockResolvedValueOnce({
+                ...marker,
+                lat: fault === 'location' ? 39 : 30,
+                lng: 120,
+                clientRequestId: fault === 'request' ? 'different' : id,
+                userPublicId: fault === 'owner' ? 'B' : scope.publicId,
+            })
+        await store.submit(scope)
+        await store.submit(scope)
+        expect(store.getSnapshot()).toMatchObject({
+            phase: 'conflict',
+            saved: null,
+            uploadedCount: 0,
+            requestId: id,
+        })
+        expect(upload).not.toHaveBeenCalled()
+        expect(api.createMarker).toHaveBeenCalledTimes(1)
+    },
+)
+
+it('keeps a stored draft on a preflight 401 even with the actual session cleanup callback', async () => {
+    const { session, list, a } = await sharedDraft()
+    const stop = session.subscribe(a.clearStale)
+    try {
+        const post = vi.spyOn(sessionApi, 'deleteAccount').mockResolvedValue(undefined)
+        vi.mocked(sessionApi.fetchMe).mockRejectedValueOnce(new ApiError(401, 'expired'))
+        await expect(session.deleteAccount({ password: 'fixture' }, a.purgeOwner)).rejects.toThrow(
+            'Your session changed',
+        )
+        expect(post).not.toHaveBeenCalled()
+        expect(await list()).toHaveLength(1)
+    } finally {
+        stop()
+    }
+})
+
+it('does not report a stale draft after a second update to a completed submission', async () => {
+    const { a, scope, list } = await sharedDraft()
+    const remove = vi.spyOn(BrowserDraftJournal.prototype, 'remove')
+    await a.submit(scope)
+    await vi.waitFor(async () => expect(await list()).toHaveLength(0))
+    a.report('Already saved')
+    await a.refreshDrafts()
+    expect(a.getSnapshot().phase).toBe('complete')
+    expect(remove).toHaveBeenCalledTimes(1)
+    expect(await list()).toHaveLength(0)
+})
+
+it('upgrades v1 in place, preserves legacy drafts and blocks old unversioned writers', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory())
+    const { store, scope, client, session, api, upload } = await setup()
+    const snapshot = store.getSnapshot()
+    const id = snapshot.requestId
+    const openOld = () =>
+        new Promise<IDBDatabase>((resolve, reject) => {
+            const request = indexedDB.open('lycoris-contributions', 1)
+            request.onupgradeneeded = () =>
+                request.result.createObjectStore('drafts', { keyPath: 'id' })
+            request.onerror = () => reject(request.error)
+            request.onsuccess = () => resolve(request.result)
+        })
+    const db = await openOld()
+    await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction('drafts', 'readwrite')
+        tx.objectStore('drafts').put({
+            id,
+            owner: scope.publicId,
+            updatedAt: 1,
+            snapshot,
+            frozen: null,
+            photoIds: [],
+            uploadedCount: 0,
+        })
+        tx.oncomplete = () => resolve()
+        tx.onabort = () => reject(tx.error)
+    })
+    db.close()
+    const journal = new BrowserDraftJournal()
+    const restored = new ContributionStore(client, session, api, async () => {}, upload, journal)
+    expect(await restored.resumeDraft(id)).toBe(true)
+    expect(restored.getSnapshot().draft.title).toBe(snapshot.draft.title)
+    await restored.submit(scope)
+    await vi.waitFor(async () => expect(await journal.list(scope.publicId)).toHaveLength(0))
+    await expect(openOld()).rejects.toMatchObject({ name: 'VersionError' })
+    expect(restored.getSnapshot().phase).toBe('complete')
 })

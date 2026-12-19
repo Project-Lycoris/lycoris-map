@@ -378,6 +378,7 @@ export function MapShell({
         close,
         state: contributionState,
         onSubmit: contributor ? submitContribution : undefined,
+        onCopyDraft: contributor?.copyConflictedDraft,
         onPhotos: contributor ? (files: File[]) => void contributor.addPhotos(files) : undefined,
         onRemovePhoto: contributor
             ? (index: number) => void contributor.removePhoto(index)

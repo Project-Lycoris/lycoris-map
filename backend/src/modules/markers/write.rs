@@ -14,6 +14,7 @@
 //! - 提交成功后才使缓存失效，缓存故障只受控记录，绝不回退已提交的写入。
 
 use crate::users::USERNAME_MAX;
+use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 
 use crate::modules::markers::cache::MarkerCache;
@@ -37,6 +38,30 @@ const TITLE_MAX: usize = 120;
 const CATEGORY_MAX: usize = 64;
 const PUBLIC_ID_MAX: usize = 64;
 const CLIENT_REQUEST_ID_MAX: usize = 64;
+
+/// Stable v1 representation of effective input, independent of UI language, key
+/// whitespace and changes subsequently made by moderators. Never exposed in a DTO.
+#[derive(serde::Serialize)]
+struct CreationContent<'a> {
+    lat: f64,
+    lng: f64,
+    categories: &'a [String],
+    title: &'a str,
+    description: Option<&'a str>,
+    opening_hours_note: Option<&'a str>,
+    venue_type: Option<&'a str>,
+    is_public: bool,
+    is_active: bool,
+    open_time_start: Option<&'a str>,
+    open_time_end: Option<&'a str>,
+}
+
+impl CreationContent<'_> {
+    fn fingerprint(&self) -> Result<[u8; 32], WriteError> {
+        let bytes = serde_json::to_vec(self).map_err(|_| WriteError::Internal)?;
+        Ok(Sha256::digest(bytes).into())
+    }
+}
 
 /// 从 `map_markers` 一次写回的全部可变字段。
 struct MarkerValues {
@@ -140,19 +165,11 @@ impl MarkerWriteService {
         req: MarkerCreateRequest,
     ) -> Result<MarkerRow, WriteError> {
         validate_actor(actor)?;
-        // 与 Java 一致：先做最小必填字段检查（控制器层）与幂等键归一，再按 owner+key 读回已有点位；
-        // 命中重放时不再校验坐标/类别/开放时段等载荷内容，也不改动原点位。
+        // 校验并归一化有效字段，再判定是否为同一创建请求。
         if req.lat.is_none() || req.lng.is_none() || req.category.is_none() || req.title.is_none() {
             return Err(missing_fields());
         }
         let client_request_id = normalize_client_request_id(req.client_request_id.as_deref())?;
-        if let Some(key) = client_request_id.as_deref()
-            && let Some(existing) = self.find_by_client_request(&actor.public_id, key).await?
-        {
-            return Ok(existing);
-        }
-
-        // 首次创建：完整校验坐标/长度/开放时段。
         let lat = req.lat.expect("已校验必填字段");
         let lng = req.lng.expect("已校验必填字段");
         if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
@@ -192,6 +209,29 @@ impl MarkerWriteService {
         let venue_type =
             resolve_venue_type_create(venue_category(&categories), req.venue_type.as_deref())?;
 
+        let fingerprint = if let Some(key) = client_request_id.as_deref() {
+            let digest = CreationContent {
+                lat: if lat == 0.0 { 0.0 } else { lat },
+                lng: if lng == 0.0 { 0.0 } else { lng },
+                categories: &categories,
+                title: &title,
+                description: req.description.as_deref(),
+                opening_hours_note: opening_hours_note.as_deref(),
+                venue_type: venue_type.as_deref(),
+                is_public,
+                is_active,
+                open_time_start: open_time_start.as_deref(),
+                open_time_end: open_time_end.as_deref(),
+            }
+            .fingerprint()?;
+            if let Some(existing) = self.find_by_client_request(&actor.public_id, key).await? {
+                return self.verify_replay(existing, &digest).await;
+            }
+            Some(digest)
+        } else {
+            None
+        };
+
         let mut tx = self
             .pool
             .begin()
@@ -220,6 +260,7 @@ impl MarkerWriteService {
             actor.public_id.as_str(),
             &categories,
             opening_hours_note.as_deref(),
+            fingerprint.as_ref().map(|hash| hash.as_slice()),
         )
         .fetch_one(&mut *tx)
         .await;
@@ -231,14 +272,16 @@ impl MarkerWriteService {
                 Ok(row)
             }
             Err(error) => {
-                let conflict = client_request_conflict(&error) && client_request_id.is_some();
                 drop(tx);
-                if conflict {
-                    // 唯一约束冲突：另一并发请求已插入，回读并返回同一 ID；其余错误一律内部错误。
-                    let key = client_request_id.as_deref().unwrap_or_default();
-                    self.find_by_client_request(&actor.public_id, key)
+                if let (Some(key), Some(digest)) = (client_request_id.as_deref(), fingerprint)
+                    && client_request_conflict(&error)
+                {
+                    // A concurrent winner must satisfy the same content check as a later retry.
+                    let existing = self
+                        .find_by_client_request(&actor.public_id, key)
                         .await?
-                        .ok_or(WriteError::Internal)
+                        .ok_or(WriteError::Internal)?;
+                    self.verify_replay(existing, &digest).await
                 } else {
                     Err(log_db_error(&error))
                 }
@@ -1194,6 +1237,50 @@ impl MarkerWriteService {
             .filter_map(|id| by_id.remove(&id))
             .filter(|marker| can_view(marker, Some(&viewer)))
             .collect())
+    }
+
+    async fn verify_replay(
+        &self,
+        row: MarkerRow,
+        digest: &[u8; 32],
+    ) -> Result<MarkerRow, WriteError> {
+        let stored = sqlx::query_scalar!(
+            "SELECT creation_fingerprint FROM map_markers WHERE id = $1 AND user_public_id = $2 AND client_request_id = $3",
+            row.id,
+            row.user_public_id.as_deref(),
+            row.client_request_id.as_deref(),
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| log_db_error(&error))?;
+        // Pre-migration rows have no trustworthy creation snapshot. Only accept
+        // a retry matching all current fields, without backfilling mutable data.
+        let matches = match stored {
+            Some(hash) => hash.as_slice() == digest,
+            None => {
+                CreationContent {
+                    lat: if row.lat == 0.0 { 0.0 } else { row.lat },
+                    lng: if row.lng == 0.0 { 0.0 } else { row.lng },
+                    categories: &row.categories,
+                    title: &row.title,
+                    description: row.description.as_deref(),
+                    opening_hours_note: row.opening_hours_note.as_deref(),
+                    venue_type: row.venue_type.as_deref(),
+                    is_public: row.is_public,
+                    is_active: row.is_active,
+                    open_time_start: row.open_time_start.as_deref(),
+                    open_time_end: row.open_time_end.as_deref(),
+                }
+                .fingerprint()?
+                    == *digest
+            }
+        };
+        if !matches {
+            return Err(WriteError::Conflict(
+                "该投稿编号已用于其他内容，请检查草稿".to_string(),
+            ));
+        }
+        Ok(row)
     }
 
     async fn find_by_client_request(

@@ -15,7 +15,12 @@ import {
 import { inspectPhoto } from './photo'
 import { resumePhoto } from './resumePhoto'
 import { draftPhotos } from './draft'
-import type { DraftJournal, SavedDraft, DraftSummary } from './DraftJournal'
+import {
+    DraftConflict,
+    type DraftJournal,
+    type SavedDraft,
+    type DraftSummary,
+} from './DraftJournal'
 import { readPendingAccountDeletion } from '@/features/auth/pendingDeletion'
 
 export type ContributionPhase =
@@ -26,6 +31,7 @@ export type ContributionPhase =
     | 'photo-saving'
     | 'photo-error'
     | 'photo-paused'
+    | 'conflict'
     | 'complete'
 export type ContributionSnapshot = {
     round: number
@@ -75,6 +81,23 @@ const uncertain = (error: unknown) =>
 const errorMessage = (error: unknown) =>
     error instanceof Error ? error.message : 'Submission failed. Please try again.'
 
+const staleDraft =
+    'This draft changed or was removed in another window. Check your drafts before continuing.'
+const wrongPlace =
+    'This receipt does not match your submission. Check your places before starting a new draft.'
+
+function matchesReceipt(marker: Marker, state: ContributionSnapshot, scope: PrivateScope) {
+    if (state.base) return marker.id === state.base.id
+    return (
+        marker.id > 0 &&
+        marker.clientRequestId === state.requestId &&
+        marker.userPublicId === scope.publicId &&
+        !!state.point &&
+        Math.abs(marker.lat - state.point.lat) <= 1e-6 &&
+        Math.abs(marker.lng - state.point.lng) <= 1e-6
+    )
+}
+
 /** The persisted receipt makes text creation and individual photo retries stable. */
 export class ContributionStore {
     private snapshot: ContributionSnapshot
@@ -82,6 +105,8 @@ export class ContributionStore {
     private frozen: writes.MarkerCreate | writes.MarkerText | null = null
     private photoRound = 0
     private photoIds: string[] = []
+    // Capture this cursor in queued writes. Switching drafts must not transfer revisions.
+    private cursor: { revision: number | null; stale: boolean } = { revision: null, stale: false }
     private saveQueue: Promise<void> = Promise.resolve()
     private libraryRound = 0
     private uploadController: AbortController | null = null
@@ -110,10 +135,6 @@ export class ContributionStore {
     }
     clearStale = () => {
         if (this.snapshot.owner && !this.session.isCurrent(this.snapshot.owner)) {
-            const ownerId = this.snapshot.owner.publicId
-            if (!this.isOwnerBlocked(ownerId)) {
-                this.persist()
-            }
             this.reset(this.snapshot.language)
         } else if (!this.snapshot.owner && this.session.getSnapshot().scope)
             this.publish({ owner: this.session.getSnapshot().scope })
@@ -163,6 +184,7 @@ export class ContributionStore {
                 ? this.snapshot.drafts
                 : []
         this.libraryRound++
+        this.cursor = { revision: null, stale: false }
         this.snapshot = fresh(this.snapshot.round + 1, language, this.session.getSnapshot().scope)
         this.snapshot.drafts = drafts
         this.listeners.forEach((fn) => fn())
@@ -178,7 +200,6 @@ export class ContributionStore {
     beginEdit = (marker: Marker) => {
         if (contributionBusy(this.snapshot.phase)) return false
         if (this.snapshot.base?.id === marker.id && this.snapshot.phase !== 'complete') return true
-        this.persist()
         this.reset('zh')
         this.publish({
             base: marker,
@@ -238,7 +259,7 @@ export class ContributionStore {
     }
     report = (message: string) => this.publish({ error: message })
     dispose = () => {
-        this.persist()
+        // All changes are already queued by publish. Never write an unchanged snapshot on exit.
         this.uploadController?.abort()
         this.photoRound++
         this.snapshot = { ...this.snapshot, round: this.snapshot.round + 1 }
@@ -248,7 +269,9 @@ export class ContributionStore {
     }
     private persist() {
         const value = this.snapshot,
+            cursor = this.cursor,
             owner = value.owner?.publicId
+        if (cursor.stale) return
         if (!this.journal || !owner || this.isOwnerBlocked(owner)) return
         if (!value.point && !value.draft.title && !draftPhotos(value.draft).length) return
         const row: SavedDraft = {
@@ -261,27 +284,54 @@ export class ContributionStore {
             uploadedCount: value.uploadedCount,
         }
         const write = async () => {
-            if (value.phase === 'complete') await this.journal!.remove(row.id, owner)
-            else await this.journal!.put(row)
+            if (cursor.stale) throw new DraftConflict()
+            if (value.phase === 'complete') {
+                if (cursor.revision === null) return
+                await this.journal!.remove(row.id, owner, cursor.revision)
+                // Subsequent status updates must not try to delete the same revision again.
+                cursor.revision = null
+            } else {
+                await this.journal!.put(row, cursor.revision)
+                cursor.revision = (cursor.revision ?? 0) + 1
+            }
         }
         this.saveQueue = this.saveQueue.catch(() => undefined).then(write)
         void this.saveQueue
             .then(() => {
                 if (this.snapshot.owner?.publicId === owner) void this.refreshDrafts()
             })
-            .catch(() => {
-                if (this.snapshot.owner?.publicId === owner) {
+            .catch((error: unknown) => {
+                if (error instanceof DraftConflict) cursor.stale = true
+                if (this.cursor !== cursor || this.snapshot.owner?.publicId !== owner) return
+                if (cursor.stale) {
+                    this.snapshot = {
+                        ...this.snapshot,
+                        phase: 'conflict',
+                        error: staleDraft,
+                        persistenceError: null,
+                    }
+                    void this.refreshDrafts()
+                } else {
                     this.snapshot = {
                         ...this.snapshot,
                         persistenceError: 'Could not save the draft on this device.',
                     }
-                    this.listeners.forEach((fn) => fn())
                 }
+                this.listeners.forEach((fn) => fn())
             })
     }
     private async checkpoint() {
-        this.persist()
+        // publish already scheduled the exact state before the network write.
         await this.saveQueue
+        if (this.cursor.stale) throw new DraftConflict()
+    }
+    private async flushBeforeSwitch() {
+        try {
+            await this.saveQueue
+        } catch (error) {
+            // A stale page may still open the current draft or start a fresh one.
+            if (!(error instanceof DraftConflict)) throw error
+        }
     }
     refreshDrafts = async () => {
         const owner = this.session.getSnapshot().scope?.publicId,
@@ -297,6 +347,7 @@ export class ContributionStore {
                     id: row.id,
                     title: row.snapshot.draft.title,
                     updatedAt: row.updatedAt,
+                    revision: row.revision ?? 0,
                 })),
             }
             this.listeners.forEach((fn) => fn())
@@ -316,13 +367,14 @@ export class ContributionStore {
     resumeDraft = async (id: string) => {
         const scope = this.session.getSnapshot().scope
         if (!this.journal || !scope || contributionBusy(this.snapshot.phase)) return false
-        await this.checkpoint()
+        await this.flushBeforeSwitch()
         const rows = await this.journal.list(scope.publicId),
             row = rows.find((row) => row.id === id)
         if (!row || !this.session.isCurrent(scope)) return false
         const drafts = this.snapshot.drafts,
             round = this.snapshot.round + 1
         this.uploadController?.abort()
+        this.cursor = { revision: row.revision ?? 0, stale: false }
         this.frozen = row.frozen
         this.photoIds = row.photoIds
         const phase =
@@ -349,28 +401,54 @@ export class ContributionStore {
         const scope = this.session.getSnapshot().scope
         if (!this.journal || !scope || contributionBusy(this.snapshot.phase)) return
         await this.saveQueue.catch(() => undefined)
-        await this.journal.remove(id, scope.publicId)
+        const listed = this.snapshot.drafts.find((draft) => draft.id === id)
+        if (!listed) return
+        try {
+            await this.journal.remove(id, scope.publicId, listed.revision)
+        } catch (error) {
+            if (!(error instanceof DraftConflict)) throw error
+            await this.refreshDrafts()
+            if (this.session.isCurrent(scope)) {
+                this.snapshot = { ...this.snapshot, persistenceError: staleDraft }
+                this.listeners.forEach((fn) => fn())
+            }
+            return
+        }
         if (!this.session.isCurrent(scope)) return
         if (this.snapshot.requestId === id) this.reset('zh')
         await this.refreshDrafts()
     }
     newDraft = async () => {
         if (contributionBusy(this.snapshot.phase)) return false
-        await this.checkpoint()
+        await this.flushBeforeSwitch()
         this.reset('zh')
         return true
+    }
+    copyConflictedDraft = () => {
+        const { phase, owner, draft, point, base, saved } = this.snapshot
+        if (phase !== 'conflict' || !owner || !this.session.isCurrent(owner) || base || saved)
+            return
+        // Only explicit user choice can allocate a new idempotency key. Do not submit the copy.
+        this.reset('zh')
+        this.photoIds = draftPhotos(draft).map(() => crypto.randomUUID())
+        this.publish({ draft, point })
     }
     submit = async (scope: PrivateScope, resendUnconfirmed = false) => {
         const initial = this.snapshot
         if (
             contributionBusy(initial.phase) ||
             initial.phase === 'complete' ||
+            initial.phase === 'conflict' ||
             !this.session.isCurrent(scope)
         )
             return
         if (initial.owner && !this.session.isCurrent(initial.owner)) return
         if (initial.base && initial.phase === 'save-uncertain' && !resendUnconfirmed) return
         const round = initial.round
+        if (initial.saved && !matchesReceipt(initial.saved, initial, scope)) {
+            this.publish({ phase: 'conflict', error: wrongPlace })
+            return
+        }
         this.publish({ owner: scope, error: null })
         if (!this.frozen) {
             try {
@@ -409,8 +487,15 @@ export class ContributionStore {
                 // entering `save-uncertain`.
                 try {
                     await this.checkpoint()
-                } catch {
-                    if (!this.current(round, scope)) return
+                } catch (error) {
+                    if (!this.current(round, scope) || error instanceof DraftConflict) return
+                    if (initial.phase === 'save-uncertain') {
+                        this.publish({
+                            phase: 'save-uncertain',
+                            error: 'Could not save the draft on this device.',
+                        })
+                        return
+                    }
                     this.frozen = null
                     this.publish({
                         phase: 'draft',
@@ -427,11 +512,19 @@ export class ContributionStore {
                               : this.api.createMarker(payload as writes.MarkerCreate, signal),
                       )
                 if (!this.current(round, scope)) return
+                if (!matchesReceipt(saved, initial, scope)) {
+                    this.publish({ phase: 'conflict', error: wrongPlace })
+                    return
+                }
                 this.publish({ saved })
                 // Reads acquire the session lock too; invalidate only after runPrivate releases it.
                 void this.client.invalidateQueries({ queryKey: privateKeys.scope(scope) })
             } catch (error) {
                 if (!this.current(round, scope)) return
+                if (!initial.base && error instanceof ApiError && error.status === 409) {
+                    this.publish({ phase: 'conflict', error: wrongPlace })
+                    return
+                }
                 if (uncertain(error) || initial.phase === 'save-uncertain')
                     this.publish({
                         phase: 'save-uncertain',
@@ -456,8 +549,8 @@ export class ContributionStore {
             try {
                 try {
                     await this.checkpoint()
-                } catch {
-                    if (!this.current(round, scope)) return
+                } catch (error) {
+                    if (!this.current(round, scope) || error instanceof DraftConflict) return
                     this.publish({
                         phase: 'photo-paused',
                         error: 'The place step is saved. Photo upload paused: Could not save the draft on this device.',

@@ -1,15 +1,18 @@
 const PENDING_DELETION_KEY = 'lycoris.pending_account_deletion'
 const PENDING_DELETION_TTL_MS = 24 * 60 * 60 * 1000
 
+// Only a successful deletion response authorizes a later cleanup. Older versions
+// wrote the owner before the request, so unconfirmed records must be ignored.
 type PendingRecord = {
+    confirmed: true
     publicId: string
     createdAt: number
 }
 
-export function markPendingAccountDeletion(publicId: string) {
+export function markConfirmedDeletionForCleanup(publicId: string) {
     if (!publicId || typeof localStorage === 'undefined') return
     try {
-        const record: PendingRecord = { publicId, createdAt: Date.now() }
+        const record: PendingRecord = { confirmed: true, publicId, createdAt: Date.now() }
         localStorage.setItem(PENDING_DELETION_KEY, JSON.stringify(record))
     } catch {
         /* private browsing */
@@ -23,6 +26,7 @@ export function readPendingAccountDeletion(): string | null {
         if (!raw) return null
         const parsed = JSON.parse(raw) as Partial<PendingRecord>
         if (
+            parsed?.confirmed !== true ||
             typeof parsed.publicId !== 'string' ||
             !parsed.publicId ||
             typeof parsed.createdAt !== 'number' ||

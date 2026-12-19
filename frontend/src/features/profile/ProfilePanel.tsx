@@ -408,7 +408,7 @@ function DeleteAccountForm({
         setMessage(null)
         flow.notify(null)
         try {
-            const result = await session.store.deleteAccount(
+            await session.store.deleteAccount(
                 { password },
                 contributions.store
                     ? (ownerPublicId) => contributions.store!.purgeOwner(ownerPublicId)
@@ -418,14 +418,11 @@ function DeleteAccountForm({
             onLockUntil(0)
             if (!flow.isCurrent(startedRound)) return
             flow.setView('login')
-            flow.notify(
-                result === 'confirmed_after_disconnect'
-                    ? 'Your account deletion was confirmed after reconnecting, and local data has been cleared.'
-                    : 'Your account has been permanently deleted.',
-            )
+            flow.notify('Your account has been permanently deleted.')
         } catch (error) {
             setPassword('')
             if (flow.isCurrent(startedRound)) {
+                if (session.store.getSnapshot().status === 'anonymous') flow.setView('login')
                 flow.notify(accountError(error))
                 const delay = retryDelaySeconds(error)
                 if (delay) {

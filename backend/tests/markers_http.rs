@@ -1386,10 +1386,16 @@ async fn create_mark_image_only_null_or_blank() {
         );
     }
 
-    // 幂等重放：命中已存在 key 时先返回原点位，不采纳重放里的非空 markImage。
+    // 幂等重放也必须校验图片和原始投稿内容。
     let mut original = create_body("幂等原点位", "zh");
     original["clientRequestId"] = json!("replay-key");
-    let first = post(&env, "/api/markers", original, Some(owner_token.as_str())).await;
+    let first = post(
+        &env,
+        "/api/markers",
+        original.clone(),
+        Some(owner_token.as_str()),
+    )
+    .await;
     assert_eq!(first.status, StatusCode::OK);
     let first_json = first.json();
     let original_id = id_of(&first_json);
@@ -1398,7 +1404,13 @@ async fn create_mark_image_only_null_or_blank() {
     let mut replay = create_body("完全不同的载荷", "zh");
     replay["clientRequestId"] = json!("replay-key");
     replay["markImage"] = json!("/uploads/markers/private.png");
-    let replayed = post(&env, "/api/markers", replay, Some(owner_token.as_str())).await;
+    let invalid = post(&env, "/api/markers", replay, Some(owner_token.as_str())).await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    let mut moved = original.clone();
+    moved["lat"] = json!(39.0);
+    let conflict = post(&env, "/api/markers", moved, Some(owner_token.as_str())).await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+    let replayed = post(&env, "/api/markers", original, Some(owner_token.as_str())).await;
     assert_eq!(replayed.status, StatusCode::OK);
     let replayed_json = replayed.json();
     assert_eq!(id_of(&replayed_json), original_id);
