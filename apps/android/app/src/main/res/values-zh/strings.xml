@@ -97,7 +97,7 @@
     <string name="setting_range_dialog">搜索范围</string>
     <string name="setting_distance">距离</string>
     <string name="setting_map_source">地图来源</string>
-    <string name="setting_about">关于 Lycoris Maps</string>
+    <string name="setting_about">关于夏水仙</string>
     <string name="map_source_tencent_unconfigured">腾讯地图暂未配置。</string>
     <string name="map_source_tianditu_unconfigured">天地图暂未配置。</string>
     <string name="map_source_google_unconfigured">Google Maps 暂未配置。</string>
@@ -106,7 +106,11 @@
     <string name="about_tagline">一起跨越山与海</string>
     <string name="about_description">一款简洁的地图，帮你找到无障碍卫生间、母婴室和医疗机构。</string>
     <string name="about_github">访问 GitHub 仓库</string>
-    <string name="about_link_failed">无法打开链接，请在浏览器中访问上述地址。</string>
+    <string name="about_name">夏水仙</string>
+    <string name="about_privacy">隐私政策</string>
+    <string name="about_support">用户支持</string>
+    <string name="about_community">社区投稿规则</string>
+    <string name="about_link_failed">无法打开链接，请在浏览器中访问 %1$s。</string>
     <string name="about_thanks">感谢所有贡献者。</string>
 
     <!-- Tencent Privacy -->

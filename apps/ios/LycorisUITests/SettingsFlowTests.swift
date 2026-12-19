@@ -117,6 +117,27 @@ import XCTest
     if !value.isEmpty { field.typeText(value) }
   }
 
+  func testAboutOffersPublicInformationWithoutSigningIn() {
+    let app = launch(englishOverride: true)
+    expand(app)
+    let about = app.buttons["settings.about"]
+    for _ in 0..<5 {
+      if about.isHittable { break }
+      app.collectionViews["map.panel.content"].swipeUp()
+    }
+    XCTAssertTrue(about.isHittable)
+    about.tap()
+    for (id, title) in [
+      ("privacy", "Privacy Policy"), ("support", "App Support"),
+      ("community", "Community Guidelines"), ("app-filing", "辽ICP备2026022983号-2A"),
+    ] {
+      let link = app.descendants(matching: .any)["settings.about.\(id)"].firstMatch
+      XCTAssertTrue(link.waitForExistence(timeout: 5))
+      XCTAssertTrue(link.label.contains(title), link.label)
+    }
+    attach(app, "about-public-information")
+  }
+
   func testLargeTextSettingsAndVoiceKeyboardFallback() {
     let app = launch(largeText: true)
     expand(app)

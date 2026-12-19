@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name" translatable="false">Lycoris</string>
+    <string name="app_name" translatable="false">@string/about_name</string>
     <string name="map_attribution">© OpenStreetMap contributors</string>
     <string name="map_attribution_tianditu">© Tianditu</string>
     <string name="map_loading">Loading map…</string>
@@ -107,7 +107,12 @@
     <string name="about_tagline">Across mountains and seas, together.</string>
     <string name="about_description">A simple map for finding accessible toilets, nursing rooms, and medical institutions.</string>
     <string name="about_github">View on GitHub</string>
-    <string name="about_link_failed">Could not open the link. Visit the address above in your browser.</string>
+    <string name="about_name">Lycoris Maps</string>
+    <string name="about_privacy">Privacy Policy</string>
+    <string name="about_support">App Support</string>
+    <string name="about_community">Community Guidelines</string>
+    <string name="about_filing" translatable="false">辽ICP备2026022983号-2A</string>
+    <string name="about_link_failed">Could not open the link. Open %1$s in a browser.</string>
     <string name="about_thanks">Thank you to all our contributors.</string>
 
     <!-- Tencent Privacy -->

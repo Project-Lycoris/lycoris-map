@@ -112,6 +112,12 @@ android {
         }
     }
     testBuildType = "qa"
+    // The language picker works offline, independently of the device language.
+    bundle {
+        language {
+            enableSplit = false
+        }
+    }
     buildFeatures {
         compose = true
         buildConfig = true

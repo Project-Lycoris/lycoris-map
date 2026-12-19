@@ -221,13 +221,19 @@ class AppSmokeTest {
             compose.onNode(text("Search Type", "搜索类型") and hasClickAction()).performScrollTo().performClick()
             compose.onNode(text(selected.title(Language.EN), selected.title(Language.ZH)) and radio).assertIsSelected()
             compose.onNode(text("Done", "完成") and hasClickAction()).performClick()
-            compose.onNode(text("About Lycoris Maps", "关于 Lycoris Maps") and hasClickAction()).performScrollTo().performClick()
+            compose.onNode(text("About Lycoris Maps", "关于夏水仙") and hasClickAction()).performScrollTo().performClick()
             compose.onNode(text("Version ${BuildConfig.VERSION_NAME}", "版本 ${BuildConfig.VERSION_NAME}"))
                 .performScrollTo().assertIsDisplayed()
             compose.onNode(text(
                 "A simple map for finding accessible toilets, nursing rooms, and medical institutions.",
                 "一款简洁的地图，帮你找到无障碍卫生间、母婴室和医疗机构。",
-            )).assertIsDisplayed()
+            )).performScrollTo().assertIsDisplayed()
+            listOf(
+                text("Privacy Policy", "隐私政策"),
+                text("App Support", "用户支持"),
+                text("Community Guidelines", "社区投稿规则"),
+                hasText("辽ICP备2026022983号-2A"),
+            ).forEach { link -> compose.onNode(link and hasClickAction()).performScrollTo().assertIsDisplayed() }
             compose.onNode(text("Done", "完成") and hasClickAction()).performClick()
             compose.onNode(tab("Settings", "设置")).assertIsSelected()
         } finally {
