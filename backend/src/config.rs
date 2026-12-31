@@ -114,6 +114,7 @@ impl SameSitePolicy {
 /// 运行配置。刻意不实现 `Debug`，避免连接串或密码出现在日志中。
 #[derive(Clone)]
 pub struct Config {
+    pub ses: Option<crate::email_verification::SesConfig>,
     pub smtp: Option<crate::email_verification::SmtpConfig>,
     pub email_verification_secret: Option<String>,
     pub database_url: String,
@@ -194,6 +195,7 @@ impl Config {
     /// （例如独立 Cookie 名与随机 Redis 命名空间）。
     pub fn new(database_url: impl Into<String>, redis_url: impl Into<String>) -> Self {
         Self {
+            ses: None,
             smtp: None,
             email_verification_secret: None,
             database_url: database_url.into(),
@@ -244,6 +246,10 @@ impl Config {
 
     pub fn from_env() -> Result<Self, ConfigError> {
         let smtp = crate::email_verification::SmtpConfig::from_env()?;
+        let ses = crate::email_verification::SesConfig::from_env()?;
+        if ses.is_some() && smtp.is_none() {
+            return Err(ConfigError::Missing("SMTP_HOST"));
+        }
         let email_verification_secret = optional("EMAIL_VERIFICATION_SECRET");
         if smtp.is_some()
             && email_verification_secret
@@ -307,6 +313,7 @@ impl Config {
         }
 
         Ok(Self {
+            ses,
             smtp,
             email_verification_secret,
             database_url,

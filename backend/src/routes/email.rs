@@ -1,7 +1,7 @@
 //! Anonymous verification and recovery. Send responses never disclose account existence.
 use crate::{
     app::AppState,
-    email_verification::{CodeError, Purpose, normalize_email},
+    email_verification::{CODE_TTL_SECONDS, CodeError, Purpose, RESEND_SECONDS, normalize_email},
     error::ApiResponse,
     password,
     ratelimit::RateLimitOutcome,
@@ -45,6 +45,12 @@ pub fn code_error(error: CodeError) -> Response {
             "Enter a valid email address.",
             None,
         ),
+        CodeError::RecipientRejected(seconds) => (
+            StatusCode::BAD_REQUEST,
+            40023,
+            "Unable to send a code to this address. Try another email address.",
+            Some(seconds),
+        ),
         CodeError::Locked(seconds) => (
             StatusCode::TOO_MANY_REQUESTS,
             42931,
@@ -57,11 +63,23 @@ pub fn code_error(error: CodeError) -> Response {
             "Please wait before requesting another code.",
             Some(seconds),
         ),
-        CodeError::Unavailable | CodeError::TimedOut => (
+        CodeError::DeliveryFailed(_) | CodeError::Unavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
             50321,
             "Email verification is temporarily unavailable. Try again later.",
-            None,
+            Some(match error {
+                CodeError::DeliveryFailed(seconds) => seconds,
+                _ => RESEND_SECONDS,
+            }),
+        ),
+        CodeError::DeliveryUnconfirmed(_) | CodeError::TimedOut => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            50322,
+            "Delivery could not be confirmed. Use a previous valid code or request a new one after the cooldown.",
+            Some(match error {
+                CodeError::DeliveryUnconfirmed(seconds) => seconds,
+                _ => RESEND_SECONDS,
+            }),
         ),
     };
     let mut response = (
@@ -121,7 +139,9 @@ pub async fn send_code(
         )
         .await
     {
-        Ok(()) => web::api_ok(json!({"retryAfterSeconds":60,"expiresInSeconds":600})),
+        Ok(()) => web::api_ok(
+            json!({"retryAfterSeconds":RESEND_SECONDS,"expiresInSeconds":CODE_TTL_SECONDS}),
+        ),
         Err(error) => code_error(error),
     }
 }

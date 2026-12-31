@@ -30,7 +30,9 @@ In PowerShell, set the same variables with `$env:NAME = 'value'`. The binary rea
 
 The API listens on `127.0.0.1:8080` by default. `/health/live` checks the process; `/health/ready` checks PostgreSQL and Redis. `/api/markers/public` returns an empty list on a fresh database. Relative upload paths resolve from the working directory.
 
-Registration and password recovery require SMTP plus an independent `EMAIL_VERIFICATION_SECRET`. Without mail configuration, the API rejects code requests rather than allowing unverified registration. See [email verification](deploy/production/EMAIL_VERIFICATION.md).
+Registration and password recovery require Redis 7.0 or later, SMTP and an independent `EMAIL_VERIFICATION_SECRET`. Adding all six `TENCENT_SES_*` settings enables Tencent Cloud SES as the primary sender with Gmail SMTP as backup. Omit all six to keep SMTP alone. The API rejects code requests if delivery is disabled.
+
+The readiness probe covers PostgreSQL and Redis only. Use the [mail health checker](deploy/shanghai/check-mail-health.py) to detect repeated verification failures or excessive failover. See [email verification and recovery](deploy/production/EMAIL_VERIFICATION.md) for the API, templates, rollout, monitoring and rollback.
 
 Failed sign-ins are rate limited by two counters sharing one window: per client IP and normalized account (`LOGIN_RATE_LIMIT_MAX_PER_ACCOUNT`, default 10) and per client IP (`LOGIN_RATE_LIMIT_MAX_PER_IP`, default 30), over `LOGIN_RATE_LIMIT_WINDOW_SECONDS` (default 900). Only failed credentials count; a successful sign-in clears the account counter. Exceeding a limit returns `429` with `Retry-After` and `data.retryAfterSeconds`. See [.env.example](.env.example) for all settings.
 

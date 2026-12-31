@@ -4,3 +4,4 @@ __pycache__/
 !restore-copy.py
 !update-cn-cidrs.py
 !verify-copy.py
+!check-mail-health.py

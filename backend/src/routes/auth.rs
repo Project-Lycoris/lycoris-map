@@ -13,6 +13,7 @@ use crate::dto::{
     ChangePasswordRequest, DeleteAccountRequest, LoginRequest, RegisterRequest,
     UpdateProfileRequest,
 };
+use crate::email_verification::{CodeError, Purpose, normalize_email};
 use crate::error::ApiResponse;
 use crate::password::{self, HashError};
 use crate::ratelimit::RateLimitOutcome;
@@ -33,11 +34,11 @@ fn invalid_credentials() -> Response {
     )
 }
 
-fn register_rejected() -> Response {
+fn invalid_registration_password() -> Response {
     web::api_error(
         StatusCode::BAD_REQUEST,
-        4002,
-        "Username or email already exists",
+        4007,
+        "Use at least 8 characters and no more than 72 UTF-8 bytes for your password.",
     )
 }
 
@@ -182,9 +183,12 @@ pub async fn register(
         RateLimitOutcome::Unavailable => return web::unavailable(),
     }
 
-    let username = request.username.unwrap_or_default().trim().to_string();
-    let email = match crate::email_verification::normalize_email(&request.email.unwrap_or_default())
-    {
+    // 自动分配的公开用户名不含邮箱、用户 ID 或其他个人信息。
+    let username = match request.username.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => format!("Lycoris_{}", &Uuid::new_v4().simple().to_string()[..12]),
+    };
+    let email = match normalize_email(&request.email.unwrap_or_default()) {
         Ok(email) => email,
         Err(error) => return super::email::code_error(error),
     };
@@ -194,56 +198,55 @@ pub async fn register(
         _ => username.clone(),
     };
 
-    if username.is_empty()
-        || email.is_empty()
-        || password.encode_utf16().count() < password::MIN_PASSWORD_UTF16_UNITS
-    {
-        return register_rejected();
-    }
     // Sign-in accepts a username or an email. A new username shaped like an email
     // could shadow someone's address and make their email sign-in ambiguous forever.
     // Existing usernames containing `@` keep working.
     if username.contains('@') {
         return web::api_error(StatusCode::BAD_REQUEST, 4005, "Username cannot contain @.");
     }
-    if username.contains('\0') || nickname.contains('\0') {
-        return register_rejected();
-    }
-    // 按真实 schema 约束在应用层返回 400，避免落到 PG 变成 500。
-    if !fits(&username, users::USERNAME_MAX)
-        || !fits(&email, 255)
+    if username.contains('\0')
+        || nickname.contains('\0')
+        || !fits(&username, users::USERNAME_MAX)
         || !fits(&nickname, 255)
+    {
+        return web::api_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Invalid username or nickname.",
+        );
+    }
+    if password::utf16_len(&password) < password::MIN_REGISTRATION_PASSWORD_UTF16_UNITS
         || !password::within_bcrypt_limit(&password)
     {
-        return register_rejected();
+        return invalid_registration_password();
     }
 
-    if let Err(error) = state
-        .email_codes
-        .consume(
-            &email,
-            crate::email_verification::Purpose::Register,
-            "register",
-            request.verification_code.as_deref().unwrap_or_default(),
-        )
-        .await
-    {
+    // 错码仍计入原有失败次数。先验证归属，再允许查询占用状态或执行哈希。
+    let code = request.verification_code.as_deref().unwrap_or_default();
+    if let Err(error) = state.email_codes.verify_registration(&email, code).await {
         return super::email::code_error(error);
     }
 
     // 哈希在持锁前完成，缩短 advisory lock 临界区。
     let password_hash = match state.passwords.hash(password).await {
         Ok(hash) => hash,
-        Err(HashError::TooLong) => return register_rejected(),
+        Err(HashError::TooLong) => return invalid_registration_password(),
         Err(_) => return web::unavailable(),
     };
 
-    let user =
-        match insert_registered_user(&state, &username, &nickname, &email, &password_hash).await {
-            Ok(Some(user)) => user,
-            Ok(None) => return register_rejected(),
-            Err(()) => return web::unavailable(),
-        };
+    let inserted =
+        insert_registered_user(&state, &username, &nickname, &email, &password_hash, code).await;
+    let user = match inserted {
+        Ok(user) => user,
+        Err(RegistrationError::UsernameTaken) => {
+            return web::api_error(StatusCode::BAD_REQUEST, 4008, "Username is unavailable.");
+        }
+        Err(RegistrationError::EmailTaken) => {
+            return web::api_error(StatusCode::BAD_REQUEST, 4002, "Email is unavailable.");
+        }
+        Err(RegistrationError::Verification(error)) => return super::email::code_error(error),
+        Err(RegistrationError::Database) => return web::unavailable(),
+    };
 
     // PG 已提交后再创建会话；会话创建失败不能谎称回滚，返回明确的“账号已创建”。
     let session = NewSession {
@@ -266,7 +269,20 @@ pub async fn register(
     }
 }
 
-/// 在 advisory lock 事务内重新检查用户名与规范化邮箱后插入；重复返回 `Ok(None)`。
+enum RegistrationError {
+    UsernameTaken,
+    EmailTaken,
+    Verification(CodeError),
+    Database,
+}
+
+impl From<sqlx::Error> for RegistrationError {
+    fn from(_: sqlx::Error) -> Self {
+        Self::Database
+    }
+}
+
+/// 保持原有 advisory lock，避免两个注册请求同时占用同一个名字。
 ///
 /// 登录标识在用户名和邮箱两个命名空间里匹配，所以两边交叉查重：新用户名不能等于
 /// 已有邮箱，新邮箱也不能等于已有（历史上允许含 `@` 的）用户名。
@@ -276,41 +292,47 @@ async fn insert_registered_user(
     nickname: &str,
     email: &str,
     password_hash: &str,
-) -> Result<Option<UserRow>, ()> {
-    let mut tx = state.db.begin().await.map_err(|_| ())?;
+    code: &str,
+) -> Result<UserRow, RegistrationError> {
+    let mut tx = state.db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(users::REGISTER_ADVISORY_LOCK_KEY)
         .execute(&mut *tx)
-        .await
-        .map_err(|_| ())?;
+        .await?;
 
-    if users::username_exists_any(&mut *tx, username)
-        .await
-        .map_err(|_| ())?
-        || users::email_exists_any(&mut *tx, email)
-            .await
-            .map_err(|_| ())?
-        || users::username_matches_any_email(&mut *tx, username)
-            .await
-            .map_err(|_| ())?
-        || users::email_matches_any_username(&mut *tx, email)
-            .await
-            .map_err(|_| ())?
+    let email_taken = users::email_exists_any(&mut *tx, email).await?
+        || users::email_matches_any_username(&mut *tx, email).await?;
+    if !email_taken
+        && (users::username_exists_any(&mut *tx, username).await?
+            || users::username_matches_any_email(&mut *tx, username).await?)
     {
-        // 重复：事务随作用域回滚。
-        return Ok(None);
+        // 等待锁期间原码可能已被消费。只在当前仍持有有效码时披露重名。
+        state
+            .email_codes
+            .verify_registration(email, code)
+            .await
+            .map_err(RegistrationError::Verification)?;
+        return Err(RegistrationError::UsernameTaken);
     }
 
-    let user = users::insert_user(&mut *tx, username, nickname, email, password_hash)
+    // 从预检到取得事务锁期间，验证码可能已过期、被替换或被并发请求使用。
+    // 必须重新原子核验并消费，才能插入或返回邮箱占用结果。
+    state
+        .email_codes
+        .consume(email, Purpose::Register, "register", code)
         .await
-        .map_err(|_| ())?;
+        .map_err(RegistrationError::Verification)?;
+    if email_taken {
+        return Err(RegistrationError::EmailTaken);
+    }
+
+    let user = users::insert_user(&mut *tx, username, nickname, email, password_hash).await?;
     sqlx::query("UPDATE users SET email_verified_at = now() WHERE id = $1")
         .bind(user.id)
         .execute(&mut *tx)
-        .await
-        .map_err(|_| ())?;
-    tx.commit().await.map_err(|_| ())?;
-    Ok(Some(user))
+        .await?;
+    tx.commit().await?;
+    Ok(user)
 }
 
 /// GET /api/me

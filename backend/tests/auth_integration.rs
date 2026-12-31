@@ -434,12 +434,13 @@ async fn register_body(env: &TestEnv, username: &str, email: &str) -> serde_json
 
 /// 注册并返回成功响应（含会话 Cookie）。
 async fn register(env: &TestEnv, username: &str, email: &str) -> Resp {
-    env.send(TestRequest::json(
-        Method::POST,
-        "/api/register",
-        register_body(env, username, email).await,
-    ))
-    .await
+    submit_registration(env, register_body(env, username, email).await).await
+}
+
+/// 使用现有验证码重试，不重新预留或签发验证码。
+async fn submit_registration(env: &TestEnv, body: serde_json::Value) -> Resp {
+    env.send(TestRequest::json(Method::POST, "/api/register", body))
+        .await
 }
 
 /// 登录并返回响应。
@@ -739,6 +740,144 @@ async fn login_accepts_exact_usernames_and_case_insensitive_email_without_ambigu
     let response = login(&env, "collision@example.com", password).await;
     assert_eq!(response.status, StatusCode::UNAUTHORIZED);
     assert!(response.session_cookie().is_none());
+}
+
+#[tokio::test]
+async fn registration_checks_password_before_spending_code_and_can_assign_a_username() {
+    let env = TestEnv::new().await;
+    let mut body = register_body(&env, "   ", "private@example.com").await;
+    for invalid in ["1234567".to_owned(), "好".repeat(25)] {
+        body["password"] = serde_json::json!(invalid);
+        let response = submit_registration(&env, body.clone()).await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+        assert_eq!(response.json()["code"], 4007);
+    }
+    // 8 个 UTF-16 码元；空白用户名与昵称均不应回退到邮箱。
+    body["password"] = serde_json::json!("abcdef🌻");
+    let registered = submit_registration(&env, body).await;
+    assert_eq!(registered.status, StatusCode::OK);
+    let response = registered.json();
+    let username = response["data"]["username"].as_str().unwrap();
+    assert!(username.starts_with("Lycoris_"));
+    assert!(!username.contains("private"));
+    assert_eq!(response["data"]["nickname"], username);
+
+    let mut second = register_body(&env, "nickname", "anonymous@example.com").await;
+    second.as_object_mut().unwrap().remove("username");
+    second["password"] = serde_json::json!("好".repeat(24));
+    let other = submit_registration(&env, second).await;
+    assert_eq!(other.status, StatusCode::OK);
+    assert_eq!(other.json()["data"]["nickname"], "nickname");
+    assert_ne!(other.json()["data"]["username"], username);
+}
+
+#[tokio::test]
+async fn registration_name_race_allows_renaming_with_the_same_code_only_once() {
+    let env = TestEnv::new().await;
+    let left = register_body(&env, "same-name", "left@example.com").await;
+    let right = register_body(&env, "same-name", "right@example.com").await;
+    let (a, b) = tokio::join!(
+        submit_registration(&env, left.clone()),
+        submit_registration(&env, right.clone())
+    );
+    let (conflict, mut retry) = if a.status == StatusCode::OK {
+        (b, right)
+    } else {
+        assert_eq!(b.status, StatusCode::OK);
+        (a, left)
+    };
+    assert_eq!(conflict.status, StatusCode::BAD_REQUEST);
+    assert_eq!(conflict.json()["code"], 4008);
+    assert!(conflict.session_cookie().is_none());
+    retry["username"] = serde_json::json!("new-name");
+    let mut switched = retry.clone();
+    switched["email"] = serde_json::json!("different@example.com");
+    let wrong_email = submit_registration(&env, switched).await;
+    assert_eq!(wrong_email.json()["code"], 40021);
+    let created = submit_registration(&env, retry.clone()).await;
+    assert_eq!(created.status, StatusCode::OK);
+    assert!(created.session_cookie().is_some());
+    assert_eq!(created.json()["data"]["username"], "new-name");
+    let replay = submit_registration(&env, retry).await;
+    assert_eq!(replay.json()["code"], 40021);
+}
+
+#[tokio::test]
+async fn registration_conflicts_require_verification_and_keep_the_wrong_code_limit() {
+    let env = TestEnv::custom(|config| config.register_rate_limit_max = 20).await;
+    let hash = env.state.passwords.hash("old4".into()).await.unwrap();
+    insert_user(&env.pool, "existing", "owner@example.com", &hash, "USER").await;
+    assert_eq!(login(&env, "existing", "old4").await.status, StatusCode::OK);
+
+    let mut owner = register_body(&env, "new-name", "owner@example.com").await;
+    owner["verificationCode"] = serde_json::json!("111111");
+    let unverified = submit_registration(&env, owner.clone()).await;
+    assert_eq!(unverified.json()["code"], 40021);
+    owner["verificationCode"] = serde_json::json!("123456");
+    let duplicate = submit_registration(&env, owner).await;
+    assert_eq!(duplicate.json()["code"], 4002);
+
+    let mut body = register_body(&env, "existing", "other@example.com").await;
+    body["verificationCode"] = serde_json::json!("111111");
+    for _ in 0..4 {
+        let wrong = submit_registration(&env, body.clone()).await;
+        assert_eq!(wrong.json()["code"], 40021);
+    }
+    // 重名时正确的预检既不能清零失败次数，也不能用掉验证码。
+    body["verificationCode"] = serde_json::json!("123456");
+    let conflict = submit_registration(&env, body.clone()).await;
+    assert_eq!(conflict.json()["code"], 4008);
+    body["verificationCode"] = serde_json::json!("111111");
+    let locked = submit_registration(&env, body.clone()).await;
+    assert_eq!(locked.json()["code"], 42931);
+    body["username"] = serde_json::json!("fresh-name");
+    body["verificationCode"] = serde_json::json!("123456");
+    let blocked = submit_registration(&env, body).await;
+    assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(blocked.json()["code"], 42931);
+}
+
+#[tokio::test]
+async fn registration_rechecks_code_before_reporting_username_conflict_under_lock() {
+    use lycoris_backend::{email_verification::Purpose, users::REGISTER_ADVISORY_LOCK_KEY};
+    let env = TestEnv::new().await;
+    let hash = env
+        .state
+        .passwords
+        .hash("test-password".into())
+        .await
+        .unwrap();
+    insert_user(&env.pool, "existing", "owner@example.com", &hash, "USER").await;
+    let email = "racing@example.com";
+    let body = register_body(&env, "existing", email).await;
+    let mut tx = env.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(REGISTER_ADVISORY_LOCK_KEY)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let consume_during_wait = async {
+        // Wait until the request has passed preflight and is blocked on our lock.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
+                 AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("registration should be waiting for the advisory lock");
+        env.state
+            .email_codes
+            .consume(email, Purpose::Register, "register", "123456")
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(submit_registration(&env, body), consume_during_wait);
+    assert_eq!(result.json()["code"], 40021);
 }
 
 #[tokio::test]

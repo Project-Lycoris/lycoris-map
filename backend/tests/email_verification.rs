@@ -2,28 +2,25 @@ mod common;
 use axum::{
     body::{Body, to_bytes},
     extract::ConnectInfo,
-    http::{Request, StatusCode},
+    http::{Request, StatusCode, header},
 };
 use lycoris_backend::{
     app::{AppState, build_router},
     config::Config,
-    email_verification::{CodeError, CodeMailer, Purpose, SendResult},
+    email_verification::{CodeError, CodeMailer, EmailCodes, Purpose, SendResult},
     users,
 };
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use tower::ServiceExt;
 
 #[derive(Default)]
 struct Mailbox {
     codes: Mutex<Vec<(String, String)>>,
-    fail: AtomicBool,
+    fail: Mutex<Option<CodeError>>,
 }
 impl CodeMailer for Mailbox {
     fn send<'a>(
@@ -34,8 +31,8 @@ impl CodeMailer for Mailbox {
         _chinese: bool,
     ) -> SendResult<'a> {
         Box::pin(async move {
-            if self.fail.load(Ordering::SeqCst) {
-                return Err(CodeError::Unavailable);
+            if let Some(error) = *self.fail.lock().unwrap() {
+                return Err(error);
             }
             self.codes.lock().unwrap().push((email.into(), code.into()));
             Ok(())
@@ -87,16 +84,20 @@ impl TestEnv {
         ));
         let response = build_router(self.state.clone()).oneshot(req).await.unwrap();
         let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .map(|v| v.to_str().unwrap().parse::<u64>().unwrap());
         let cookie = response
             .headers()
             .get("set-cookie")
             .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string());
-        let body = to_bytes(response.into_body(), 100000).await.unwrap();
-        (
-            status,
-            serde_json::from_slice(&body).unwrap_or(Value::Null),
-            cookie,
-        )
+        let bytes = to_bytes(response.into_body(), 100000).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if status.is_client_error() || status.is_server_error() {
+            assert_eq!(retry_after, body["data"]["retryAfterSeconds"].as_u64());
+        }
+        (status, body, cookie)
     }
     fn code(&self) -> String {
         self.mailbox.codes.lock().unwrap().last().unwrap().1.clone()
@@ -251,15 +252,66 @@ async fn missing_account_has_same_send_response_and_cannot_be_created_by_recover
 #[tokio::test]
 async fn smtp_failure_returns_retryable_error_and_resending_is_still_limited() {
     let env = TestEnv::new().await;
-    env.mailbox.fail.store(true, Ordering::SeqCst);
+    *env.mailbox.fail.lock().unwrap() = Some(CodeError::Unavailable);
     let input = json!({"email":"test@example.test","purpose":"register"});
-    let failed = env.call("/api/auth/email-code", input.clone(), None).await;
+    let failed = env.call("/api/auth/email-code", input, None).await;
     assert_eq!(failed.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(failed.1["code"], 50321);
-    assert_eq!(
-        env.call("/api/auth/email-code", input, None).await.0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    let remaining = failed.1["data"]["retryAfterSeconds"].as_u64().unwrap();
+    assert!((1..=60).contains(&remaining));
+    // Registration and recovery must agree on the same remaining cooldown.
+    for purpose in ["register", "reset_password"] {
+        let limited = env
+            .call(
+                "/api/auth/email-code",
+                json!({"email":" TEST@Example.test ", "purpose":purpose}),
+                None,
+            )
+            .await;
+        assert_eq!(limited.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.1["code"], 42932);
+        let next = limited.1["data"]["retryAfterSeconds"].as_u64().unwrap();
+        assert!((1..=remaining).contains(&next));
+    }
+    assert!(env.mailbox.codes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delivery_errors_have_distinct_codes_and_matching_retry_headers() {
+    let mut env = TestEnv::new().await;
+    for (error, status, code) in [
+        (CodeError::TimedOut, StatusCode::SERVICE_UNAVAILABLE, 50322),
+        (
+            CodeError::RecipientRejected(60),
+            StatusCode::BAD_REQUEST,
+            40023,
+        ),
+        (CodeError::Limited(60), StatusCode::TOO_MANY_REQUESTS, 42932),
+    ] {
+        *env.mailbox.fail.lock().unwrap() = Some(error);
+        let (response, body, _) = env
+            .call(
+                "/api/auth/email-code",
+                json!({"email":format!("test{code}@example.test"),"purpose":"register"}),
+                None,
+            )
+            .await;
+        assert_eq!(response, status);
+        assert_eq!(body["code"], code);
+        assert!((1..=60).contains(&body["data"]["retryAfterSeconds"].as_u64().unwrap()));
+    }
+    // The missing sender path has no reservation and must use the default delay.
+    env.state.email_codes = EmailCodes::new(env.state.redis.clone(), &env.state.config).unwrap();
+    let (status, body, _) = env
+        .call(
+            "/api/auth/email-code",
+            json!({"email":"missing@example.test","purpose":"reset_password"}),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], 50321);
+    assert_eq!(body["data"]["retryAfterSeconds"], 60);
 }
 
 #[tokio::test]
@@ -324,7 +376,7 @@ async fn failed_delivery_returns_its_site_wide_budget_slot() {
             .unwrap()
             .unwrap_or(0)
     };
-    env.mailbox.fail.store(true, Ordering::SeqCst);
+    *env.mailbox.fail.lock().unwrap() = Some(CodeError::Unavailable);
     let failed = env
         .call(
             "/api/auth/email-code",
@@ -338,7 +390,7 @@ async fn failed_delivery_returns_its_site_wide_budget_slot() {
         0,
         "an outage must not drain everyone's daily budget"
     );
-    env.mailbox.fail.store(false, Ordering::SeqCst);
+    *env.mailbox.fail.lock().unwrap() = None;
     let sent = env
         .call(
             "/api/auth/email-code",
