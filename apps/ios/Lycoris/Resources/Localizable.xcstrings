@@ -1163,22 +1163,6 @@
         }
       }
     },
-    "Apple and Google login are not enabled yet. Please use your account password.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apple and Google login are not enabled yet. Please use your account password."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apple 和 Google 登录暂未启用，请使用账号密码登录。"
-          }
-        }
-      }
-    },
     "Password is too short or too long. Use at least 4 characters, up to 72 bytes.": {
       "localizations": {
         "en": {
@@ -2731,6 +2715,182 @@
         }
       }
     },
+    "Use at least 8 characters and no more than 72 UTF-8 bytes.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use at least 8 characters and no more than 72 UTF-8 bytes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密码至少 8 个字符，且不超过 72 个 UTF-8 字节。"
+          }
+        }
+      }
+    },
+    "That username is taken. Choose another and use the same code.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That username is taken. Choose another and use the same code."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用户名已被占用。换一个用户名即可继续，原验证码仍可使用。"
+          }
+        }
+      }
+    },
+    "You can edit the suggested username.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can edit the suggested username."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可自行修改推荐的用户名。"
+          }
+        }
+      }
+    },
+    "Sending code…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending code…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在发送验证码…"
+          }
+        }
+      }
+    },
+    "Code sent. Valid for %@.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Code sent. Valid for %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "验证码已发送，剩余有效时间 %@。"
+          }
+        }
+      }
+    },
+    "This code has expired. Request a new one.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This code has expired. Request a new one."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "验证码已过期，请重新获取。"
+          }
+        }
+      }
+    },
+    "Request ID: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Request ID: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请求编号 %@"
+          }
+        }
+      }
+    },
+    "That email is already registered. Log in or reset your password.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That email is already registered. Log in or reset your password."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此邮箱已注册，请登录或重设密码。"
+          }
+        }
+      }
+    },
+    "Enter the six-digit code to choose your username and password.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter the six-digit code to choose your username and password."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入 6 位验证码后即可设置用户名和密码。"
+          }
+        }
+      }
+    },
+    "We couldn't deliver the code. Check your email address or use another one.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "We couldn't deliver the code. Check your email address or use another one."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法向此邮箱发送验证码，请核对邮箱地址或更换邮箱。"
+          }
+        }
+      }
+    },
+    "We couldn't confirm delivery. The new code won't work. Use an unexpired previous code or resend when the countdown ends.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "We couldn't confirm delivery. The new code won't work. Use an unexpired previous code or resend when the countdown ends."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送结果未确认，本次验证码无效。可以使用之前仍有效的验证码，或在倒计时结束后重新发送。"
+          }
+        }
+      }
+    },
     "Resend in %llds": {
       "localizations": {
         "en": {
@@ -2743,22 +2903,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 秒后重发"
-          }
-        }
-      }
-    },
-    "A code has been sent. It expires in 10 minutes.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "A code has been sent. It expires in 10 minutes."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "验证码已发送，10 分钟内有效。"
           }
         }
       }

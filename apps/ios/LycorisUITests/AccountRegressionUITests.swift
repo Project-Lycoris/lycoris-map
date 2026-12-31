@@ -59,13 +59,20 @@ import XCTest
     let email = app.textFields["auth.email"]
     XCTAssertTrue(email.waitForExistence(timeout: 5))
     email.tap()
-    // Return moves focus from email to username.
-    email.typeText("new@example.invalid\n")
-    app.typeText("victim")
+    email.typeText("new@example.invalid")
+    XCTAssertFalse(app.secureTextFields["auth.password"].exists)
+    app.buttons["auth.sendCode"].tap()
+    XCTAssertTrue(app.staticTexts["auth.codeSent"].waitForExistence(timeout: 5))
+    // The code input should have focus, with no need to tap it.
+    app.typeText("123456")
     let rule = app.staticTexts["auth.usernameRule"]
     XCTAssertFalse(rule.exists)
 
     let username = app.textFields["auth.username"]
+    XCTAssertTrue(username.waitForExistence(timeout: 3))
+    let suggested = try XCTUnwrap(username.value as? String)
+    XCTAssertTrue(suggested.hasPrefix("Lycoris_"))
+    username.tap()
     username.typeText("@")
     XCTAssertTrue(rule.waitForExistence(timeout: 3))
     XCTAssertEqual(rule.label, "Usernames can't contain @.")
@@ -73,11 +80,82 @@ import XCTest
     attach(app, "register-username-rule")
 
     username.typeText(XCUIKeyboardKey.delete.rawValue)
-    XCTAssertEqual(username.value as? String, "victim")
+    XCTAssertEqual(username.value as? String, suggested)
     let cleared = XCTNSPredicateExpectation(
       predicate: NSPredicate(format: "exists == false"), object: rule)
     let clearedResult = await XCTWaiter.fulfillment(of: [cleared], timeout: 3)
     XCTAssertEqual(clearedResult, .completed)
+    app.buttons["account.close"].tap()
+  }
+
+  func testUnconfirmedResendKeepsThePriorCodeAndPassword() async throws {
+    try await configure(["reset": true, "anonymous": true])
+    let app = launch()
+    app.buttons["map.account"].tap()
+    let register = app.buttons["auth.switch"]
+    XCTAssertTrue(register.waitForExistence(timeout: 8))
+    register.tap()
+    let email = app.textFields["auth.email"]
+    XCTAssertTrue(email.waitForExistence(timeout: 4))
+    email.tap()
+    email.typeText("retry@example.invalid")
+    let send = app.buttons["auth.sendCode"]
+    send.tap()
+    XCTAssertTrue(app.staticTexts["auth.codeSent"].waitForExistence(timeout: 5))
+    app.typeText("123456")
+    let password = app.secureTextFields["auth.password"]
+    XCTAssertTrue(password.waitForExistence(timeout: 3))
+    password.tap()
+    password.typeText("a")
+    let masked = try XCTUnwrap(password.value as? String)
+    XCTAssertFalse(masked.isEmpty || masked == password.placeholderValue)
+    try await configure(["uncertainDelivery": true])
+    send.tap()
+    let error = app.staticTexts["auth.codeError"]
+    XCTAssertTrue(error.waitForExistence(timeout: 4))
+    XCTAssertTrue(error.label.contains("previous code"))
+    XCTAssertFalse(send.isEnabled)
+    XCTAssertEqual(app.textFields["auth.verification"].value as? String, "123456")
+    XCTAssertEqual(password.value as? String, masked)
+    app.buttons["account.close"].tap()
+  }
+
+  func testMailFailureStaysOnRecoveryFormButCooldownFollowsEmail() async throws {
+    try await configure(["reset": true, "anonymous": true])
+    let app = launch()
+    let account = app.buttons["map.account"]
+    XCTAssertTrue(account.waitForExistence(timeout: 5))
+    account.tap()
+    let forgot = app.buttons["auth.forgot"]
+    XCTAssertTrue(forgot.waitForExistence(timeout: 8))
+    forgot.tap()
+    let email = app.textFields["auth.email"]
+    XCTAssertTrue(email.waitForExistence(timeout: 4))
+    email.tap()
+    email.typeText("unavailable@example.invalid")
+    let send = app.buttons["auth.sendCode"]
+    send.tap()
+    let error = app.staticTexts["auth.codeError"]
+    XCTAssertTrue(error.waitForExistence(timeout: 4))
+    XCTAssertTrue(error.label.contains("temporarily unavailable"))
+    XCTAssertFalse(send.isEnabled)
+    // The 90-second header overrides the 5-second JSON hint. Each poll reads a single
+    // accessibility snapshot so a 90 → 89 tick can't invalidate both alternatives.
+    let countdown = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "label MATCHES %@", "Resend in (90|8[0-9])s"), object: send)
+    let result = await XCTWaiter.fulfillment(of: [countdown], timeout: 3)
+    XCTAssertEqual(result, .completed, send.label)
+    app.navigationBars.buttons.element(boundBy: 0).tap()
+    XCTAssertTrue(forgot.waitForExistence(timeout: 4))
+    XCTAssertFalse(error.exists)
+    XCTAssertFalse(app.staticTexts["account.message"].exists)
+    app.buttons["auth.switch"].tap()
+    XCTAssertTrue(email.waitForExistence(timeout: 4))
+    email.tap()
+    email.typeText("UNAVAILABLE@example.invalid")
+    XCTAssertFalse(send.isEnabled)
+    XCTAssertTrue(send.label.hasPrefix("Resend in "))
+    XCTAssertFalse(error.exists)
     app.buttons["account.close"].tap()
   }
 

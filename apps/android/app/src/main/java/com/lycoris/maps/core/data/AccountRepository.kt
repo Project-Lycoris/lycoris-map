@@ -18,6 +18,7 @@ import com.lycoris.maps.core.network.LycorisJson
 import com.lycoris.maps.core.network.RegisterRequest
 import com.lycoris.maps.core.network.ReportPlaceRequest
 import com.lycoris.maps.core.network.EmailCodeRequest
+import com.lycoris.maps.core.network.EmailCodeReceipt
 import com.lycoris.maps.core.network.ResetPasswordRequest
 import com.lycoris.maps.core.network.SessionCookieJar
 import com.lycoris.maps.core.network.UpdateProfileRequest
@@ -200,11 +201,18 @@ class AccountRepository(
         }
     }
 
-    suspend fun sendEmailCode(email: String, reset: Boolean, language: String) = withContext(io) {
+    suspend fun sendEmailCode(email: String, reset: Boolean, language: String): EmailCodeReceipt = withContext(io) {
+        if (!validEmailAddress(email)) throw ApiFailure.InvalidInput("email")
         gate.withLock {
-            apiCall { apiForEpoch(state.value.epoch).sendEmailCode(
-                EmailCodeRequest(email.trim().lowercase(), if (reset) "reset_password" else "register"), language,
-            ).requireEnvelope() }
+            apiCall {
+                apiForEpoch(state.value.epoch).sendEmailCode(
+                    EmailCodeRequest(email.trim().lowercase(), if (reset) "reset_password" else "register"), language,
+                ).requireUserData().also {
+                    if (it.retryAfterSeconds !in 0..86400 || it.expiresInSeconds !in 1..86400) {
+                        throw ApiFailure.InvalidResponse()
+                    }
+                }
+            }
         }
     }
 
@@ -823,6 +831,19 @@ private fun validateRegistration(username: String, nickname: String, email: Stri
     if (username.isBlank() || username.trim().scalarCount() > 255) throw ApiFailure.InvalidInput("username")
     if (!isRegistrableUsername(username)) throw ApiFailure.InvalidInput("usernameAt")
     if (nickname.trim().scalarCount() > 255) throw ApiFailure.InvalidInput("nickname")
-    if (email.isBlank() || email.trim().scalarCount() > 255) throw ApiFailure.InvalidInput("email")
-    validatePassword(password)
+    if (!validEmailAddress(email)) throw ApiFailure.InvalidInput("email")
+    if (!validRegistrationPassword(password)) throw ApiFailure.InvalidInput("registrationPassword")
 }
+
+internal fun validEmailAddress(email: String): Boolean {
+    val normalized = email.trim().lowercase()
+    if (normalized.toByteArray().size > 254 || normalized.any { it.isWhitespace() } || ".." in normalized) return false
+    val parts = normalized.split('@')
+    if (parts.size != 2 || parts.first().isEmpty() || parts.first().toByteArray().size > 64 ||
+        parts.first().startsWith('.') || parts.first().endsWith('.')) return false
+    val labels = parts.last().split('.')
+    return labels.size >= 2 && labels.all { it.isNotEmpty() && !it.startsWith('-') && !it.endsWith('-') }
+}
+
+internal fun validRegistrationPassword(password: String): Boolean =
+    password.length >= 8 && password.toByteArray().size <= 72

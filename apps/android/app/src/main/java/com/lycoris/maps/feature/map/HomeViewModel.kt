@@ -17,6 +17,7 @@ import com.lycoris.maps.core.model.PlaceCategory
 import com.lycoris.maps.core.network.requireBody
 import com.lycoris.maps.core.network.ApiFailure
 import com.lycoris.maps.core.model.Marker
+import com.lycoris.maps.feature.account.VerificationTimers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import java.io.IOException
@@ -37,6 +38,7 @@ class HomeViewModel(application: Application, private val saved: SavedStateHandl
     val container = (application as LycorisApplication).container
     val preferences = container.preferences.state
     val accounts = container.accounts
+    internal val verificationTimers = VerificationTimers()
     val places = PlaceRepository(
         container.clients.publicApi,
         viewModelScope,

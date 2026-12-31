@@ -34,6 +34,135 @@ struct AccountTests {
     #expect(await api.loginFields?["email"] == "user@example.test")
   }
 
+  @Test func verificationUsesServerTimingAndSharesCooldownOnlyWithTheSameEmail() async throws {
+    let api = AccountFixture()
+    await api.setCodeResponse(#"{"code":0,"data":{"retryAfterSeconds":23,"expiresInSeconds":180}}"#)
+    let store = AccountStore(api: api)
+    let started = Date()
+    let expiry = try await store.sendEmailCode(email: "Test@example.test", reset: false)
+    let completed = Date()
+    let limits = store.verificationTiming(for: " TEST@example.test ")
+    #expect(expiry >= started.addingTimeInterval(180))
+    #expect(expiry <= completed.addingTimeInterval(180))
+    #expect(limits.resendAt >= started.addingTimeInterval(23))
+    #expect(limits.resendAt <= completed.addingTimeInterval(23))
+    #expect(limits.lockedUntil == .distantPast)
+    do {
+      try await store.sendEmailCode(email: "test@EXAMPLE.TEST", reset: true)
+      Issue.record("Registration and password recovery must share the cooldown")
+    } catch let failure as AccountFailure {
+      #expect(failure.code == 42932)
+    }
+    #expect(await api.emailFields?["purpose"] == "register")
+    try await store.sendEmailCode(email: "another@example.test", reset: true)
+    #expect(await api.emailFields?["purpose"] == "reset_password")
+    #expect(store.verificationTiming(for: "test@example.test").resendAt == limits.resendAt)
+  }
+
+  @Test(arguments: [
+    AccountFailure(status: 503, code: 50321, retryAfterSeconds: 12),
+    AccountFailure(status: 400, code: 40023, retryAfterSeconds: 12),
+    AccountFailure(status: 503, code: 50322, retryAfterSeconds: 12),
+  ])
+  func failedResendPreservesRegistrationAndDoesNotWriteIntoLoginFeedback(
+    failure: AccountFailure
+  ) async throws {
+    let api = AccountFixture()
+    let store = AccountStore(api: api)
+    await api.setCodeResponse(#"{"code":0,"data":{"retryAfterSeconds":0,"expiresInSeconds":180}}"#)
+    try await store.sendEmailCode(email: "user@example.test", reset: false)
+    await api.reject("api/auth/email-code", with: failure)
+    let before = Date()
+    await #expect(throws: failure) {
+      try await store.sendEmailCode(email: "user@example.test", reset: false)
+    }
+    let timing = store.verificationTiming(for: "USER@example.test")
+    #expect(timing.lockedUntil == .distantPast)
+    #expect(timing.resendAt >= before.addingTimeInterval(12))
+    #expect(timing.resendAt <= Date().addingTimeInterval(12))
+    #expect(store.verificationTiming(for: "other@example.test").nextSendAt == .distantPast)
+    #expect(store.message == nil && !store.isBusy)
+    #expect(failure.message != AccountFailure(status: failure.status).message)
+    if failure.code != 50321 {
+      #expect(failure.message != AccountFailure(status: 503, code: 50321).message)
+    }
+    #expect(
+      await store.authenticate(
+        username: "fixture", email: "user@example.test", password: "new-password",
+        register: true, verificationCode: "123456"))
+    #expect(await api.loginFields?["verificationCode"] == "123456")
+    #expect(await api.loginFields?["password"] == "new-password")
+  }
+
+  @Test func malformedAndErrorResponsesNeverProduceASuccessNotice() async throws {
+    let api = AccountFixture()
+    let store = AccountStore(api: api)
+    await api.setCodeResponse("<!DOCTYPE html>")
+    await #expect(throws: AccountFailure(status: 502)) {
+      try await store.sendEmailCode(email: "user@example.test", reset: false)
+    }
+    #expect(store.verificationTiming(for: "user@example.test").nextSendAt == .distantPast)
+    await api.setCodeResponse(#"{"code":50321,"data":{"retryAfterSeconds":15}}"#)
+    await #expect(throws: AccountFailure(status: 503, code: 50321, retryAfterSeconds: 15)) {
+      try await store.sendEmailCode(email: "user@example.test", reset: false)
+    }
+    await api.setCodeResponse(#"{"code":50322,"data":{"retryAfterSeconds":8}}"#)
+    await #expect(throws: AccountFailure(status: 503, code: 50322, retryAfterSeconds: 8)) {
+      try await store.sendEmailCode(email: "another@example.test", reset: false)
+    }
+    #expect(store.verificationTiming(for: "user@example.test").resendAt > Date())
+  }
+
+  @Test func registrationRulesDoNotChangeThePasswordRulesForExistingAccounts() async throws {
+    #expect(AccountValidation.password("old1"))
+    #expect(!AccountValidation.registrationPassword("1234567"))
+    #expect(AccountValidation.registrationPassword("12345678"))
+    #expect(AccountValidation.registrationPassword("😀😀😀😀"))
+    #expect(AccountValidation.registrationPassword(String(repeating: "中", count: 24)))
+    #expect(!AccountValidation.registrationPassword(String(repeating: "中", count: 25)))
+    #expect(AccountValidation.email(" User+tag@Example.test "))
+    for value in ["@", "no-domain@", "missing@tld", "a..b@x.y", "a@.host", "a b@x.y", "a@@x.y"] {
+      #expect(!AccountValidation.email(value))
+    }
+    let api = AccountFixture()
+    let store = AccountStore(api: api)
+    await #expect(throws: AccountFailure(status: 400, code: 40022)) {
+      try await store.sendEmailCode(email: "wrong@", reset: false)
+    }
+    #expect(await api.emailFields == nil)
+    #expect(
+      !(await store.authenticate(
+        username: "fixture", email: "user@example.test", password: "old1", register: true,
+        verificationCode: "123456")))
+    #expect(store.message == AccountFailure(status: 400, code: 4007).message)
+    #expect(await api.loginFields == nil)
+    #expect(await store.authenticate(username: "fixture", email: "", password: "old1", register: false))
+  }
+
+  @Test func changingAConflictingUsernameKeepsRegistrationCodeAndSignsIn() async {
+    let api = AccountFixture()
+    await api.reject("api/register", with: AccountFailure(status: 400, code: 4008))
+    await api.setFailure(401)
+    let store = AccountStore(api: api)
+    #expect(
+      !(await store.authenticate(
+        username: "taken", email: "user@example.test", password: "new-password",
+        register: true, verificationCode: "123456")))
+    #expect(store.registrationFailureCode == 4008 && store.user == nil)
+    #expect(store.message == AccountFailure(status: 400, code: 4008).message)
+    await api.clearRejection("api/register")
+    await api.clearIdentityFailure()
+    let username = AccountValidation.suggestedUsername()
+    #expect(username.hasPrefix("Lycoris_") && AccountValidation.newUsername(username))
+    #expect(
+      await store.authenticate(
+        username: username, email: "user@example.test", password: "new-password",
+        register: true, verificationCode: "123456"))
+    #expect(store.registrationFailureCode == nil)
+    #expect(await api.loginFields?["verificationCode"] == "123456")
+    #expect(store.user?.publicId == username)
+  }
+
   @Test func recoveryInvalidatesPrivateDataAndReturnsToAnonymous() async throws {
     let api = AccountFixture()
     let store = AccountStore(api: api)
@@ -61,7 +190,7 @@ struct AccountTests {
     #expect(
       !(await store.resetPassword(
         email: "user@example.test", code: "000000", password: "new-password")))
-    #expect(store.verificationLockedUntil.timeIntervalSince(before) >= 3590)
+    #expect(store.verificationTiming(for: "user@example.test").lockedUntil.timeIntervalSince(before) >= 3590)
     #expect(
       store.message == String(appLocalized: "Too many incorrect codes. Try again in one hour."))
   }
@@ -626,6 +755,9 @@ private actor AccountFixture: AccountServing {
   var createdReads = 0
   var loginFields: [String: String]?
   var emailFields: [String: String]?
+  var codeResponse = #"{"code":0,"data":null}"#
+  func setCodeResponse(_ value: String) { codeResponse = value }
+  func clearIdentityFailure() { failure = nil }
   var verificationLocked = false
   var pathFailures: [String: AccountFailure] = [:]
   var deletePassword: String?
@@ -703,6 +835,7 @@ private actor AccountFixture: AccountServing {
         throw AccountFailure(status: 429, code: 42931, retryAfterSeconds: 3598)
       }
       emailFields = try JSONDecoder().decode([String: String].self, from: request.body!)
+      if request.path == "api/auth/email-code" { return Data(codeResponse.utf8) }
       if request.path == "api/auth/reset-password" { identity = nil }
       return Data(#"{"code":0,"data":null}"#.utf8)
     case "api/login", "api/register":

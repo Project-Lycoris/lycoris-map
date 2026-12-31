@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Close
@@ -19,6 +20,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -39,8 +43,9 @@ import com.lycoris.maps.core.data.AccountRepository
 import com.lycoris.maps.core.data.DeleteAccountOutcome
 import com.lycoris.maps.core.data.SessionIdentity
 import com.lycoris.maps.core.data.isRegistrableUsername
+import com.lycoris.maps.core.data.validEmailAddress
+import com.lycoris.maps.core.data.validRegistrationPassword
 import com.lycoris.maps.core.designsystem.LycorisTextStyles
-import com.lycoris.maps.core.designsystem.localizedFor
 import com.lycoris.maps.core.designsystem.lycorisString
 import com.lycoris.maps.core.media.PhotoFailure
 import com.lycoris.maps.core.media.PhotoImporter
@@ -48,8 +53,10 @@ import com.lycoris.maps.core.model.Language
 import com.lycoris.maps.core.model.User
 import com.lycoris.maps.core.network.ApiClients
 import com.lycoris.maps.core.network.ApiFailure
+import com.lycoris.maps.core.network.EmailCodeReceipt
 import com.lycoris.maps.feature.map.groupShape
 import java.io.IOException
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,7 +67,7 @@ import kotlinx.coroutines.withContext
 
 /** The host supplies its title, close button, scrolling and insets; this is natural-height content. */
 @Composable
-fun AccountPanel(
+internal fun AccountPanel(
     accounts: AccountRepository,
     clients: ApiClients,
     language: Language,
@@ -70,6 +77,7 @@ fun AccountPanel(
     onClose: () -> Unit,
     onMyPlaces: () -> Unit,
     onMySubmissions: () -> Unit = {},
+    verificationTimers: VerificationTimers,
 ) {
     val account by accounts.state.collectAsStateWithLifecycle()
     var passwordReset by remember { mutableStateOf(false) }
@@ -145,13 +153,17 @@ fun AccountPanel(
                     } },
                     onLogin = { currentOnPage(AccountPage.LOGIN) },
                     failure = action.failure,
-                    onSendCode = { email -> accounts.sendEmailCode(email, false, if (language == Language.ZH) "zh" else "en"); Unit },
+                    timers = verificationTimers,
+                    dismissFailure = action::dismiss,
+                    onSendCode = { email -> accounts.sendEmailCode(email, false, if (language == Language.ZH) "zh" else "en") },
                 )
                 AccountPage.RESET -> RecoveryForm(
                     language = language,
                     busy = busy,
                     failure = action.failure,
-                    onSendCode = { email -> accounts.sendEmailCode(email, true, if (language == Language.ZH) "zh" else "en"); Unit },
+                    timers = verificationTimers,
+                    dismissFailure = action::dismiss,
+                    onSendCode = { email -> accounts.sendEmailCode(email, true, if (language == Language.ZH) "zh" else "en") },
                     onSubmit = { email, code, password -> submit {
                         accounts.resetPassword(email, code, password)
                         passwordReset = true
@@ -300,25 +312,66 @@ internal fun RegisterForm(
     onSubmit: (String, String, String, String, String) -> Unit,
     onLogin: () -> Unit,
     failure: ApiFailure? = null,
-    onSendCode: suspend (String) -> Unit,
+    timers: VerificationTimers = remember { VerificationTimers() },
+    dismissFailure: () -> Unit = {},
+    onSendCode: suspend (String) -> EmailCodeReceipt,
 ) {
-    var username by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("Lycoris_" + UUID.randomUUID().toString().replace("-", "").take(12)) }
     var nickname by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
-    LaunchedEffect(email) { code = "" }
     val usernameRejected = !isRegistrableUsername(username)
-    val ready = username.isNotBlank() && !usernameRejected && email.isNotBlank() && password.isNotEmpty() && code.length == 6 && !busy
+    var showCredentials by remember { mutableStateOf(false) }
+    val passwordFocus = remember { FocusRequester() }
+    LaunchedEffect(failure) {
+        if (failure is ApiFailure.Http && failure.serviceCode == 4002) {
+            // The server consumed this code. Username conflicts (4008) can reuse it.
+            showCredentials = false
+            code = ""
+            password = ""
+        }
+    }
+    LaunchedEffect(code, showCredentials) {
+        if (code.length == 6 && showCredentials) passwordFocus.requestFocus()
+    }
+    val ready = showCredentials && validEmailAddress(email) && code.length == 6 && username.isNotBlank() && !usernameRejected &&
+        validRegistrationPassword(password) && !busy
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        AccountField(
-            username, { username = it }, lycorisString(R.string.account_username, language), enabled = !busy,
-            isError = usernameRejected, supportingText = if (usernameRejected) language.usernameRule() else null,
+        val codeBlocked = EmailCodeField(
+            email, {
+                if (it.trim().lowercase() != email.trim().lowercase()) {
+                    showCredentials = false
+                    password = ""
+                }
+                email = it
+            }, code, {
+                code = it
+                if (it.length == 6 && validEmailAddress(email)) showCredentials = true
+            }, language, busy, failure, timers, dismissFailure, onSendCode,
         )
-        AccountField(nickname, { nickname = it }, lycorisString(R.string.account_display_name_optional, language), enabled = !busy, capitalization = KeyboardCapitalization.Words)
-        AccountField(email, { email = it }, lycorisString(R.string.account_email, language), enabled = !busy, keyboardType = KeyboardType.Email)
-        AccountField(password, { password = it }, lycorisString(R.string.account_password, language), enabled = !busy, password = true, language = language, imeAction = ImeAction.Next)
-        val codeBlocked = EmailCodeField(email, code, { code = it }, language, busy, failure, onSendCode)
+        if (showCredentials) {
+            AccountField(
+                username, { username = it; dismissFailure() }, lycorisString(R.string.account_username, language),
+                enabled = !busy && !codeBlocked, isError = usernameRejected,
+                supportingText = if (usernameRejected) language.usernameRule() else lycorisString(R.string.account_suggested_name, language),
+            )
+            AccountField(
+                nickname, { nickname = it }, lycorisString(R.string.account_display_name_optional, language),
+                enabled = !busy && !codeBlocked, capitalization = KeyboardCapitalization.Words,
+            )
+            AccountField(
+                password, { password = it; dismissFailure() }, lycorisString(R.string.account_password, language),
+                enabled = !busy && !codeBlocked, password = true, language = language,
+                isError = password.isNotEmpty() && !validRegistrationPassword(password),
+                supportingText = language.registrationPasswordRule(),
+                modifier = Modifier.focusRequester(passwordFocus),
+                imeAction = ImeAction.Done,
+                onDone = { if (ready && !codeBlocked) onSubmit(username, nickname, email, password, code) },
+            )
+        } else {
+            Text(lycorisString(R.string.account_code_first, language), style = MaterialTheme.typography.bodySmall)
+        }
         AccountButton(lycorisString(R.string.account_register, language), busy, ready && !codeBlocked) { onSubmit(username, nickname, email, password, code) }
         TextButton(onClick = onLogin, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
             Text(lycorisString(R.string.account_already_have_account, language), textAlign = TextAlign.Center)
@@ -329,54 +382,95 @@ internal fun RegisterForm(
 @Composable
 private fun EmailCodeField(
     email: String,
+    onEmail: (String) -> Unit,
     code: String,
     onCode: (String) -> Unit,
     language: Language,
     busy: Boolean,
     failure: ApiFailure?,
-    send: suspend (String) -> Unit,
+    timers: VerificationTimers,
+    dismissFailure: () -> Unit,
+    send: suspend (String) -> EmailCodeReceipt,
 ): Boolean {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val currentEmail by rememberUpdatedState(email)
+    val recipient = email.trim().lowercase()
+    val valid = validEmailAddress(recipient)
+    val emailFocus = remember { FocusRequester() }
+    val codeFocus = remember { FocusRequester() }
+    val deadline = timers[recipient]
     var sending by remember { mutableStateOf(false) }
-    var retryAt by remember(email) { mutableLongStateOf(0L) }
-    var lockedUntil by remember(email) { mutableLongStateOf(0L) }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var notice by remember(email) { mutableStateOf<String?>(null) }
-    fun receiveFailure(error: ApiFailure) {
-        notice = accountFailureMessage(error, language, AccountPage.RESET)
-        if (error is ApiFailure.Http && error.status == 429) {
-            val seconds = error.retryAfterSeconds ?: if (error.serviceCode == 42931) 3600 else 60
-            retryAt = System.currentTimeMillis() + seconds.coerceIn(1, 86400) * 1000L
-            if (error.serviceCode == 42931) lockedUntil = retryAt
+    var sendError by remember(recipient) { mutableStateOf<ApiFailure?>(null) }
+    var expiresAt by remember(recipient) { mutableLongStateOf(0L) }
+    var now by remember(recipient) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(failure, busy) {
+        if (!busy && failure is ApiFailure.Http) {
+            when (failure.serviceCode) {
+                42931 -> timers.afterFailure(recipient, failure, System.currentTimeMillis())
+                4002 -> {
+                    sendError = null
+                    expiresAt = 0L
+                    emailFocus.requestFocus()
+                }
+            }
         }
     }
-    LaunchedEffect(failure) { if (failure != null) receiveFailure(failure) }
-    LaunchedEffect(Unit) { while (true) { now = System.currentTimeMillis(); delay(1000) } }
-    val remaining = ((maxOf(retryAt, lockedUntil) - now + 999) / 1000).coerceAtLeast(0)
+    LaunchedEffect(expiresAt) {
+        if (expiresAt > 0) codeFocus.requestFocus()
+    }
+    val until = deadline?.resendAt ?: 0L
+    LaunchedEffect(recipient, until, expiresAt) {
+        now = System.currentTimeMillis()
+        while (maxOf(until, expiresAt) > now) {
+            delay(1000)
+            now = System.currentTimeMillis()
+        }
+    }
+    val locked = (deadline?.lockedUntil ?: 0L) > now
+    val remaining = ((until - now + 999) / 1000).coerceAtLeast(0L)
+    val validity = ((expiresAt - now + 999) / 1000).coerceAtLeast(0L)
+    var editingEmail by remember { mutableStateOf(false) }
+    val invalid = !editingEmail && recipient.isNotEmpty() && !valid
     AccountField(
-        code, { onCode(it.filter { c -> c in '0'..'9' }.take(6)) }, lycorisString(R.string.account_verification_code, language),
-        enabled = !busy && !sending && lockedUntil <= now, keyboardType = KeyboardType.Number,
+        email, {
+            onEmail(it)
+            if (it.trim().lowercase() != recipient) onCode("")
+            dismissFailure()
+        }, lycorisString(R.string.account_email, language), enabled = !busy && !sending,
+        keyboardType = KeyboardType.Email, isError = invalid,
+        modifier = Modifier.focusRequester(emailFocus).onFocusChanged { editingEmail = it.isFocused },
+        supportingText = if (invalid) accountFailureMessage(ApiFailure.InvalidInput("email"), language, AccountPage.RESET) else null,
+    )
+    AccountField(
+        code, { onCode(it.filter { c -> c in '0'..'9' }.take(6)); dismissFailure() },
+        lycorisString(R.string.account_verification_code, language), modifier = Modifier.focusRequester(codeFocus),
+        enabled = !busy && !sending && !locked && valid, keyboardType = KeyboardType.Number,
     )
     OutlinedButton(
         onClick = {
             if (!sending) {
-                sending = true; notice = null
-                val recipient = email
+                sending = true
+                sendError = null
+                dismissFailure()
                 scope.launch {
                     try {
-                        send(recipient)
-                        if (currentEmail != recipient) return@launch
-                        onCode(""); retryAt = System.currentTimeMillis() + 60000
-                        notice = context.localizedFor(language).getString(R.string.account_code_sent)
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (error: ApiFailure) { if (currentEmail == recipient) receiveFailure(error) }
-                    finally { sending = false }
+                        val receipt = send(recipient)
+                        now = System.currentTimeMillis()
+                        timers.remember(recipient, receipt.retryAfterSeconds, false, now)
+                        expiresAt = now + receipt.expiresInSeconds * 1000L
+                        onCode("")
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: ApiFailure) {
+                        sendError = error
+                        now = System.currentTimeMillis()
+                        timers.afterFailure(recipient, error, now)
+                    } finally {
+                        sending = false
+                    }
                 }
             }
         },
-        enabled = !busy && !sending && remaining == 0L && email.contains('@'),
+        enabled = !busy && !sending && remaining == 0L && valid,
         modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
         shape = RoundedCornerShape(22.dp),
     ) {
@@ -386,8 +480,25 @@ private fun EmailCodeField(
             else lycorisString(R.string.account_send_code, language),
         )
     }
-    notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
-    return sending || lockedUntil > now
+    sendError?.let { error ->
+        Text(
+            accountFailureMessage(error, language, AccountPage.RESET),
+            Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error,
+        )
+        (error as? ApiFailure.Http)?.requestId?.let { id ->
+            SelectionContainer {
+                Text(lycorisString(R.string.account_request_id, language, id), style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+    if (expiresAt > 0 && !locked && sendError == null) {
+        Text(
+            if (validity > 0) lycorisString(R.string.account_code_sent, language, validity / 60, validity % 60)
+            else lycorisString(R.string.account_code_expired, language),
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+    return sending || locked
 }
 
 @Composable
@@ -395,7 +506,9 @@ private fun RecoveryForm(
     language: Language,
     busy: Boolean,
     failure: ApiFailure?,
-    onSendCode: suspend (String) -> Unit,
+    timers: VerificationTimers,
+    dismissFailure: () -> Unit,
+    onSendCode: suspend (String) -> EmailCodeReceipt,
     onSubmit: (String, String, String) -> Unit,
     onLogin: () -> Unit,
 ) {
@@ -403,14 +516,18 @@ private fun RecoveryForm(
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
-    LaunchedEffect(email) { code = "" }
-    AccountField(email, { email = it }, lycorisString(R.string.account_email, language), enabled = !busy, keyboardType = KeyboardType.Email)
-    AccountField(password, { password = it }, lycorisString(R.string.account_new_password, language), enabled = !busy, password = true, language = language)
-    AccountField(confirmation, { confirmation = it }, lycorisString(R.string.account_confirm_password, language), enabled = !busy, password = true, language = language)
-    val codeBlocked = EmailCodeField(email, code, { code = it }, language, busy, failure, onSendCode)
+    val codeBlocked = EmailCodeField(
+        email, {
+            if (it.trim().lowercase() != email.trim().lowercase()) { password = ""; confirmation = "" }
+            email = it
+        }, code, { code = it },
+        language, busy, failure, timers, dismissFailure, onSendCode,
+    )
+    AccountField(password, { password = it; dismissFailure() }, lycorisString(R.string.account_new_password, language), enabled = !busy, password = true, language = language)
+    AccountField(confirmation, { confirmation = it; dismissFailure() }, lycorisString(R.string.account_confirm_password, language), enabled = !busy, password = true, language = language)
     AccountButton(
         lycorisString(R.string.account_reset_password, language), busy,
-        !busy && !codeBlocked && email.contains('@') && code.length == 6 && password.length >= 4 && password == confirmation,
+        !busy && !codeBlocked && validEmailAddress(email) && code.length == 6 && password.length >= 4 && password == confirmation,
     ) { onSubmit(email, code, password) }
     TextButton(onClick = onLogin, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
         Text(lycorisString(R.string.account_back_to_login, language))
@@ -651,6 +768,7 @@ private fun AccountField(
     imeAction: ImeAction = ImeAction.Next,
     singleLine: Boolean = true,
     isError: Boolean = false,
+    modifier: Modifier = Modifier,
     /** Shown below the field and announced as it appears, so a disabled action has a stated reason. */
     supportingText: String? = null,
     onDone: () -> Unit = {},
@@ -662,7 +780,7 @@ private fun AccountField(
     OutlinedTextField(
         value = value,
         onValueChange = onValue,
-        modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp),
+        modifier = modifier.fillMaxWidth().heightIn(min = 60.dp),
         enabled = enabled,
         label = { Text(label) },
         supportingText = supportingText?.let { text ->

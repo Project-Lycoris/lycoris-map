@@ -45,7 +45,9 @@ class AccountRepositoryTest {
 
     @Test fun emailCodeAndRegistrationSendNormalizedEmailAndCode() = withRepository { server, repository, _ ->
         server.enqueue(MockResponse().setBody("""{"code":0,"data":{"retryAfterSeconds":60,"expiresInSeconds":600}}"""))
-        repository.sendEmailCode(" Synthetic@Example.test ", false, "zh")
+        val receipt = repository.sendEmailCode(" Synthetic@Example.test ", false, "zh")
+        assertEquals(60, receipt.retryAfterSeconds)
+        assertEquals(600, receipt.expiresInSeconds)
         val send = server.takeRequest()
         assertEquals("/api/auth/email-code", send.path)
         assertEquals("zh", send.getHeader("X-App-Language"))
@@ -574,5 +576,29 @@ class AccountRepositoryTest {
         }
         assertNull(repository.state.value.user)
         assertFalse(jar.hasCookies())
+    }
+
+    @Test fun registrationRejectsShortPasswordAndInvalidEmailLocallyButLegacyLoginStillWorks() = withRepository { server, repository, _ ->
+        try {
+            repository.register("name", "", "me@example.test", "1234567", "123456")
+            fail("Expected registration password rule")
+        } catch (error: ApiFailure.InvalidInput) { assertEquals("registrationPassword", error.field) }
+        try {
+            repository.sendEmailCode("bad@", false, "zh")
+            fail("Expected email validation")
+        } catch (error: ApiFailure.InvalidInput) { assertEquals("email", error.field) }
+        assertEquals(0, server.requestCount)
+        server.enqueue(MockResponse().setBody(userA))
+        repository.login("legacy", "1234")
+        assertEquals("/api/login", server.takeRequest().path)
+        assertTrue(validRegistrationPassword("12345678"))
+        assertTrue(validRegistrationPassword("水".repeat(24)))
+        assertFalse(validRegistrationPassword("水".repeat(25)))
+    }
+
+    @Test fun emailFailureReadsRetryAfterOnUnavailable() = withRepository { server, repository, _ ->
+        server.enqueue(MockResponse().setResponseCode(503).setBody("""{"code":50321,"data":{"retryAfterSeconds":43}}"""))
+        try { repository.sendEmailCode("test@example.test", false, "zh"); fail("Expected error") }
+        catch (error: ApiFailure.Http) { assertEquals(50321, error.serviceCode); assertEquals(43, error.retryAfterSeconds) }
     }
 }

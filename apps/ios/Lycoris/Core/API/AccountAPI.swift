@@ -24,14 +24,22 @@ struct AccountFailure: Error, Equatable, Sendable {
 
   var message: String {
     switch code {
+    case 4002:
+      return String(appLocalized: "That email is already registered. Log in or reset your password.")
     case 4005: return String(appLocalized: "Usernames can't contain @.")
     case 4006: return String(appLocalized: "Current password is incorrect. Please try again.")
+    case 4007: return String(appLocalized: "Use at least 8 characters and no more than 72 UTF-8 bytes.")
+    case 4008:
+      return String(appLocalized: "That username is taken. Choose another and use the same code.")
     case 4031: return String(appLocalized: "Admin accounts cannot be self-deleted.")
     case 4091:
       return String(
         appLocalized: "You have already reported this place. An administrator is reviewing it.")
     case 40021: return String(appLocalized: "Verification code is invalid or expired.")
     case 40022: return String(appLocalized: "Enter a valid email address.")
+    case 40023:
+      return String(
+        appLocalized: "We couldn't deliver the code. Check your email address or use another one.")
     case 42931: return String(appLocalized: "Too many incorrect codes. Try again in one hour.")
     case 42932: return String(appLocalized: "Please wait before requesting another code.")
     case 42933: return String(appLocalized: "Too many sign-in attempts. Try again later.")
@@ -39,6 +47,10 @@ struct AccountFailure: Error, Equatable, Sendable {
     case 42936: return String(appLocalized: "Too many reports submitted. Try again later.")
     case 50321:
       return String(appLocalized: "Email verification is temporarily unavailable. Try again later.")
+    case 50322:
+      return String(
+        appLocalized:
+          "We couldn't confirm delivery. The new code won't work. Use an unexpired previous code or resend when the countdown ends.")
     default: break
     }
     return switch status {
@@ -315,8 +327,9 @@ private struct ServiceErrorBody: Decodable {
   let code: Int?
   let data: RetryAfterData?
 }
-private struct RetryAfterData: Decodable {
+struct RetryAfterData: Decodable, Sendable {
   let retryAfterSeconds: Int?
+  let expiresInSeconds: Int?
 }
 private struct AccountEnvelope: Decodable {
   let code: Int
@@ -351,7 +364,8 @@ extension AccountServing {
 
   /// Validates that a 2xx response body carries a JSON `ApiResponse` envelope with `code == 0`.
   /// Rejects proxy HTML pages or HTTP 200 error envelopes before callers destroy local state.
-  func requireSuccessEnvelope(_ request: AccountRequest) async throws {
+  @discardableResult
+  func requireSuccessEnvelope(_ request: AccountRequest) async throws -> RetryAfterData? {
     let data = try await send(request)
     guard let envelope = try? JSONDecoder().decode(EmptyAccountEnvelope.self, from: data) else {
       throw AccountFailure(status: 502)
@@ -359,7 +373,8 @@ extension AccountServing {
     guard envelope.code == 0 else {
       let inferredStatus =
         switch envelope.code {
-        case 42935, 42936: 429
+        case 42931, 42932, 42935, 42936: 429
+        case 50321, 50322: 503
         case 4031: 403
         case 4091: 409
         default: 400
@@ -369,6 +384,7 @@ extension AccountServing {
         code: envelope.code,
         retryAfterSeconds: envelope.data?.retryAfterSeconds)
     }
+    return envelope.data
   }
 
   /// Validates a report-creation response: preserves HTTP 200 error envelopes (`code != 0`,
@@ -429,6 +445,27 @@ extension AccountServing {
 }
 
 enum AccountValidation {
+  static func normalizedEmail(_ value: String) -> String {
+    value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  }
+  static func email(_ value: String) -> Bool {
+    let address = normalizedEmail(value)
+    let parts = address.split(separator: "@", omittingEmptySubsequences: false)
+    guard address.utf8.count <= 254, !address.contains(where: \.isWhitespace),
+      parts.count == 2, !parts[0].isEmpty, parts[0].utf8.count <= 64,
+      !parts[0].hasPrefix("."), !parts[0].hasSuffix("."), !address.contains("..")
+    else { return false }
+    let domain = parts[1].split(separator: ".", omittingEmptySubsequences: false)
+    return domain.count >= 2 && domain.allSatisfy {
+      !$0.isEmpty && !$0.hasPrefix("-") && !$0.hasSuffix("-")
+    }
+  }
+  static func suggestedUsername() -> String {
+    "Lycoris_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+  }
+  static func registrationPassword(_ value: String) -> Bool {
+    value.utf16.count >= 8 && value.utf8.count <= 72
+  }
   static func password(_ value: String) -> Bool { value.utf16.count >= 4 && value.utf8.count <= 72 }
   /// Registration only. Sign-in matches a username or an email, so a new username
   /// shaped like an address could shadow someone's email; existing ones still sign in.

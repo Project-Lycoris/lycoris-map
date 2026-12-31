@@ -21,6 +21,9 @@ struct AuthenticationView: View {
         }
     }
     .onChange(of: registering) { _, _ in store.message = nil }
+    .onChange(of: resetting) { _, active in
+      if active { store.message = nil }
+    }
   }
 
   private func credentials(registering: Bool) -> some View {
@@ -44,118 +47,41 @@ private struct CredentialForm: View {
   @State private var password = ""
   @State private var confirmation = ""
   @State private var code = ""
-  @State private var resendAt = Date.distantPast
-  @State private var localLock = Date.distantPast
+  @State private var sending = false
+  @State private var codeExpiry: Date?
+  @State private var codeError: String?
+  @State private var requestID: String?
+  @State private var submissionError: String?
+  @State private var showingDetails = false
   @State private var now = Date()
   private var verification: Bool { registering || resetting }
-  private var serverLock: Date {
-    email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-      == store.verificationLockedEmail
-      ? store.verificationLockedUntil : .distantPast
-  }
-  private var locked: Bool { verification && max(localLock, serverLock) > now }
+  private var showCredentials: Bool { !registering || showingDetails }
+  private var address: String { AccountValidation.normalizedEmail(email) }
+  private var validEmail: Bool { AccountValidation.email(address) }
+  private var timing: VerificationDeadlines { store.verificationTiming(for: address) }
+  private var locked: Bool { verification && timing.lockedUntil > now }
   private var loginLocked: Bool { !verification && store.loginLockedUntil > now }
   private var loginLockSeconds: Int {
     max(0, Int(ceil(store.loginLockedUntil.timeIntervalSince(now))))
   }
-  private var seconds: Int {
-    max(
-      0,
-      Int(ceil(max(resendAt, max(localLock, serverLock)).timeIntervalSince(now)))
-    )
+  private var seconds: Int { max(0, Int(ceil(timing.nextSendAt.timeIntervalSince(now)))) }
+  private var countdownEnd: Date {
+    verification ? max(timing.nextSendAt, codeExpiry ?? .distantPast) : store.loginLockedUntil
   }
   @FocusState private var focus: Field?
-  private enum Field { case email, username, password, code }
-  private var unavailable: Bool { store.isBusy || store.isChecking }
+  private enum Field { case email, username, password, code, confirmation }
+  private var unavailable: Bool { store.isBusy || store.isChecking || sending }
   private var usernameRejected: Bool {
     registering && !AccountValidation.newUsername(username)
   }
 
   var body: some View {
     Form {
-      Section {
-        if verification {
-          TextField("Email", text: $email)
-            .keyboardType(.emailAddress).textContentType(.emailAddress)
-            .focused($focus, equals: .email).submitLabel(.next)
-            .onSubmit { focus = resetting ? .password : .username }
-            .accessibilityIdentifier("auth.email")
-        }
-        if !resetting {
-          TextField(registering ? "Username" : "Email or Username", text: $username)
-            .textContentType(.username)
-            .focused($focus, equals: .username).submitLabel(.next)
-            .onSubmit { focus = .password }
-            .accessibilityIdentifier("auth.username")
-        }
-        SecureField(resetting ? "New password" : "Password", text: $password)
-          .textContentType(verification ? .newPassword : .password)
-          .focused($focus, equals: .password).submitLabel(.go)
-          .onSubmit(submit)
-          .accessibilityIdentifier("auth.password")
-        if resetting {
-          SecureField("Confirm password", text: $confirmation).textContentType(.newPassword)
-        }
-      } footer: {
-        if verification {
-          VStack(alignment: .leading, spacing: 4) {
-            if usernameRejected {
-              Text("Usernames can't contain @.")
-                .accessibilityIdentifier("auth.usernameRule")
-            }
-            Text("Use at least 4 characters and no more than 72 UTF-8 bytes.")
-          }
-        }
+      if verification { emailSection }
+      if showCredentials {
+        credentialsSection
+        submitSection
       }
-      .disabled(unavailable)
-      .onChange(of: usernameRejected) { _, rejected in
-        // The footer is not read while typing; say why Register stopped being available.
-        if rejected {
-          AccessibilityNotification.Announcement(
-            String(appLocalized: "Usernames can't contain @.")
-          ).post()
-        }
-      }
-
-      if verification {
-        Section {
-          TextField("Verification Code", text: $code)
-            .keyboardType(.numberPad).textContentType(.oneTimeCode)
-            .focused($focus, equals: .code)
-            .onChange(of: code) { _, value in
-              code = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6))
-            }
-            .disabled(unavailable || locked)
-            .accessibilityIdentifier("auth.verification")
-          Button(action: sendCode) {
-            if seconds > 0 { Text("Resend in \(seconds)s") } else { Text("Send code") }
-          }
-          .disabled(unavailable || seconds > 0 || !email.contains("@"))
-          .accessibilityIdentifier("auth.sendCode")
-        }
-      }
-
-      Section {
-        Button(action: submit) {
-          HStack {
-            Spacer(minLength: 0)
-            if unavailable { ProgressView() }
-            if loginLocked {
-              Text("Try again in \(loginLockSeconds)s")
-            } else {
-              Text(resetting ? "Reset Password" : registering ? "Register" : "Login")
-            }
-            Spacer(minLength: 0)
-          }
-        }
-        .disabled(!canSubmit || unavailable)
-        .accessibilityIdentifier("auth.submit")
-        if let message = store.message {
-          Text(message).foregroundStyle(.secondary)
-            .accessibilityIdentifier("account.message")
-        }
-      }
-
       Section {
         Button(action: switchMode) {
           Text(
@@ -167,39 +93,39 @@ private struct CredentialForm: View {
         .accessibilityIdentifier("auth.switch")
         if !verification {
           Button("Forgot password?", action: onForgot).disabled(unavailable)
-        }
-      } footer: {
-        if !resetting {
-          Text("Apple and Google login are not enabled yet. Please use your account password.")
+            .accessibilityIdentifier("auth.forgot")
         }
       }
     }
     .autocorrectionDisabled().textInputAutocapitalization(.never)
     .scrollDismissesKeyboard(.interactively)
     .navigationTitle(resetting ? "Reset Password" : registering ? "Register" : "Login")
-    .onChange(of: email) { old, new in
+    .onChange(of: address) { _, _ in
       code = ""
-      if old.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        != new.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-      {
-        resendAt = .distantPast
-        localLock = .distantPast
-        store.message = nil
-      }
+      codeExpiry = nil
+      codeError = nil
+      requestID = nil
+      submissionError = nil
+      showingDetails = false
+      password = ""
+      confirmation = ""
     }
-    .task {
-      while !Task.isCancelled {
-        now = Date()
+    .task(id: countdownEnd) {
+      // No periodic layout work while navigating between forms without an active timer.
+      let end = countdownEnd
+      now = Date()
+      while !Task.isCancelled && now < end {
         do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        now = Date()
       }
     }
     .navigationBarTitleDisplayMode(.inline)
-    .navigationBarBackButtonHidden(store.isBusy)
+    .navigationBarBackButtonHidden(store.isBusy || sending)
     .toolbar {
       ToolbarItem(placement: .topBarTrailing) {
         Button("Close account", systemImage: "xmark", action: onClose)
           .labelStyle(.iconOnly)
-          .disabled(store.isBusy)
+          .disabled(store.isBusy || sending)
           .accessibilityIdentifier("account.close")
       }
       ToolbarItemGroup(placement: .keyboard) {
@@ -209,7 +135,151 @@ private struct CredentialForm: View {
     }
     .onDisappear {
       password = ""
+      confirmation = ""
+      code = ""
       focus = nil
+    }
+  }
+
+  private var emailSection: some View {
+    Section {
+      TextField("Email", text: $email)
+        .keyboardType(.emailAddress).textContentType(.emailAddress)
+        .focused($focus, equals: .email).submitLabel(.next)
+        .onSubmit { if validEmail { focus = .code } }
+        .disabled(unavailable)
+        .accessibilityIdentifier("auth.email")
+      Button(action: sendCode) {
+        if sending {
+          HStack {
+            ProgressView()
+            Text("Sending code…")
+          }
+        } else if seconds > 0 {
+          Text("Resend in \(seconds)s")
+        } else {
+          Text("Send code")
+        }
+      }
+      .disabled(unavailable || seconds > 0 || !validEmail)
+      .accessibilityIdentifier("auth.sendCode")
+      TextField("Verification Code", text: $code)
+        .keyboardType(.numberPad).textContentType(.oneTimeCode)
+        .focused($focus, equals: .code)
+        .onChange(of: codeExpiry) { _, expiry in
+          // Focus only after SwiftUI re-enables the field following the send request.
+          if expiry != nil && !unavailable { focus = .code }
+        }
+        .onChange(of: code) { _, value in
+          let filtered = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6))
+          if filtered != value {
+            code = filtered
+            return
+          }
+          submissionError = nil
+          guard code.count == 6, validEmail else { return }
+          if registering, !showingDetails {
+            if username.isEmpty { username = AccountValidation.suggestedUsername() }
+            showingDetails = true
+          } else {
+            focus = .password
+          }
+        }
+        .disabled(unavailable || locked || !validEmail)
+        .accessibilityIdentifier("auth.verification")
+    } footer: {
+      VStack(alignment: .leading, spacing: 6) {
+        if !email.isEmpty && !validEmail && focus != .email {
+          Text("Enter a valid email address.")
+        }
+        if let codeError {
+          Text(codeError).accessibilityIdentifier("auth.codeError")
+          if let requestID {
+            Text("Request ID: \(requestID)").textSelection(.enabled)
+          }
+        } else if let codeExpiry, !locked {
+          let remaining = max(0, Int(ceil(codeExpiry.timeIntervalSince(now))))
+          if remaining > 0 {
+            let duration = String(format: "%d:%02d", remaining / 60, remaining % 60)
+            Text("Code sent. Valid for \(duration).").accessibilityIdentifier("auth.codeSent")
+          } else {
+            Text("This code has expired. Request a new one.")
+          }
+        } else if registering && !showingDetails && !locked {
+          Text("Enter the six-digit code to choose your username and password.")
+        }
+      }
+    }
+  }
+
+  private var credentialsSection: some View {
+    Section {
+      if !resetting {
+        TextField(registering ? "Username" : "Email or Username", text: $username)
+          .textContentType(.username)
+          .focused($focus, equals: .username).submitLabel(.next)
+          .onSubmit { focus = .password }
+          .onChange(of: username) { _, _ in submissionError = nil }
+          .accessibilityIdentifier("auth.username")
+      }
+      SecureField(resetting ? "New password" : "Password", text: $password)
+        .textContentType(verification ? .newPassword : .password)
+        .focused($focus, equals: .password).submitLabel(resetting ? .next : .go)
+        .onSubmit { if resetting { focus = .confirmation } else { submit() } }
+        .onChange(of: password) { _, _ in submissionError = nil }
+        .onAppear { if registering && focus == .code && code.count == 6 { focus = .password } }
+        .accessibilityIdentifier("auth.password")
+      if resetting {
+        SecureField("Confirm password", text: $confirmation).textContentType(.newPassword)
+          .focused($focus, equals: .confirmation).submitLabel(.go)
+          .onSubmit(submit)
+      }
+    } footer: {
+      VStack(alignment: .leading, spacing: 4) {
+        if registering {
+          if usernameRejected {
+            Text("Usernames can't contain @.").accessibilityIdentifier("auth.usernameRule")
+          } else {
+            Text("You can edit the suggested username.")
+          }
+          Text("Use at least 8 characters and no more than 72 UTF-8 bytes.")
+        } else if resetting {
+          Text("Use at least 4 characters and no more than 72 UTF-8 bytes.")
+          if !confirmation.isEmpty && password != confirmation {
+            Text("The new passwords do not match.")
+          }
+        }
+      }
+    }
+    .disabled(unavailable)
+    .onChange(of: usernameRejected) { _, rejected in
+      if rejected {
+        AccessibilityNotification.Announcement(
+          String(appLocalized: "Usernames can't contain @.")
+        ).post()
+      }
+    }
+  }
+
+  private var submitSection: some View {
+    Section {
+      Button(action: submit) {
+        HStack {
+          Spacer(minLength: 0)
+          if unavailable && !sending { ProgressView() }
+          if loginLocked {
+            Text("Try again in \(loginLockSeconds)s")
+          } else {
+            Text(resetting ? "Reset Password" : registering ? "Register" : "Login")
+          }
+          Spacer(minLength: 0)
+        }
+      }
+      .disabled(!canSubmit || unavailable)
+      .accessibilityIdentifier("auth.submit")
+      if let message = verification ? submissionError : store.message {
+        Text(message).foregroundStyle(.secondary).accessibilityIdentifier("account.message")
+      }
     }
   }
 
@@ -217,13 +287,12 @@ private struct CredentialForm: View {
     let identity = username.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !identity.isEmpty || resetting, !password.isEmpty, !locked, !loginLocked,
       !usernameRejected
-    else {
-      return false
-    }
+    else { return false }
     if !verification { return true }
-    guard code.count == 6, !resetting || password == confirmation else { return false }
-    return identity.unicodeScalars.count <= 255 && email.contains("@")
-      && email.unicodeScalars.count <= 255 && AccountValidation.password(password)
+    guard validEmail, code.count == 6, identity.unicodeScalars.count <= 255 else { return false }
+    return registering
+      ? AccountValidation.registrationPassword(password)
+      : password == confirmation && AccountValidation.password(password)
   }
 
   private func switchMode() {
@@ -233,20 +302,28 @@ private struct CredentialForm: View {
   }
 
   private func sendCode() {
-    guard !unavailable, seconds == 0 else { return }
+    guard !unavailable, validEmail, seconds == 0 else { return }
+    let recipient = address
+    sending = true
+    codeError = nil
+    requestID = nil
+    submissionError = nil
     Task {
+      defer {
+        now = Date()
+        sending = false
+      }
       do {
-        try await store.sendEmailCode(email: email, reset: resetting)
-        resendAt = Date().addingTimeInterval(60)
+        let expiry = try await store.sendEmailCode(email: recipient, reset: resetting)
+        guard recipient == address else { return }
+        // Only an accepted delivery replaces the previous challenge. In particular,
+        // 50322 must preserve both the prior code and the in-progress registration.
+        codeExpiry = expiry
         code = ""
-        store.message = String(appLocalized: "A code has been sent. It expires in 10 minutes.")
       } catch {
-        let failure = error as? AccountFailure
-        store.message = failure?.message ?? AccountFailure(status: 0).message
-        if failure?.status == 429 {
-          resendAt = Date().addingTimeInterval(Double(failure?.retryAfterSeconds ?? 60))
-          if failure?.code == 42931 { localLock = resendAt }
-        }
+        guard recipient == address else { return }
+        codeError = store.failureMessage(error)
+        requestID = (error as? AccountFailure)?.requestID
       }
     }
   }
@@ -254,6 +331,8 @@ private struct CredentialForm: View {
   private func submit() {
     guard canSubmit, !unavailable else { return }
     focus = nil
+    submissionError = nil
+    codeError = nil
     Task {
       if resetting {
         if await store.resetPassword(email: email, code: code, password: password) {
@@ -261,6 +340,9 @@ private struct CredentialForm: View {
           confirmation = ""
           code = ""
           onSwitch()
+        } else {
+          submissionError = store.message
+          store.message = nil
         }
       } else {
         let success = await store.authenticate(
@@ -270,6 +352,22 @@ private struct CredentialForm: View {
           password = ""
           code = ""
           onAuthenticated()
+        } else if registering {
+          submissionError = store.message
+          store.message = nil
+          switch store.registrationFailureCode {
+          case 4002:
+            codeError = submissionError
+            submissionError = nil
+            requestID = nil
+            codeExpiry = nil
+            code = ""
+            focus = .email
+          case 4005, 4008: focus = .username
+          case 4007: focus = .password
+          case 40021: focus = .code
+          default: break
+          }
         }
       }
     }

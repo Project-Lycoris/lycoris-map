@@ -21,7 +21,7 @@ final class AccountFlowTests: LocalBackendTestCase {
     XCTAssertTrue(app.textFields["auth.username"].waitForExistence(timeout: 8))
     attach(app, "i4-login")
     XCTAssertFalse(app.buttons["Continue with Apple"].exists)
-    XCTAssertTrue(
+    XCTAssertFalse(
       app.staticTexts[
         "Apple and Google login are not enabled yet. Please use your account password."
       ].exists)
@@ -104,21 +104,16 @@ final class AccountFlowTests: LocalBackendTestCase {
     app.buttons["account.close"].tap()
   }
 
-  func testAuthDynamicTypeAndRegistrationPlaceholder() async throws {
+  func testAuthDynamicTypeAndRegistrationEmailFirst() async throws {
     try await requireSyntheticStack()
     let app = launch(largeText: true)
     openAccount(app)
     logoutIfNeeded(app)
     XCTAssertTrue(app.buttons["auth.switch"].waitForExistence(timeout: 8))
     app.buttons["auth.switch"].tap()
-    let providerNote = app.staticTexts[
-      "Apple and Google login are not enabled yet. Please use your account password."
-    ]
-    for _ in 0..<8 {
-      if providerNote.isHittable { break }
-      app.swipeUp()
-    }
-    XCTAssertTrue(providerNote.isHittable)
+    XCTAssertTrue(app.textFields["auth.email"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["auth.sendCode"].exists)
+    XCTAssertFalse(app.secureTextFields["auth.password"].exists)
     XCTAssertFalse(app.buttons["Continue with Google"].exists)
     attach(app, "native-auth-register-large-type")
     XCTAssertTrue(app.buttons["account.close"].isHittable)
@@ -135,8 +130,10 @@ final class AccountFlowTests: LocalBackendTestCase {
     XCTAssertTrue(email.waitForExistence(timeout: 5))
     email.tap()
     email.typeText("keyboard@example.invalid\n")
-    app.typeText("keyboard_fixture\n")
-    XCTAssertEqual(app.textFields["auth.username"].value as? String, "keyboard_fixture")
+    app.typeText("123456")
+    XCTAssertTrue(app.textFields["auth.username"].waitForExistence(timeout: 4))
+    let suggested = try XCTUnwrap(app.textFields["auth.username"].value as? String)
+    XCTAssertTrue(suggested.hasPrefix("Lycoris_"))
     app.typeText("1")
     let password = app.secureTextFields["auth.password"]
     XCTAssertNotEqual(password.value as? String, password.placeholderValue)

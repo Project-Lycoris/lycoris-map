@@ -309,7 +309,7 @@ fun LycorisRoot(model: HomeViewModel) {
                             } else AccountPanel(
                                 model.accounts, model.container.clients, preferences.language, accountPage,
                                 { accountPage = it }, model::signedIn, model::closeSecondary, model::myPlaces,
-                                onMySubmissions = model::mySubmissions,
+                                onMySubmissions = model::mySubmissions, verificationTimers = model.verificationTimers,
                             )
                         }
                         SecondaryPage.CREATED -> {

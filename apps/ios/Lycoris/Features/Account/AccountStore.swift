@@ -8,6 +8,13 @@ enum ReportPlaceResult: Equatable, Sendable {
   case sessionExpired(String)
 }
 
+struct VerificationDeadlines {
+  var resendAt = Date.distantPast
+  var lockedUntil = Date.distantPast
+
+  var nextSendAt: Date { max(resendAt, lockedUntil) }
+}
+
 /// Owns identity and private UI data together. Async reads must validate their
 /// captured epoch before publishing, even when transport cancellation was requested.
 @MainActor @Observable
@@ -462,9 +469,14 @@ final class AccountStore {
     username: String, email: String, password: String, register: Bool, verificationCode: String = ""
   ) async -> Bool {
     guard !isBusy else { return false }
+    registrationFailureCode = nil
     // Checked before any session change: a refused username leaves the current state intact.
     if register, !AccountValidation.newUsername(username) {
       message = AccountFailure(status: 400, code: 4005).message
+      return false
+    }
+    if register, !AccountValidation.registrationPassword(password) {
+      message = AccountFailure(status: 400, code: 4007).message
       return false
     }
     isBusy = true
@@ -483,7 +495,7 @@ final class AccountStore {
         "username": username.trimmingCharacters(in: .whitespacesAndNewlines), "password": password,
       ]
       if register {
-        fields["email"] = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        fields["email"] = AccountValidation.normalizedEmail(email)
         fields["verificationCode"] = verificationCode
       }
       let authenticated = try await api.user(
@@ -514,14 +526,14 @@ final class AccountStore {
         await reconcile(expectedPublicId: expectedAuthenticatedPublicId)
       }
       let failure = error as? AccountFailure
-      if [4005, 40021, 40022, 42931, 42932, 42933, 50321].contains(failure?.code ?? 0) {
+      if register {
+        registrationFailureCode = failure?.code
+        if failure?.code == 42931 { recordVerificationFailure(failure, email: email) }
+      }
+      if [4002, 4005, 4007, 4008, 40021, 40022, 40023, 42931, 42932, 42933, 50321, 50322]
+          .contains(failure?.code ?? 0) {
         message = failureMessage(error)
-        if failure?.code == 42931 {
-          verificationLockedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-          verificationLockedUntil = Date().addingTimeInterval(
-            Double(failure?.retryAfterSeconds ?? 3600))
-        } else if !register && failure?.code == 42933 {
+        if !register && failure?.code == 42933 {
           loginLockedUntil = Date().addingTimeInterval(
             Double(max(1, failure?.retryAfterSeconds ?? 60)))
         }
@@ -543,8 +555,10 @@ final class AccountStore {
     }
   }
 
-  private(set) var verificationLockedUntil = Date.distantPast
-  private(set) var verificationLockedEmail = ""
+  private(set) var registrationFailureCode: Int?
+  // Registration and password recovery share the server's per-email cooldown. Keep only
+  // deadlines in memory so returning to a form cannot reset the timer or restore a code.
+  private var verificationDeadlines: [String: VerificationDeadlines] = [:]
   private(set) var loginLockedUntil = Date.distantPast
   private(set) var deleteAccountLockedUntil = Date.distantPast
   private(set) var deleteAccountLockedOwner: String?
@@ -554,18 +568,56 @@ final class AccountStore {
     return deleteAccountLockedUntil
   }
 
-  func sendEmailCode(email: String, reset: Bool) async throws {
+  func verificationTiming(for email: String) -> VerificationDeadlines {
+    verificationDeadlines[AccountValidation.normalizedEmail(email)] ?? VerificationDeadlines()
+  }
+
+  private func recordVerificationFailure(_ failure: AccountFailure?, email: String) {
+    guard let failure else { return }
+    let locked = failure.code == 42931
+    guard failure.status == 429 || [40023, 50321, 50322].contains(failure.code ?? 0)
+      || failure.retryAfterSeconds != nil
+    else { return }
+    let address = AccountValidation.normalizedEmail(email)
+    let seconds = failure.retryAfterSeconds ?? (locked ? 3600 : 60)
+    let deadline = Date().addingTimeInterval(Double(min(86400, max(0, seconds))))
+    var limits = verificationTiming(for: address)
+    if locked {
+      limits.lockedUntil = max(limits.lockedUntil, deadline)
+    } else {
+      limits.resendAt = max(limits.resendAt, deadline)
+    }
+    verificationDeadlines[address] = limits
+  }
+
+  @discardableResult
+  func sendEmailCode(email: String, reset: Bool) async throws -> Date {
     guard !isBusy else { throw AccountFailure(status: 429) }
+    let address = AccountValidation.normalizedEmail(email)
+    guard AccountValidation.email(address) else { throw AccountFailure(status: 400, code: 40022) }
+    let now = Date()
+    verificationDeadlines = verificationDeadlines.filter { $0.value.nextSendAt > now }
+    if let deadline = verificationDeadlines[address] {
+      throw AccountFailure(
+        status: 429, code: deadline.lockedUntil > now ? 42931 : 42932,
+        retryAfterSeconds: Int(ceil(deadline.nextSendAt.timeIntervalSince(now))))
+    }
     isBusy = true
-    message = nil
     defer { isBusy = false }
-    _ = try await api.send(
-      .json(
-        "api/auth/email-code",
-        fields: [
-          "email": email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-          "purpose": reset ? "reset_password" : "register",
-        ]))
+    do {
+      let timing = try await api.requireSuccessEnvelope(
+        .json(
+          "api/auth/email-code",
+          fields: ["email": address, "purpose": reset ? "reset_password" : "register"]))
+      let receivedAt = Date()
+      let cooldown = min(86400, max(0, timing?.retryAfterSeconds ?? 60))
+      verificationDeadlines[address] = VerificationDeadlines(
+        resendAt: receivedAt.addingTimeInterval(Double(cooldown)))
+      return receivedAt.addingTimeInterval(Double(min(86400, max(0, timing?.expiresInSeconds ?? 600))))
+    } catch {
+      recordVerificationFailure(error as? AccountFailure, email: address)
+      throw error
+    }
   }
 
   func resetPassword(email: String, code: String, password: String) async -> Bool {
@@ -574,11 +626,11 @@ final class AccountStore {
     message = nil
     defer { isBusy = false }
     do {
-      _ = try await api.send(
+      try await api.requireSuccessEnvelope(
         .json(
           "api/auth/reset-password",
           fields: [
-            "email": email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            "email": AccountValidation.normalizedEmail(email),
             "verificationCode": code, "newPassword": password,
           ]))
       // The acknowledged reset revoked the session server-side; do not retain
@@ -589,11 +641,7 @@ final class AccountStore {
       return true
     } catch {
       let failure = error as? AccountFailure
-      if failure?.code == 42931 {
-        verificationLockedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        verificationLockedUntil = Date().addingTimeInterval(
-          Double(failure?.retryAfterSeconds ?? 3600))
-      }
+      if failure?.code == 42931 { recordVerificationFailure(failure, email: email) }
       message = failureMessage(error)
       return false
     }
@@ -1673,7 +1721,7 @@ final class AccountStore {
     return .requestFailed
   }
 
-  private func failureMessage(_ error: Error) -> String {
+  func failureMessage(_ error: Error) -> String {
     if error is SessionStorageFailure {
       return String(appLocalized: "Could not save your session securely. Please try again.")
     }

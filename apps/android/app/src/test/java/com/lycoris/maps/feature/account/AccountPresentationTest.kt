@@ -63,4 +63,36 @@ class AccountPresentationTest {
                 .contains("Account deletion could not be confirmed"),
         )
     }
+
+    @Test fun emailCooldownSharedAcrossPurposesAndScopedToNormalizedAddress() {
+        val timers = VerificationTimers()
+        timers.afterFailure(" Me@Example.test ", ApiFailure.Http(503, 50321, retryAfterSeconds = 40), 1000L)
+        assertEquals(41000L, timers["me@example.test"]?.resendAt)
+        assertEquals(0L, timers["me@example.test"]?.lockedUntil)
+        assertNull(timers["other@example.test"])
+        timers.afterFailure("me@example.test", ApiFailure.Http(429, 42931, retryAfterSeconds = 90), 2000L)
+        assertEquals(92000L, timers["me@example.test"]?.lockedUntil)
+        timers.remember("other@example.test", 10, false, 93000L)
+        assertNull(timers["me@example.test"])
+    }
+    @Test fun deliveryFailuresDelayResendingWithoutLockingVerification() {
+        val timers = VerificationTimers()
+        val unavailable = ApiFailure.Http(503, 50321)
+        val rejected = ApiFailure.Http(400, 40023, retryAfterSeconds = 24)
+        val unconfirmed = ApiFailure.Http(503, 50322, retryAfterSeconds = 43)
+        timers.afterFailure("one@example.test", unavailable, 0L)
+        timers.afterFailure("two@example.test", rejected, 0L)
+        timers.afterFailure("three@example.test", unconfirmed, 0L)
+        assertEquals(VerificationTimers.Deadline(60_000L, 0L), timers["one@example.test"])
+        assertEquals(VerificationTimers.Deadline(24_000L, 0L), timers["two@example.test"])
+        assertEquals(VerificationTimers.Deadline(43_000L, 0L), timers["three@example.test"])
+        assertTrue(accountFailureMessage(rejected, Language.ZH, AccountPage.REGISTER).contains("核对邮箱地址"))
+        assertTrue(accountFailureMessage(unconfirmed, Language.ZH, AccountPage.RESET).contains("本次新验证码无效"))
+    }
+
+    @Test fun usernameCollisionAndSignupPasswordHaveSeparateMessages() {
+        assertTrue(accountFailureMessage(ApiFailure.Http(400, 4002), Language.ZH, AccountPage.REGISTER).contains("邮箱已注册"))
+        assertTrue(accountFailureMessage(ApiFailure.Http(400, 4008), Language.EN, AccountPage.REGISTER).contains("reuse your current code"))
+        assertTrue(accountFailureMessage(ApiFailure.Http(400, 4007), Language.ZH, AccountPage.REGISTER).contains("至少 8"))
+    }
 }

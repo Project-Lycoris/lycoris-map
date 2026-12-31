@@ -139,7 +139,11 @@
     <string name="account_display_name">Display Name</string>
     <string name="account_email">Email</string>
     <string name="account_verification_code">Verification Code</string>
-    <string name="account_code_sent">A code has been sent. It expires in 10 minutes.</string>
+    <string name="account_suggested_name">You can edit the suggested username.</string>
+    <string name="account_request_id">Request ID %1$s</string>
+    <string name="account_code_sent">Code sent. Valid for %1$d:%2$02d.</string>
+    <string name="account_code_expired">Code expired. Request a new one.</string>
+    <string name="account_code_first">Enter your code to set up your username and password.</string>
     <string name="account_resend_in">Resend in %1$ds</string>
     <string name="account_sending">Sending…</string>
     <string name="account_send_code">Send code</string>
