@@ -29,4 +29,12 @@ describe('public app information', () => {
         expect(contact('support')).toMatch(/^mailto:.+@.+/)
         expect(contact('privacy')).toBe(contact('support'))
     })
+
+    it('discloses the primary and fallback mail providers and limits the data sent', () => {
+        const services = readPage('privacy').querySelector('#services + dl')
+        const text = services?.textContent?.replace(/\s+/g, '')
+        expect(text).toMatch(/优先使用腾讯云邮件推送.*备用服务Gmail/)
+        expect(text).toContain('邮箱地址和验证码邮件内容')
+        expect(text).toContain('不会提供你的夏水仙账号密码')
+    })
 })

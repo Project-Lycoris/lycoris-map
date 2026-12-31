@@ -3,6 +3,7 @@ import type { SessionStore } from '@/features/auth/SessionStore'
 import type { LatLng } from '@/features/map/coords'
 import type { Marker } from '@/shared/api/markers'
 import * as writes from '@/shared/api/markerWrites'
+import { randomUuid } from '@/shared/lib/randomUuid'
 import { ApiError } from '@/shared/api/ApiError'
 import { privateKeys, type Language, type PrivateScope } from '@/shared/query/keys'
 import {
@@ -61,7 +62,7 @@ function fresh(
         round,
         language,
         owner,
-        requestId: crypto.randomUUID(),
+        requestId: randomUuid(),
         draft: { ...emptyContributionDraft },
         point: null,
         base: null,
@@ -244,7 +245,7 @@ export class ContributionStore {
         try {
             for (const file of files) if (!old.includes(file)) await this.validatePhoto(file)
             if (round !== this.snapshot.round || token !== this.photoRound) return
-            this.photoIds = files.map((file) => ids[old.indexOf(file)] ?? crypto.randomUUID())
+            this.photoIds = files.map((file) => ids[old.indexOf(file)] ?? randomUuid())
             this.publish({
                 draft: { ...this.snapshot.draft, photo: files[0] ?? null, photos: files },
                 phase:
@@ -430,7 +431,7 @@ export class ContributionStore {
             return
         // Only explicit user choice can allocate a new idempotency key. Do not submit the copy.
         this.reset('zh')
-        this.photoIds = draftPhotos(draft).map(() => crypto.randomUUID())
+        this.photoIds = draftPhotos(draft).map(() => randomUuid())
         this.publish({ draft, point })
     }
     submit = async (scope: PrivateScope, resendUnconfirmed = false) => {
@@ -543,7 +544,7 @@ export class ContributionStore {
         const { saved, draft } = this.snapshot
         const photos = draftPhotos(draft)
         for (let index = this.snapshot.uploadedCount; index < photos.length; index++) {
-            this.photoIds[index] ??= crypto.randomUUID()
+            this.photoIds[index] ??= randomUuid()
             this.publish({ phase: 'photo-saving' })
             this.uploadController = new AbortController()
             try {

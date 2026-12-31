@@ -152,15 +152,20 @@ it('cancelling login clears the queued bookmark and restores keyboard focus', as
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     expect(places.setFavorite).not.toHaveBeenCalled()
 })
-it('registers with a six-digit verification code', async () => {
+it('registers with a six-digit code even without crypto.randomUUID', async () => {
+    vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) })
     setup()
     await openAccount()
     fireEvent.click(screen.getByRole('button', { name: 'Register Here.' }))
-    expect(screen.getByLabelText('Verification Code')).toBeEnabled()
-    fireEvent.change(screen.getByLabelText('Verification Code'), { target: { value: '123456' } })
+    expect(screen.getByLabelText('Verification Code')).toBeDisabled()
     fireEvent.change(screen.getByLabelText('Email', { exact: true }), {
         target: { value: 'S4@example.test' },
     })
+    expect(screen.queryByLabelText('Password')).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Verification Code'), { target: { value: '123456' } })
+    expect((screen.getByLabelText('Username') as HTMLInputElement).value).toMatch(
+        /^Lycoris_[a-f0-9]{12}$/,
+    )
     fireEvent.change(screen.getByLabelText('Username', { exact: true }), {
         target: { value: 'S4' },
     })
@@ -260,8 +265,15 @@ it.each(['login', 'register'])(
         }))
         setup()
         await openAccount()
-        if (view === 'register')
+        if (view === 'register') {
             fireEvent.click(screen.getByRole('button', { name: 'Register Here.' }))
+            fireEvent.change(screen.getByLabelText('Email'), {
+                target: { value: 'test@example.test' },
+            })
+            fireEvent.change(screen.getByLabelText('Verification Code'), {
+                target: { value: '123456' },
+            })
+        }
         fireEvent.change(screen.getByLabelText('Password', { exact: true }), {
             target: { value: 'synthetic-draft' },
         })
@@ -343,7 +355,10 @@ it('uses retryAfterSeconds from a real transport 429 response', async () => {
 })
 it('finishes password recovery then returns to login without signing in', async () => {
     const reset = vi.spyOn(api, 'resetPassword').mockResolvedValue(undefined)
-    vi.spyOn(api, 'sendEmailCode').mockResolvedValue(undefined)
+    vi.spyOn(api, 'sendEmailCode').mockResolvedValue({
+        retryAfterSeconds: 35,
+        expiresInSeconds: 300,
+    })
     setup()
     await openAccount()
     fireEvent.click(screen.getByRole('button', { name: 'Forgot password?' }))
@@ -353,7 +368,9 @@ it('finishes password recovery then returns to login without signing in', async 
     fireEvent.change(screen.getByLabelText('New Password'), { target: { value: 'new-secret' } })
     fireEvent.change(screen.getByLabelText('Confirm Password'), { target: { value: 'new-secret' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send code' }))
-    await screen.findByText('A code has been sent. It expires in 10 minutes.')
+    await screen.findByText('Code sent. Valid for 5:00.')
+    expect(screen.getByRole('button', { name: 'Resend in 35s' })).toBeDisabled()
+    expect(screen.getByLabelText('Verification Code')).toHaveFocus()
     fireEvent.change(screen.getByLabelText('Verification Code'), { target: { value: '654321' } })
     fireEvent.submit(screen.getByLabelText('New Password').closest('form')!)
     await waitFor(() =>
@@ -375,10 +392,11 @@ it('blocks registration usernames containing @ before submitting', async () => {
     setup()
     await openAccount()
     fireEvent.click(screen.getByRole('button', { name: 'Register Here.' }))
-    fireEvent.change(screen.getByLabelText('Username', { exact: true }), {
+    fireEvent.change(screen.getByLabelText('Email', { exact: true }), {
         target: { value: 'alice@example.test' },
     })
-    fireEvent.change(screen.getByLabelText('Email', { exact: true }), {
+    fireEvent.change(screen.getByLabelText('Verification Code'), { target: { value: '123456' } })
+    fireEvent.change(screen.getByLabelText('Username', { exact: true }), {
         target: { value: 'alice@example.test' },
     })
     fireEvent.change(screen.getByLabelText('Password', { exact: true }), {
@@ -576,4 +594,117 @@ it('shows an upfront notice for admin accounts on the Delete Account screen', as
     expect(
         screen.queryByRole('button', { name: 'Delete Account Permanently' }),
     ).not.toBeInTheDocument()
+})
+
+it('keeps a failed send cooldown per email across recovery, without stale alerts', async () => {
+    vi.spyOn(api, 'sendEmailCode').mockRejectedValueOnce(
+        new ApiError(503, 'unavailable', {
+            code: 50321,
+            retryAfterSeconds: 47,
+            body: JSON.stringify({ data: { retryAfterSeconds: 11 } }),
+        }),
+    )
+    setup()
+    await openAccount()
+    fireEvent.click(screen.getByRole('button', { name: 'Register Here.' }))
+    const email = screen.getByLabelText('Email')
+    fireEvent.change(email, { target: { value: 'bad@' } })
+    expect(screen.getByRole('button', { name: 'Send code' })).toBeDisabled()
+    fireEvent.change(email, { target: { value: 'EX@example.test' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send code' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Email verification is temporarily unavailable',
+    )
+    expect(screen.getByRole('button', { name: /Resend in 4[67]s/ })).toBeDisabled()
+    fireEvent.change(email, { target: { value: 'other@example.test' } })
+    expect(screen.getByRole('button', { name: 'Send code' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Login Here.' }))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Forgot password?' }))
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'ex@example.test' } })
+    expect(screen.getByRole('button', { name: /Resend in 4[67]s/ })).toBeDisabled()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+it.each([
+    [503, 50321, undefined, /Resend in (59|60)s/, 'temporarily unavailable'],
+    [400, 40023, 38, /Resend in 3[78]s/, 'Check your email address'],
+    [503, 50322, 24, /Resend in 2[34]s/, 'previous unexpired code'],
+] as const)(
+    'handles delivery failure %i/%i without locking a previous code',
+    async (status, code, retryAfterSeconds, countdown, message) => {
+        vi.spyOn(api, 'sendEmailCode').mockRejectedValueOnce(
+            new ApiError(status, 'delivery', { code, retryAfterSeconds }),
+        )
+        setup()
+        await openAccount()
+        fireEvent.click(screen.getByRole('button', { name: 'Register Here.' }))
+        const email = screen.getByLabelText('Email')
+        fireEvent.change(email, { target: { value: 'test@example.test' } })
+        const previous = screen.getByLabelText('Verification Code')
+        fireEvent.change(previous, { target: { value: '123456' } })
+        fireEvent.click(screen.getByRole('button', { name: 'Send code' }))
+        expect(await screen.findByRole('alert')).toHaveTextContent(message)
+        expect(screen.getByRole('button', { name: countdown })).toBeDisabled()
+        expect(previous).toHaveValue('123456')
+        expect(previous).toBeEnabled()
+        fireEvent.change(email, { target: { value: 'other@example.test' } })
+        expect(screen.getByRole('button', { name: 'Send code' })).toBeEnabled()
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    },
+)
+it('returns to email entry after the server consumes a code for an already registered email', async () => {
+    vi.mocked(api.register).mockRejectedValueOnce(new ApiError(400, 'duplicate', { code: 4002 }))
+    vi.spyOn(api, 'sendEmailCode').mockResolvedValue({
+        retryAfterSeconds: 48,
+        expiresInSeconds: 600,
+    })
+    setup()
+    await openAccount()
+    fireEvent.click(screen.getByRole('button', { name: 'Register Here.' }))
+    const email = screen.getByLabelText('Email')
+    fireEvent.change(email, { target: { value: 'used@example.test' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send code' }))
+    await screen.findByText(/Code sent\./)
+    const code = screen.getByLabelText('Verification Code')
+    fireEvent.change(code, { target: { value: '123456' } })
+    const password = screen.getByLabelText('Password')
+    fireEvent.change(password, { target: { value: 'long-pass' } })
+    fireEvent.submit(password.closest('form')!)
+    expect(await screen.findByRole('alert')).toHaveTextContent('This email is already registered')
+    expect(email).toHaveFocus()
+    expect(code).toHaveValue('')
+    expect(screen.queryByLabelText('Password')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Code sent\./)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Resend in/ })).toBeDisabled()
+    fireEvent.change(email, { target: { value: 'other@example.test' } })
+    expect(screen.getByRole('button', { name: 'Send code' })).toBeEnabled()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+it('rejects short registration passwords, and lets a user resolve a duplicate name with the same code', async () => {
+    vi.mocked(api.register).mockRejectedValueOnce(new ApiError(400, 'duplicate', { code: 4008 }))
+    setup()
+    await openAccount()
+    fireEvent.click(screen.getByRole('button', { name: 'Register Here.' }))
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'test@example.test' } })
+    fireEvent.change(screen.getByLabelText('Verification Code'), { target: { value: '123456' } })
+    const pass = screen.getByLabelText('Password')
+    fireEvent.change(pass, { target: { value: 'short' } })
+    fireEvent.submit(pass.closest('form')!)
+    expect(screen.getByRole('alert')).toHaveTextContent('Use at least 8')
+    expect(api.register).not.toHaveBeenCalled()
+    fireEvent.change(pass, { target: { value: 'long-pass' } })
+    fireEvent.submit(pass.closest('form')!)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Choose another username')
+    expect(screen.getByLabelText('Verification Code')).toHaveValue('123456')
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'renamed' } })
+    fireEvent.submit(pass.closest('form')!)
+    await waitFor(() =>
+        expect(api.register).toHaveBeenLastCalledWith({
+            username: 'renamed',
+            password: 'long-pass',
+            email: 'test@example.test',
+            verificationCode: '123456',
+        }),
+    )
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
 })

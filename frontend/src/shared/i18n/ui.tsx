@@ -72,6 +72,17 @@ export const uiMessages = {
     'The request could not be completed. Try again.': '请求未完成，请重试。',
     'Use at least 4 characters and no more than 72 UTF-8 bytes for your password.':
         '密码至少 4 个字符，且不超过 72 个 UTF-8 字节。',
+    'Use at least 8 characters and no more than 72 UTF-8 bytes for your password.':
+        '密码至少 8 个字符，且不超过 72 个 UTF-8 字节。',
+    'This email is already registered. Sign in or use another email.':
+        '该邮箱已注册，请登录或换个邮箱。',
+    'Choose another username. You can reuse your current code.':
+        '用户名已被使用。请换个用户名，原验证码仍可使用。',
+    'Enter your code to set up your username and password.': '输入验证码后即可设置用户名和密码。',
+    'Request ID {id}': '请求编号 {id}',
+    'You can edit the suggested username.': '你可以修改系统推荐的用户名。',
+    'Code sent. Valid for {time}.': '验证码已发送，剩余有效时间 {time}。',
+    'Code expired. Request a new one.': '验证码已过期，请重新获取。',
     'Your account was created. Please log in when the service is available.':
         '账号已创建，请在服务恢复后登录。',
     'Close languages': '关闭语言设置',
@@ -256,6 +267,10 @@ export const uiMessages = {
     'Please wait before requesting another code.': '请求过于频繁，请稍后重新获取验证码。',
     'Email verification is temporarily unavailable. Try again later.':
         '邮箱验证暂时不可用，请稍后重试。',
+    'We couldn’t deliver the code. Check your email address or use another one.':
+        '验证码无法送达，请核对邮箱地址或换个邮箱。',
+    'Delivery was not confirmed. The new code is invalid. Try a previous unexpired code or request another after the countdown.':
+        '未能确认发送结果，本次新验证码无效。可尝试之前尚未过期的验证码，或在倒计时结束后重新获取。',
     'Password reset. Please log in with your new password.': '密码已重置，请使用新密码登录。',
     'Not enabled yet': '暂未启用',
     'Already have an account?': '已有账号？',

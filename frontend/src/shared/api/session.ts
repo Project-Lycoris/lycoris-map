@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import { request, requestBlob } from './transport'
 import { parseAuthEnvelope } from './envelope'
 import { ApiError } from './ApiError'
@@ -74,12 +75,16 @@ export async function uploadMyAvatar(file: File, signal?: AbortSignal): Promise<
 }
 
 export type EmailCodePurpose = 'register' | 'reset_password'
+const codeReceipt = z.object({
+    retryAfterSeconds: z.number().int().min(0).max(86400),
+    expiresInSeconds: z.number().int().min(1).max(86400),
+})
 export async function sendEmailCode(
     email: string,
     purpose: EmailCodePurpose,
     language: string,
-): Promise<void> {
-    envelopeData(
+): Promise<z.infer<typeof codeReceipt>> {
+    const data = envelopeData(
         await request('/api/auth/email-code', {
             method: 'POST',
             json: { email, purpose },
@@ -87,6 +92,9 @@ export async function sendEmailCode(
             timeoutMs: 22000,
         }),
     )
+    const parsed = codeReceipt.safeParse(data)
+    if (!parsed.success) throw new Error('Invalid account response')
+    return parsed.data
 }
 export type ResetPasswordInput = { email: string; verificationCode: string; newPassword: string }
 export async function resetPassword(input: ResetPasswordInput): Promise<void> {

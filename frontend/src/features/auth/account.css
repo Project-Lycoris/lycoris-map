@@ -222,6 +222,18 @@
         filter: none !important;
     }
 }
+.account-hint {
+    margin: 0;
+    color: var(--ui-text-secondary);
+    font: 400 0.875rem/1.45 var(--ui-font-body);
+}
+.account-request-id {
+    display: block;
+    user-select: text;
+}
+.account-fields .account-status {
+    margin: 0;
+}
 .account-status {
     margin: 12px 0;
     font: 500 0.875rem/1.45 var(--ui-font-body);

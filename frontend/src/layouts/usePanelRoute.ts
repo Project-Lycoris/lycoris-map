@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router'
+import { randomUuid } from '@/shared/lib/randomUuid'
 import { parsePanel, type Panel } from './types'
 import { isSettingsPanel } from '@/features/preferences/Settings'
 type ReturnState = { owner: string; focusId: string; replaceClose: boolean }
@@ -21,7 +22,7 @@ export function usePanelRoute(
 ) {
     const location = useLocation()
     const navigate = useNavigate()
-    const owner = useRef(crypto.randomUUID())
+    const owner = useRef(randomUuid())
     const restoreFocus = useRef<string | null>(null)
     const field = design ? 'screen' : 'panel'
     const params = new URLSearchParams(location.search)

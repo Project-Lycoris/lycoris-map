@@ -1,6 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query'
 import * as api from '@/shared/api/session'
 import type { User } from '@/shared/api/users'
+import { randomUuid } from '@/shared/lib/randomUuid'
 import { ApiError } from '@/shared/api/ApiError'
 import { combineSignals } from '@/shared/api/combineSignals'
 import { privateKeys, publicKeys, type PrivateScope } from '@/shared/query/keys'
@@ -139,7 +140,7 @@ export class SessionStore {
     connect = () => {
         this.stopSync?.()
         let channel: BroadcastChannel | undefined
-        const source = crypto.randomUUID()
+        const source = randomUuid()
         const seen = new Set<string>()
         const receive = (data: unknown) => {
             if (
@@ -179,7 +180,7 @@ export class SessionStore {
         window.addEventListener('focus', focus)
         window.addEventListener('pageshow', focus)
         this.emitChange = () => {
-            const event = { type: 'session', source, id: crypto.randomUUID() }
+            const event = { type: 'session', source, id: randomUuid() }
             try {
                 channel?.postMessage(event)
             } catch {

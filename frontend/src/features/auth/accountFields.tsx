@@ -54,13 +54,49 @@ export function usernameRuleError(value: string): string | null {
     if (value.includes('@')) return "Usernames can't contain @."
     return null
 }
-export function passwordError(value: string): string | null {
-    if (value.length < 4 || new TextEncoder().encode(value).length > 72)
-        return 'Use at least 4 characters and no more than 72 UTF-8 bytes for your password.'
-    return null
+export function validEmailAddress(value: string): boolean {
+    const email = value.trim().toLowerCase()
+    const [local, domain, extra] = email.split('@')
+    if (
+        !local ||
+        !domain ||
+        extra !== undefined ||
+        /\s/.test(email) ||
+        local.startsWith('.') ||
+        local.endsWith('.') ||
+        email.includes('..')
+    )
+        return false
+    const encoder = new TextEncoder()
+    if (encoder.encode(email).length > 254 || encoder.encode(local).length > 64) return false
+    const labels = domain.split('.')
+    return (
+        labels.length >= 2 &&
+        labels.every((label) => label && !label.startsWith('-') && !label.endsWith('-'))
+    )
+}
+export function passwordError(value: string, registration = false): string | null {
+    if (value.length >= (registration ? 8 : 4) && new TextEncoder().encode(value).length <= 72)
+        return null
+    return registration
+        ? 'Use at least 8 characters and no more than 72 UTF-8 bytes for your password.'
+        : 'Use at least 4 characters and no more than 72 UTF-8 bytes for your password.'
 }
 export function retryDelaySeconds(error: unknown): number {
-    if (!(error instanceof ApiError) || error.status !== 429) return 0
+    if (!(error instanceof ApiError)) return 0
+    if (
+        error.status !== 429 &&
+        error.code !== 40023 &&
+        error.code !== 50321 &&
+        error.code !== 50322
+    )
+        return 0
+    if (
+        error.retryAfterSeconds !== undefined &&
+        Number.isFinite(error.retryAfterSeconds) &&
+        error.retryAfterSeconds >= 0
+    )
+        return Math.min(86400, error.retryAfterSeconds)
     try {
         const body: unknown = JSON.parse(error.body ?? '{}')
         if (
@@ -72,7 +108,7 @@ export function retryDelaySeconds(error: unknown): number {
             'retryAfterSeconds' in body.data
         ) {
             const seconds = body.data.retryAfterSeconds
-            if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0)
+            if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0)
                 return Math.min(86400, seconds)
         }
     } catch {
@@ -82,8 +118,21 @@ export function retryDelaySeconds(error: unknown): number {
 }
 export function accountError(error: unknown): string {
     if (error instanceof ApiError) {
+        if (error.code === 4002)
+            return 'This email is already registered. Sign in or use another email.'
         if (error.code === 4005) return "Usernames can't contain @."
         if (error.code === 4006) return 'Current password is incorrect. Please try again.'
+        if (error.code === 4007)
+            return 'Use at least 8 characters and no more than 72 UTF-8 bytes for your password.'
+        if (error.code === 4008) return 'Choose another username. You can reuse your current code.'
+        if (error.code === 40021) return 'Verification code is invalid or expired.'
+        if (error.code === 40022) return 'Enter a valid email address.'
+        if (error.code === 40023)
+            return 'We couldn’t deliver the code. Check your email address or use another one.'
+        if (error.code === 50321)
+            return 'Email verification is temporarily unavailable. Try again later.'
+        if (error.code === 50322)
+            return 'Delivery was not confirmed. The new code is invalid. Try a previous unexpired code or request another after the countdown.'
         if (error.code === 4031) return 'Admin accounts cannot be self-deleted.'
         if (error.code === 42935) return 'Too many account deletion attempts. Try again later.'
         if (error.code === 42934) return 'Too many password change attempts. Try again later.'

@@ -5,6 +5,7 @@ import { useSession } from './SessionProvider'
 export type AccountView =
     'login' | 'register' | 'reset' | 'profile' | 'password' | 'created' | 'delete'
 type Resume = (scope: PrivateScope) => void | Promise<void>
+type CodeDeadline = { resendAt: number; lockedUntil: number }
 type AccountFlow = {
     view: AccountView | null
     message: string | null
@@ -17,12 +18,30 @@ type AccountFlow = {
     authenticated: (round: number) => Promise<void>
     notify: (message: string | null) => void
     restoreFocus: () => void
+    codeDeadlines: ReadonlyMap<string, CodeDeadline>
+    rememberCodeDeadline: (email: string, resendAt: number, locked: boolean) => void
 }
 const Context = createContext<AccountFlow | null>(null)
 export function AccountFlowProvider({ children }: { children: ReactNode }) {
     const { store } = useSession()
     const [view, updateView] = useState<AccountView | null>(null)
     const [round, updateRound] = useState(0)
+    // Registration and recovery share server limits, but never share code inputs or notices.
+    const [codeDeadlines, setCodeDeadlines] = useState(new Map<string, CodeDeadline>())
+    const rememberCodeDeadline = (email: string, resendAt: number, locked: boolean) => {
+        const now = Date.now()
+        setCodeDeadlines((previous) => {
+            const next = new Map(previous)
+            for (const [key, deadline] of next)
+                if (Math.max(deadline.resendAt, deadline.lockedUntil) <= now) next.delete(key)
+            const current = next.get(email)
+            next.set(email, {
+                resendAt: Math.max(resendAt, current?.resendAt ?? 0),
+                lockedUntil: Math.max(locked ? resendAt : 0, current?.lockedUntil ?? 0),
+            })
+            return next
+        })
+    }
     const currentRound = useRef(0)
     const setView = (next: AccountView | null) => {
         currentRound.current += 1
@@ -94,6 +113,8 @@ export function AccountFlowProvider({ children }: { children: ReactNode }) {
                 authenticated,
                 notify,
                 restoreFocus,
+                codeDeadlines,
+                rememberCodeDeadline,
             }}
         >
             {children}
