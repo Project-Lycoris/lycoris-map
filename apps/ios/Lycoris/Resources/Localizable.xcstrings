@@ -1365,18 +1365,82 @@
         }
       }
     },
-    "Check your details. That username or email may already be in use.": {
+    "Your account was created. Log in with your email and password.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Check your details. That username or email may already be in use."
+            "value": "Your account was created. Log in with your email and password."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请检查填写的信息，用户名或邮箱可能已被使用。"
+            "value": "账号已创建，请使用邮箱和密码登录。"
+          }
+        }
+      }
+    },
+    "Enter a username.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a username."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入用户名。"
+          }
+        }
+      }
+    },
+    "Use at most 255 characters for your username.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use at most 255 characters for your username."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用户名不能超过 255 个字符。"
+          }
+        }
+      }
+    },
+    "Password too long. Use at most 72 UTF-8 bytes.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Password too long. Use at most 72 UTF-8 bytes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密码过长，请缩短至 72 个 UTF-8 字节以内。"
+          }
+        }
+      }
+    },
+    "Password too short. Use at least 8 characters.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Password too short. Use at least 8 characters."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密码过短，请至少输入 8 个字符。"
           }
         }
       }

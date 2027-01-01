@@ -79,6 +79,15 @@ struct AccountHTTPTests {
     }
   }
 
+  @Test func rejectedRegistrationEnvelopeCannotInstallASessionCookie() async throws {
+    let client = api("rejected-register")
+    await #expect(throws: AccountFailure(status: 400, code: 40021)) {
+      try await client.user(.json("api/register", fields: ["verificationCode": "000000"]))
+    }
+    let storage = try #require(client.session.configuration.httpCookieStorage)
+    #expect((storage.cookies ?? []).isEmpty)
+  }
+
   @Test func accountSessionUsesIsolatedEphemeralCookiesAndNoPrivateCache() {
     let config = AccountAPI().session.configuration
     #expect(config.httpShouldSetCookies)
@@ -155,7 +164,12 @@ private final class AccountStubProtocol: URLProtocol, @unchecked Sendable {
     let url = request.url!
     let status: Int
     let body: String
+    var headers = ["X-Request-ID": "account-test"]
     switch url.host?.split(separator: ".").first {
+    case "rejected-register":
+      status = 200
+      body = #"{"code":40021,"data":{"publicId":"fixture-id"}}"#
+      headers["Set-Cookie"] = "LYCORIS_SESSION=synthetic; HttpOnly; Path=/; Max-Age=3600"
     case "unauthorized":
       status = 401
       body = #"{"code":4001,"data":null}"#
@@ -180,7 +194,7 @@ private final class AccountStubProtocol: URLProtocol, @unchecked Sendable {
       self,
       didReceive: HTTPURLResponse(
         url: url, statusCode: status, httpVersion: "HTTP/1.1",
-        headerFields: ["X-Request-ID": "account-test"])!, cacheStoragePolicy: .notAllowed)
+        headerFields: headers)!, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: Data(body.utf8))
     client?.urlProtocolDidFinishLoading(self)
   }

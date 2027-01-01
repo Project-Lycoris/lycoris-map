@@ -148,7 +148,7 @@ struct AccountTests {
       !(await store.authenticate(
         username: "taken", email: "user@example.test", password: "new-password",
         register: true, verificationCode: "123456")))
-    #expect(store.registrationFailureCode == 4008 && store.user == nil)
+    #expect(store.verificationFailure?.code == 4008 && store.user == nil)
     #expect(store.message == AccountFailure(status: 400, code: 4008).message)
     await api.clearRejection("api/register")
     await api.clearIdentityFailure()
@@ -158,9 +158,118 @@ struct AccountTests {
       await store.authenticate(
         username: username, email: "user@example.test", password: "new-password",
         register: true, verificationCode: "123456"))
-    #expect(store.registrationFailureCode == nil)
+    #expect(store.verificationFailure == nil)
     #expect(await api.loginFields?["verificationCode"] == "123456")
     #expect(store.user?.publicId == username)
+  }
+
+  @Test(arguments: [4002, 4007, 4008, 40021, 40022, 4004])
+  func registrationRejectionsHaveSpecificMessagesAndNeverAcceptAPreviousSession(code: Int) async {
+    let api = AccountFixture()
+    let rejection = AccountFailure(status: 400, code: code, requestID: "fixture-trace")
+    await api.reject("api/register", with: rejection)
+    let store = AccountStore(api: api)
+    #expect(
+      !(await store.authenticate(
+        username: "new-user", email: "new@example.test", password: "new-password",
+        register: true, verificationCode: "123456")))
+    #expect(store.user == nil && !store.registrationRequiresLogin)
+    #expect(store.verificationFailure == rejection)
+    #expect(store.message == rejection.message)
+    #expect(store.verificationFailure?.rejectsEnteredCode == (code == 40021))
+    if code != 4002 {
+      #expect(store.message != AccountFailure(status: 400, code: 4002).message)
+    }
+    if code == 4004 { #expect(store.message == AccountFailure(status: 400).message) }
+  }
+
+  @Test(arguments: [40021, 50321, 50322])
+  func passwordResetOnlyRejectsTheEnteredCodeAfterAnExplicitInvalidCodeResponse(code: Int) async {
+    let api = AccountFixture()
+    let failure = AccountFailure(
+      status: code == 40021 ? 400 : 503, code: code, requestID: "reset-trace")
+    await api.reject("api/auth/reset-password", with: failure)
+    let store = AccountStore(api: api)
+    #expect(
+      !(await store.resetPassword(
+        email: "user@example.test", code: "000000", password: "new-password")))
+    #expect(store.verificationFailure == failure)
+    #expect(store.verificationFailure?.rejectsEnteredCode == (code == 40021))
+    await api.clearRejection("api/auth/reset-password")
+    #expect(
+      await store.resetPassword(
+        email: "user@example.test", code: "123456", password: "new-password"))
+    #expect(store.verificationFailure == nil)
+  }
+
+  @Test func registrationFailureEnvelopesAreNotMistakenForAnUnavailableServer() async {
+    let api = AccountFixture()
+    await api.configureRegistration(#"{"code":4007,"data":null}"#)
+    let store = AccountStore(api: api)
+    #expect(
+      !(await store.authenticate(
+        username: "new-user", email: "new@example.test", password: "new-password",
+        register: true, verificationCode: "123456")))
+    #expect(store.message == AccountFailure(status: 400, code: 4007).message)
+    #expect(store.user == nil && !store.registrationRequiresLogin)
+  }
+
+  @Test func confirmedRegistrationRechecksTheSessionWithoutRepeatingThePost() async throws {
+    let api = AccountFixture()
+    await api.configureRegistration(
+      #"{"code":0,"data":{"publicId":"account-a"}}"#, sessionFailures: [503])
+    await api.hold("POST api/register")
+    let store = AccountStore(api: api)
+    let first = Task {
+      await store.authenticate(
+        username: "account-a", email: "new@example.test", password: "new-password",
+        register: true, verificationCode: "123456")
+    }
+    try await waitFor { await api.hasPending }
+    #expect(
+      !(await store.authenticate(
+        username: "account-a", email: "new@example.test", password: "new-password",
+        register: true, verificationCode: "123456")))
+    await api.release()
+    #expect(await first.value)
+    #expect(await api.registrationWrites == 1)
+    #expect(store.user?.publicId == "account-a")
+    #expect(store.message == nil && !store.registrationRequiresLogin && !store.isBusy)
+  }
+
+  @Test(arguments: [[401], [503, 503], [503, 401], [503], []])
+  func confirmedRegistrationRequiresLoginWhenSessionIsMissingOrBelongsToSomeoneElse(
+    sessionFailures: [Int]
+  ) async {
+    let api = AccountFixture()
+    // Any successful /me here returns the previous account-a, never the accepted account-b.
+    await api.configureRegistration(
+      #"{"code":0,"data":{"publicId":"account-b"}}"#, sessionFailures: sessionFailures)
+    let store = AccountStore(api: api)
+    #expect(
+      !(await store.authenticate(
+        username: "account-b", email: "new@example.test", password: "new-password",
+        register: true, verificationCode: "123456")))
+    #expect(await api.registrationWrites == 1)
+    #expect(store.registrationRequiresLogin && store.user == nil)
+    #expect(store.message == AccountFailure.registrationLoginRequired)
+    #expect(store.bookmarks.isEmpty && !store.isBusy)
+  }
+
+  @Test(arguments: [503, 50321, 50323])
+  func onlyExplicitPostCommitFailureConfirmsCreation(code: Int) async {
+    let api = AccountFixture()
+    await api.reject("api/register", with: AccountFailure(status: 503, code: code))
+    let store = AccountStore(api: api)
+    #expect(
+      !(await store.authenticate(
+        username: "new-user", email: "new@example.test", password: "new-password",
+        register: true, verificationCode: "123456")))
+    #expect(store.user == nil)
+    #expect(store.registrationRequiresLogin == (code == 50323))
+    #expect((store.message == AccountFailure.registrationLoginRequired) == (code == 50323))
+    #expect(await store.authenticate(username: "new-user", email: "", password: "new-password", register: false))
+    #expect(!store.registrationRequiresLogin && store.message == nil)
   }
 
   @Test func recoveryInvalidatesPrivateDataAndReturnsToAnonymous() async throws {
@@ -756,6 +865,13 @@ private actor AccountFixture: AccountServing {
   var loginFields: [String: String]?
   var emailFields: [String: String]?
   var codeResponse = #"{"code":0,"data":null}"#
+  private var registrationResponse: String?
+  private var sessionFailures: [Int] = []
+  private(set) var registrationWrites = 0
+  func configureRegistration(_ body: String, sessionFailures: [Int] = []) {
+    registrationResponse = body
+    self.sessionFailures = sessionFailures
+  }
   func setCodeResponse(_ value: String) { codeResponse = value }
   func clearIdentityFailure() { failure = nil }
   var verificationLocked = false
@@ -821,6 +937,7 @@ private actor AccountFixture: AccountServing {
     if let failure = pathFailures[request.path] { throw failure }
     switch request.path {
     case "api/me":
+      if !sessionFailures.isEmpty { throw AccountFailure(status: sessionFailures.removeFirst()) }
       if let failure { throw AccountFailure(status: failure) }
       guard let identity else { throw AccountFailure(status: 401) }
       if request.method == "PATCH" {
@@ -839,6 +956,10 @@ private actor AccountFixture: AccountServing {
       if request.path == "api/auth/reset-password" { identity = nil }
       return Data(#"{"code":0,"data":null}"#.utf8)
     case "api/login", "api/register":
+      if request.path == "api/register" {
+        registrationWrites += 1
+        if let registrationResponse { return Data(registrationResponse.utf8) }
+      }
       let fields = try JSONDecoder().decode([String: String].self, from: request.body!)
       loginFields = fields
       identity = fields["username"]

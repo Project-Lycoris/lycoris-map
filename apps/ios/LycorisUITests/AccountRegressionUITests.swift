@@ -109,6 +109,10 @@ import XCTest
     password.typeText("a")
     let masked = try XCTUnwrap(password.value as? String)
     XCTAssertFalse(masked.isEmpty || masked == password.placeholderValue)
+    let passwordRule = app.staticTexts["auth.passwordRule"]
+    XCTAssertTrue(passwordRule.waitForExistence(timeout: 3))
+    XCTAssertEqual(passwordRule.label, "Password too short. Use at least 8 characters.")
+    XCTAssertFalse(app.buttons["auth.submit"].isEnabled)
     try await configure(["uncertainDelivery": true])
     send.tap()
     let error = app.staticTexts["auth.codeError"]

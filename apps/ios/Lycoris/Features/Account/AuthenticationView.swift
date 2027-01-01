@@ -20,7 +20,9 @@ struct AuthenticationView: View {
           credentials(registering: true)
         }
     }
-    .onChange(of: registering) { _, _ in store.message = nil }
+    .onChange(of: registering) { _, active in
+      if active || !store.registrationRequiresLogin { store.message = nil }
+    }
     .onChange(of: resetting) { _, active in
       if active { store.message = nil }
     }
@@ -48,8 +50,10 @@ private struct CredentialForm: View {
   @State private var confirmation = ""
   @State private var code = ""
   @State private var sending = false
+  @State private var submitting = false
   @State private var codeExpiry: Date?
   @State private var codeError: String?
+  @State private var rejectedCode: AccountFailure?
   @State private var requestID: String?
   @State private var submissionError: String?
   @State private var showingDetails = false
@@ -70,7 +74,7 @@ private struct CredentialForm: View {
   }
   @FocusState private var focus: Field?
   private enum Field { case email, username, password, code, confirmation }
-  private var unavailable: Bool { store.isBusy || store.isChecking || sending }
+  private var unavailable: Bool { store.isBusy || store.isChecking || sending || submitting }
   private var usernameRejected: Bool {
     registering && !AccountValidation.newUsername(username)
   }
@@ -104,6 +108,7 @@ private struct CredentialForm: View {
       code = ""
       codeExpiry = nil
       codeError = nil
+      rejectedCode = nil
       requestID = nil
       submissionError = nil
       showingDetails = false
@@ -120,12 +125,12 @@ private struct CredentialForm: View {
       }
     }
     .navigationBarTitleDisplayMode(.inline)
-    .navigationBarBackButtonHidden(store.isBusy || sending)
+    .navigationBarBackButtonHidden(store.isBusy || sending || submitting)
     .toolbar {
       ToolbarItem(placement: .topBarTrailing) {
         Button("Close account", systemImage: "xmark", action: onClose)
           .labelStyle(.iconOnly)
-          .disabled(store.isBusy || sending)
+          .disabled(store.isBusy || sending || submitting)
           .accessibilityIdentifier("account.close")
       }
       ToolbarItemGroup(placement: .keyboard) {
@@ -177,6 +182,7 @@ private struct CredentialForm: View {
             return
           }
           submissionError = nil
+          if !value.isEmpty { rejectedCode = nil }
           guard code.count == 6, validEmail else { return }
           if registering, !showingDetails {
             if username.isEmpty { username = AccountValidation.suggestedUsername() }
@@ -185,6 +191,10 @@ private struct CredentialForm: View {
             focus = .password
           }
         }
+        .onChange(of: rejectedCode) { _, rejection in
+          // Focus only after re-enabling the field. Keep the warning until the next edit.
+          if rejection != nil && !unavailable { focus = .code }
+        }
         .disabled(unavailable || locked || !validEmail)
         .accessibilityIdentifier("auth.verification")
     } footer: {
@@ -192,10 +202,10 @@ private struct CredentialForm: View {
         if !email.isEmpty && !validEmail && focus != .email {
           Text("Enter a valid email address.")
         }
-        if let codeError {
-          Text(codeError).accessibilityIdentifier("auth.codeError")
-          if let requestID {
-            Text("Request ID: \(requestID)").textSelection(.enabled)
+        if let feedback = rejectedCode?.message ?? codeError {
+          Text(feedback).accessibilityIdentifier("auth.codeError")
+          if let trace = rejectedCode?.requestID ?? requestID {
+            Text("Request ID: \(trace)").textSelection(.enabled)
           }
         } else if let codeExpiry, !locked {
           let remaining = max(0, Int(ceil(codeExpiry.timeIntervalSince(now))))
@@ -239,10 +249,26 @@ private struct CredentialForm: View {
         if registering {
           if usernameRejected {
             Text("Usernames can't contain @.").accessibilityIdentifier("auth.usernameRule")
+          } else if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Text("Enter a username.")
+          } else if username.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count > 255 {
+            Text("Use at most 255 characters for your username.")
           } else {
             Text("You can edit the suggested username.")
           }
-          Text("Use at least 8 characters and no more than 72 UTF-8 bytes.")
+          if !password.isEmpty && !AccountValidation.registrationPassword(password) {
+            Group {
+              if password.utf8.count > 72 {
+                Text("Password too long. Use at most 72 UTF-8 bytes.")
+              } else {
+                Text("Password too short. Use at least 8 characters.")
+              }
+            }
+            .foregroundStyle(.red)
+            .accessibilityIdentifier("auth.passwordRule")
+          } else {
+            Text("Use at least 8 characters and no more than 72 UTF-8 bytes.")
+          }
         } else if resetting {
           Text("Use at least 4 characters and no more than 72 UTF-8 bytes.")
           if !confirmation.isEmpty && password != confirmation {
@@ -279,6 +305,9 @@ private struct CredentialForm: View {
       .accessibilityIdentifier("auth.submit")
       if let message = verification ? submissionError : store.message {
         Text(message).foregroundStyle(.secondary).accessibilityIdentifier("account.message")
+        if registering, let requestID = store.verificationFailure?.requestID {
+          Text("Request ID: \(requestID)").font(.footnote).textSelection(.enabled)
+        }
       }
     }
   }
@@ -306,6 +335,7 @@ private struct CredentialForm: View {
     let recipient = address
     sending = true
     codeError = nil
+    rejectedCode = nil
     requestID = nil
     submissionError = nil
     Task {
@@ -330,20 +360,21 @@ private struct CredentialForm: View {
 
   private func submit() {
     guard canSubmit, !unavailable else { return }
+    // Lock synchronously so a keyboard submit and a button tap cannot queue two POSTs.
+    submitting = true
     focus = nil
     submissionError = nil
     codeError = nil
+    requestID = nil
     Task {
+      defer { submitting = false }
       if resetting {
         if await store.resetPassword(email: email, code: code, password: password) {
           password = ""
           confirmation = ""
           code = ""
           onSwitch()
-        } else {
-          submissionError = store.message
-          store.message = nil
-        }
+        } else { showVerificationFailure() }
       } else {
         let success = await store.authenticate(
           username: username, email: email, password: password,
@@ -352,24 +383,40 @@ private struct CredentialForm: View {
           password = ""
           code = ""
           onAuthenticated()
+        } else if registering && store.registrationRequiresLogin {
+          password = ""
+          code = ""
+          onSwitch()
         } else if registering {
-          submissionError = store.message
-          store.message = nil
-          switch store.registrationFailureCode {
-          case 4002:
-            codeError = submissionError
-            submissionError = nil
-            requestID = nil
-            codeExpiry = nil
-            code = ""
-            focus = .email
-          case 4005, 4008: focus = .username
-          case 4007: focus = .password
-          case 40021: focus = .code
-          default: break
-          }
+          showVerificationFailure()
         }
       }
+    }
+  }
+
+  private func showVerificationFailure() {
+    defer { store.message = nil }
+    let failure = store.verificationFailure
+    if let failure, failure.rejectsEnteredCode {
+      rejectedCode = failure
+      codeExpiry = nil
+      code = ""
+      return
+    }
+    submissionError = store.message
+    guard registering else { return }
+    switch failure?.code {
+    case 4002:
+      codeError = submissionError
+      submissionError = nil
+      requestID = failure?.requestID
+      codeExpiry = nil
+      code = ""
+      focus = .email
+    case 4005, 4008: focus = .username
+    case 4007: focus = .password
+    case 40022: focus = .email
+    default: break
     }
   }
 }

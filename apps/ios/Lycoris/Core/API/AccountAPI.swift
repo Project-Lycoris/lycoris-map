@@ -22,6 +22,14 @@ struct AccountFailure: Error, Equatable, Sendable {
   var requestID: String? = nil
   var retryAfterSeconds: Int? = nil
 
+  // Only a definitive rejection invalidates the current input. A username conflict
+  // or an unconfirmed resend can still be completed using the previous code.
+  var rejectsEnteredCode: Bool { code == 40021 }
+
+  static var registrationLoginRequired: String {
+    String(appLocalized: "Your account was created. Log in with your email and password.")
+  }
+
   var message: String {
     switch code {
     case 4002:
@@ -51,6 +59,7 @@ struct AccountFailure: Error, Equatable, Sendable {
       return String(
         appLocalized:
           "We couldn't confirm delivery. The new code won't work. Use an unexpired previous code or resend when the countdown ends.")
+    case 50323: return Self.registrationLoginRequired
     default: break
     }
     return switch status {
@@ -66,6 +75,9 @@ struct AccountFailure: Error, Equatable, Sendable {
     }
   }
 }
+
+/// An accepted registration envelope confirms creation even when Keychain writes fail.
+struct RegistrationSessionStorageFailure: Error {}
 
 struct AccountRequest: Sendable {
   let path: String
@@ -252,9 +264,13 @@ struct AccountAPI: AccountServing {
           ? Self.identifySessionCookie(from: responseCookies)
           : nil
         if let cookieVault {
-          try cookieVault.applyAcceptedCookies(
-            responseCookies, into: storage, sessionCookie: detectedSession,
-            replacingSession: isAuthExchange)
+          do {
+            try cookieVault.applyAcceptedCookies(
+              responseCookies, into: storage, sessionCookie: detectedSession,
+              replacingSession: isAuthExchange)
+          } catch where input.path == "api/register" {
+            throw RegistrationSessionStorageFailure()
+          }
         } else {
           if isAuthExchange {
             for cookie in storage.cookies ?? [] {
@@ -338,6 +354,21 @@ private struct AccountEnvelope: Decodable {
 private struct EmptyAccountEnvelope: Decodable {
   let code: Int
   let data: RetryAfterData?
+
+  // A 2xx response with a nonzero business code is still a rejection.
+  var rejection: AccountFailure? {
+    guard code != 0 else { return nil }
+    let status =
+      switch code {
+      case 400...599: code
+      case 42931...42936: 429
+      case 50321...50323: 503
+      case 4031: 403
+      case 4091: 409
+      default: 400
+      }
+    return AccountFailure(status: status, code: code, retryAfterSeconds: data?.retryAfterSeconds)
+  }
 }
 
 private struct CreatedReportReceipt: Decodable {
@@ -358,7 +389,14 @@ extension AccountServing {
     let data = try await send(request)
     guard let envelope = try? JSONDecoder().decode(AccountEnvelope.self, from: data),
       envelope.code == 0, let user = envelope.data, !user.publicId.isEmpty
-    else { throw AccountFailure(status: 502) }
+    else {
+      if request.path == "api/register",
+        let rejection = try? JSONDecoder().decode(EmptyAccountEnvelope.self, from: data).rejection
+      {
+        throw rejection
+      }
+      throw AccountFailure(status: 502)
+    }
     return user
   }
 
@@ -370,20 +408,7 @@ extension AccountServing {
     guard let envelope = try? JSONDecoder().decode(EmptyAccountEnvelope.self, from: data) else {
       throw AccountFailure(status: 502)
     }
-    guard envelope.code == 0 else {
-      let inferredStatus =
-        switch envelope.code {
-        case 42931, 42932, 42935, 42936: 429
-        case 50321, 50322: 503
-        case 4031: 403
-        case 4091: 409
-        default: 400
-        }
-      throw AccountFailure(
-        status: inferredStatus,
-        code: envelope.code,
-        retryAfterSeconds: envelope.data?.retryAfterSeconds)
-    }
+    if let rejection = envelope.rejection { throw rejection }
     return envelope.data
   }
 

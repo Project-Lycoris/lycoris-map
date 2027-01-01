@@ -469,14 +469,17 @@ final class AccountStore {
     username: String, email: String, password: String, register: Bool, verificationCode: String = ""
   ) async -> Bool {
     guard !isBusy else { return false }
-    registrationFailureCode = nil
+    verificationFailure = nil
+    registrationRequiresLogin = false
     // Checked before any session change: a refused username leaves the current state intact.
     if register, !AccountValidation.newUsername(username) {
-      message = AccountFailure(status: 400, code: 4005).message
+      verificationFailure = AccountFailure(status: 400, code: 4005)
+      message = verificationFailure?.message
       return false
     }
     if register, !AccountValidation.registrationPassword(password) {
-      message = AccountFailure(status: 400, code: 4007).message
+      verificationFailure = AccountFailure(status: 400, code: 4007)
+      message = verificationFailure?.message
       return false
     }
     isBusy = true
@@ -502,16 +505,20 @@ final class AccountStore {
         .json(register ? "api/register" : "api/login", fields: fields))
       expectedAuthenticatedPublicId = authenticated.publicId
       // Verify the cookie establishes the exact identity returned by the login/register envelope.
-      let current = try await api.user()
+      let current: AccountUser
+      do {
+        current = try await api.user()
+      } catch where register && (error as? AccountFailure)?.status != 401 {
+        // The account was created. Retry only the read, with the same identity check below.
+        current = try await api.user()
+      }
       guard current.publicId == authenticated.publicId else {
         // Do NOT reconcile into the mismatched account; wipe any session cookies and fail closed.
+        if register { return requireLoginAfterRegistration() }
         lastRestoreFailure = nil
         expire()
-        message =
-          !register
-          ? String(
-            appLocalized: "The email, username, or password is incorrect.", table: "AccountFeedback")
-          : AccountFailure(status: 401).message
+        message = String(
+          appLocalized: "The email, username, or password is incorrect.", table: "AccountFeedback")
         return false
       }
       loginLockedUntil = .distantPast
@@ -519,16 +526,22 @@ final class AccountStore {
       reloadLibrary()
       return true
     } catch {
-      if expectedAuthenticatedPublicId != nil, (error as? AccountFailure)?.status == 401 {
+      let failure = error as? AccountFailure
+      if register {
+        if expectedAuthenticatedPublicId != nil || failure?.code == 50323
+          || error is RegistrationSessionStorageFailure
+        {
+          return requireLoginAfterRegistration()
+        }
+        // No verified registration identity. A prior session on this device is not proof
+        // that this attempt succeeded. Never accept an unrelated /me in this branch.
+        verificationFailure = failure
+        if failure?.code == 42931 { recordVerificationFailure(failure, email: email) }
+      } else if expectedAuthenticatedPublicId != nil, failure?.status == 401 {
         lastRestoreFailure = nil
         expire()
       } else {
         await reconcile(expectedPublicId: expectedAuthenticatedPublicId)
-      }
-      let failure = error as? AccountFailure
-      if register {
-        registrationFailureCode = failure?.code
-        if failure?.code == 42931 { recordVerificationFailure(failure, email: email) }
       }
       if [4002, 4005, 4007, 4008, 40021, 40022, 40023, 42931, 42932, 42933, 50321, 50322]
           .contains(failure?.code ?? 0) {
@@ -540,14 +553,11 @@ final class AccountStore {
       } else if !register && failure?.status == 401 {
         message = String(
           appLocalized: "The email, username, or password is incorrect.", table: "AccountFeedback")
-      } else if register && failure?.status == 503 {
+      } else if register && (failure == nil || failure?.status == 0 || (failure?.status ?? 0) >= 500) {
         message = String(
           appLocalized:
             "Registration could not be confirmed. Your account may have been created; try logging in."
         )
-      } else if register && failure?.status == 400 {
-        message = String(
-          appLocalized: "Check your details. That username or email may already be in use.")
       } else {
         message = failureMessage(error)
       }
@@ -555,7 +565,17 @@ final class AccountStore {
     }
   }
 
-  private(set) var registrationFailureCode: Int?
+  private(set) var verificationFailure: AccountFailure?
+  private(set) var registrationRequiresLogin = false
+
+  private func requireLoginAfterRegistration() -> Bool {
+    lastRestoreFailure = nil
+    expire()
+    registrationRequiresLogin = true
+    message = AccountFailure.registrationLoginRequired
+    return false
+  }
+
   // Registration and password recovery share the server's per-email cooldown. Keep only
   // deadlines in memory so returning to a form cannot reset the timer or restore a code.
   private var verificationDeadlines: [String: VerificationDeadlines] = [:]
@@ -624,6 +644,7 @@ final class AccountStore {
     guard !isBusy else { return false }
     isBusy = true
     message = nil
+    verificationFailure = nil
     defer { isBusy = false }
     do {
       try await api.requireSuccessEnvelope(
@@ -641,6 +662,7 @@ final class AccountStore {
       return true
     } catch {
       let failure = error as? AccountFailure
+      verificationFailure = failure
       if failure?.code == 42931 { recordVerificationFailure(failure, email: email) }
       message = failureMessage(error)
       return false
