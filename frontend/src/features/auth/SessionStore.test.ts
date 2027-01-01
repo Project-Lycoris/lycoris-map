@@ -134,21 +134,57 @@ it('rechecks /me when a successful password change clears the Cookie', async () 
     await store.changePassword({ oldPassword: 'synthetic-old', newPassword: 'synthetic-new' })
     expect(store.getSnapshot().status).toBe('anonymous')
 })
+const signup = {
+    username: 'synthetic',
+    email: 'synthetic@example.invalid',
+    verificationCode: '123456',
+    password: 'synthetic-only',
+}
 it('does not retry a registration whose account was already created', async () => {
     const store = new SessionStore(new QueryClient())
     server = null
     await store.refresh()
     vi.mocked(api.register).mockRejectedValue(new ApiError(503, '账号已创建，请稍后登录'))
-    await expect(
-        store.register({
-            username: 'synthetic',
-            email: 'synthetic@example.invalid',
-            verificationCode: '123456',
-            password: 'synthetic-only',
-        }),
-    ).rejects.toMatchObject({ message: '账号已创建，请稍后登录' })
+    await expect(store.register(signup)).rejects.toMatchObject({
+        message: '账号已创建，请稍后登录',
+    })
     expect(api.register).toHaveBeenCalledTimes(1)
     expect(store.getSnapshot().status).toBe('anonymous')
+})
+it('accepts a matching registration after one failed Cookie read without repeating the POST', async () => {
+    const store = new SessionStore(new QueryClient())
+    vi.mocked(api.register).mockResolvedValue(account('A'))
+    vi.mocked(api.fetchMe).mockRejectedValueOnce(ApiError.network('interrupted'))
+    await expect(store.register(signup)).resolves.toEqual(account('A'))
+    expect(store.getSnapshot().scope?.publicId).toBe('A')
+    expect(api.register).toHaveBeenCalledOnce()
+    expect(api.fetchMe).toHaveBeenCalledTimes(2)
+})
+it.each([false, true])(
+    'refuses an unrelated Cookie during registration (retry %s)',
+    async (retry) => {
+        const store = new SessionStore(new QueryClient())
+        server = account('B')
+        vi.mocked(api.register).mockResolvedValue(account('A'))
+        if (retry) vi.mocked(api.fetchMe).mockRejectedValueOnce(new ApiError(401, 'Expired'))
+        await expect(store.register(signup)).resolves.toBeNull()
+        expect(store.getSnapshot().user).toBeNull()
+        expect(store.getSnapshot().scope).toBeNull()
+        expect(api.register).toHaveBeenCalledOnce()
+        expect(api.fetchMe).toHaveBeenCalledTimes(retry ? 2 : 1)
+    },
+)
+it('ignores a registration read when another tab changed the session during confirmation', async () => {
+    const store = new SessionStore(new QueryClient())
+    vi.mocked(api.register).mockResolvedValue(account('A'))
+    vi.mocked(api.fetchMe).mockImplementationOnce(async () => {
+        server = account('B')
+        store.externalChange()
+        return account('A')
+    })
+    await expect(store.register(signup)).resolves.toBeNull()
+    await waitFor(() => expect(store.getSnapshot().scope?.publicId).toBe('B'))
+    expect(api.register).toHaveBeenCalledOnce()
 })
 it('rejects overlapping Cookie transitions rather than letting Set-Cookie race', async () => {
     const store = new SessionStore(new QueryClient()),
