@@ -743,6 +743,128 @@ async fn login_accepts_exact_usernames_and_case_insensitive_email_without_ambigu
 }
 
 #[tokio::test]
+async fn registration_session_failure_confirms_creation_and_never_reinserts() {
+    let env = TestEnv::new().await;
+    let mut state = env.state.clone();
+    // Only the post-commit session store is unavailable. Code and limits use real Redis.
+    state.session = SessionStore::new(
+        unreachable_redis(),
+        env.config.session_namespace.clone(),
+        env.config.session_ttl,
+        Duration::from_millis(200),
+    );
+    let body = register_body(&env, "committed", "registered@example.com").await;
+    let response = send_with(
+        &build_router(state),
+        TestRequest::json(Method::POST, "/api/register", body.clone()),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.json()["code"], 50323);
+    assert!(response.session_cookie().is_none());
+    assert_eq!(submit_registration(&env, body).await.json()["code"], 40021);
+    assert_eq!(
+        login(&env, "committed", "test-password").await.status,
+        StatusCode::OK
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE email = $1")
+        .bind("registered@example.com")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn signup_logs_match_client_codes_and_omit_private_inputs() {
+    use std::sync::{Arc, Mutex};
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let env = TestEnv::new().await;
+    let hash = env.state.passwords.hash("old4".into()).await.unwrap();
+    insert_user(&env.pool, "taken-name", "owner@example.com", &hash, "USER").await;
+    let mut invalid = register_body(&env, "taken-name", "private@example.com").await;
+    let mut wrong_code = invalid.clone();
+    wrong_code["verificationCode"] = serde_json::json!("919191");
+    let duplicate_name = invalid.clone();
+    invalid["password"] = serde_json::json!("short");
+    let duplicate_email = register_body(&env, "new-name", "owner@example.com").await;
+    for (path, body, code, outcome) in [
+        ("/api/register", invalid, 4007, "invalid_password"),
+        (
+            "/api/register",
+            wrong_code,
+            40021,
+            "invalid_or_expired_code",
+        ),
+        (
+            "/api/register",
+            duplicate_name,
+            4008,
+            "username_unavailable",
+        ),
+        ("/api/register", duplicate_email, 4002, "email_unavailable"),
+        (
+            "/api/auth/email-code",
+            serde_json::json!({"email":"bad-address", "purpose":"register"}),
+            40022,
+            "invalid_email",
+        ),
+    ] {
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let resp = env
+            .send(
+                TestRequest::json(Method::POST, path, body)
+                    .cookie("private-cookie")
+                    .header("x-request-id", "untrusted-id"),
+            )
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(resp.json()["code"], code);
+        let id = resp.headers["x-request-id"].to_str().unwrap();
+        Uuid::parse_str(id).unwrap();
+        let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let completed = log
+            .lines()
+            .find(|s| s.contains("request completed"))
+            .unwrap();
+        assert!(completed.contains(id));
+        assert!(completed.contains(&format!("api_code={code} ")));
+        assert!(completed.contains(outcome));
+        for forbidden in [
+            "@example.com",
+            "bad-address",
+            "short",
+            "taken-name",
+            "new-name",
+            "test-password",
+            "919191",
+            "private-cookie",
+            "untrusted-id",
+        ] {
+            assert!(!log.contains(forbidden));
+        }
+    }
+}
+
+#[tokio::test]
 async fn registration_checks_password_before_spending_code_and_can_assign_a_username() {
     let env = TestEnv::new().await;
     let mut body = register_body(&env, "   ", "private@example.com").await;

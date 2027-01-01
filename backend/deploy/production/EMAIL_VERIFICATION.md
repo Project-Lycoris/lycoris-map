@@ -56,6 +56,7 @@ Use the JSON `code` to choose the next step. For rate limits and delivery errors
 | 429 / 42932 | Respect the registration, recovery or sending limit. 42932 also covers provider rate and policy limits. |
 | 50321 | Show the service error and remaining delay. An earlier valid code can still work after a failed resend. Avoid automatic retries. |
 | 50322 | Delivery or activation could not be confirmed. Keep any previous valid code available and offer manual resend after the delay. Do not promise that a newly arrived code will work. |
+| 50323 | The account was committed but session creation failed. Switch to sign-in. Never replay registration. Other HTTP 503 responses do not confirm account creation. |
 
 ## Challenge lifetime and quotas
 
@@ -102,7 +103,7 @@ A scheduler can run this every five minutes and forward the JSON summary and non
 | 2 | At least two HTTP 503 responses on the code-sending POST without an intervening success. This takes priority over provider warnings. A 429 cannot demonstrate recovery. Check both providers and Redis. |
 | 3 | Empty or unrecognized input. Check container name, log format and log level. Check the pipeline status for Docker failures. |
 
-For incident correlation use the response `X-Request-ID` locally. Never include raw logs, addresses, codes, credentials or provider response bodies in alerts.
+For incident correlation use the response `X-Request-ID` locally. On registration, verification and recovery POSTs, `request completed` includes a fixed `outcome` and the numeric `api_code` when an API envelope was returned. For example, 4007 means password validation failed, 4008 means the username conflicts and 4002 means the email is unavailable. A plain HTTP 400 has no such meaning. Verify the ID and route before attributing a failure. Never include raw logs, addresses, verification codes, credentials or provider response bodies in alerts.
 
 ## Offline tests
 

@@ -50,11 +50,11 @@ fn too_many_requests(code: i32, message: &str, retry_after_seconds: i64) -> Resp
     let retry_after_seconds = retry_after_seconds.max(1);
     let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
-        axum::Json(ApiResponse {
+        ApiResponse {
             code,
             message: message.to_string(),
             data: serde_json::json!({ "retryAfterSeconds": retry_after_seconds }),
-        }),
+        },
     )
         .into_response();
     if let Ok(value) = HeaderValue::from_str(&retry_after_seconds.to_string()) {
@@ -263,7 +263,7 @@ pub async fn register(
         }
         Err(_) => web::api_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            503,
+            50323,
             "账号已创建，请稍后登录",
         ),
     }

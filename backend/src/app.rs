@@ -29,7 +29,7 @@ use crate::config::{
     PASSWORD_CHANGE_RATE_LIMIT_WINDOW, REQUEST_BODY_LIMIT_BYTES, RESET_PASSWORD_RATE_LIMIT_MAX,
     RESET_PASSWORD_RATE_LIMIT_WINDOW,
 };
-use crate::error::AppError;
+use crate::error::{ApiCode, AppError};
 use crate::media::{ImageStore, MediaService};
 use crate::modules::markers::cache::MarkerCache;
 use crate::modules::markers::repository::MarkerRepository;
@@ -397,6 +397,30 @@ async fn normalize_payload_too_large(request: Request, next: Next) -> Response {
     crate::multipart::payload_too_large_response()
 }
 
+// Only fixed labels and server-issued codes can enter the request log. In particular
+// a plain HTTP 400 from an extractor must never be counted as an address conflict.
+fn signup_outcome(code: Option<i32>, status: StatusCode) -> &'static str {
+    match code {
+        Some(0) if status.is_success() => "ok",
+        Some(4002) => "email_unavailable",
+        Some(4004) => "invalid_registration",
+        Some(4005) => "invalid_username",
+        Some(4007) => "invalid_password",
+        Some(4008) => "username_unavailable",
+        Some(40021) => "invalid_or_expired_code",
+        Some(40022) => "invalid_email",
+        Some(40023) => "recipient_rejected",
+        Some(42931) => "verification_locked",
+        Some(429 | 42932) => "rate_limited",
+        Some(50321) => "verification_unavailable",
+        Some(50322) => "delivery_unconfirmed",
+        Some(50323) => "created_session_failed",
+        _ if status == StatusCode::REQUEST_TIMEOUT => "timeout",
+        _ if status.is_server_error() => "service_error",
+        _ => "request_rejected",
+    }
+}
+
 /// 访问日志与请求 ID 中间件（最外层，包住 CORS）。
 ///
 /// 每个请求都由**服务端**生成一个新的 UUID 作为请求 ID：放入 tracing span，使 handler 与
@@ -426,11 +450,24 @@ async fn log_requests(matched: Option<MatchedPath>, request: Request, next: Next
     // handler 及下游受控日志在该 span 中执行，自动携带 request_id/method/route。
     let mut response = next.run(request).instrument(span.clone()).await;
     let status = response.status();
+    let signup = method == Method::POST
+        && matches!(
+            route.as_str(),
+            "/api/register" | "/api/auth/email-code" | "/api/auth/reset-password"
+        );
+    let api_code = response
+        .extensions()
+        .get::<ApiCode>()
+        .filter(|_| signup)
+        .map(|c| c.0);
+    let outcome = signup.then(|| signup_outcome(api_code, status));
     span.in_scope(|| {
         tracing::info!(
             target: "lycoris_backend::http",
             status = status.as_u16(),
             elapsed_ms = started.elapsed().as_millis() as u64,
+            api_code,
+            outcome,
             "request completed"
         );
     });
