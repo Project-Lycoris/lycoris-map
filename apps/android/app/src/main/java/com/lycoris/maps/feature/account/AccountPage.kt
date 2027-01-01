@@ -28,8 +28,27 @@ internal fun Language.registrationPasswordRule(): String = text(
     "Use at least 8 characters and no more than 72 UTF-8 bytes for your password.",
 )
 
+internal val ApiFailure?.registrationCreated: Boolean
+    get() = this is ApiFailure.RegistrationCreated || this is ApiFailure.Http && serviceCode == 50323
+
+private val supportId = Regex("[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+
+internal val ApiFailure.supportRequestId: String?
+    get() = when (this) {
+        is ApiFailure.Http -> requestId
+        is ApiFailure.RegistrationCreated -> requestId
+        else -> null
+    }?.takeIf(supportId::matches)
+
+private fun Language.createdNotice() = text(
+    "账号已创建，自动登录未完成。请使用刚注册的邮箱和密码登录，无需再次注册。",
+    "Your account was created. Sign in with your new email and password. You don’t need to register again.",
+)
+
 internal fun accountFailureMessage(failure: ApiFailure, language: Language, page: AccountPage): String = when (failure) {
+    is ApiFailure.RegistrationCreated -> language.createdNotice()
     is ApiFailure.Http -> when {
+        failure.registrationCreated -> language.createdNotice()
         failure.serviceCode == 4002 -> language.text(
             "该邮箱已注册，请登录或换个邮箱。",
             "This email is already registered. Sign in or use another email.",
@@ -81,6 +100,8 @@ internal fun accountFailureMessage(failure: ApiFailure, language: Language, page
     ) else if (failure.timedOut) language.text("请求超时，请重试。", "The request timed out. Please try again.")
     else language.text("无法连接，请检查网络后重试。", "Could not connect. Check your connection and try again.")
     is ApiFailure.InvalidInput -> when (failure.field) {
+        "registrationPending" -> language.text("正在处理注册，请稍候。", "Registration is in progress. Please wait.")
+        "username" -> language.text("请输入不超过 255 个字符的用户名。", "Enter a username of up to 255 characters.")
         "usernameAt" -> language.usernameRule()
         "registrationPassword" -> language.registrationPasswordRule()
         "email" -> language.text("请输入有效的邮箱地址。", "Enter a valid email address.")
@@ -94,6 +115,12 @@ internal fun accountFailureMessage(failure: ApiFailure, language: Language, page
     }
     is ApiFailure.SessionRequired -> language.text("登录已过期，请重新登录。", "Your session has expired. Please sign in again.")
     is ApiFailure.SessionChanged -> language.text("账号已改变，请重新操作。", "The account has changed. Please try again.")
-    is ApiFailure.SecureStorage -> language.text("无法安全保存登录状态，请重试。", "The session could not be saved securely. Please try again.")
-    is ApiFailure.InvalidResponse -> language.text("服务返回了无效响应，请重试。", "The service returned an invalid response. Please try again.")
+    is ApiFailure.SecureStorage -> if (page == AccountPage.REGISTER) language.text(
+        "无法安全保存登录状态。注册结果尚未确认，请先尝试登录。",
+        "The session could not be saved securely. Registration is unconfirmed. Try signing in first.",
+    ) else language.text("无法安全保存登录状态，请重试。", "The session could not be saved securely. Please try again.")
+    is ApiFailure.InvalidResponse -> if (page == AccountPage.REGISTER) language.text(
+        "无法确认注册结果，请先尝试登录。",
+        "Registration could not be confirmed. Try signing in first.",
+    ) else language.text("服务返回了无效响应，请重试。", "The service returned an invalid response. Please try again.")
 }

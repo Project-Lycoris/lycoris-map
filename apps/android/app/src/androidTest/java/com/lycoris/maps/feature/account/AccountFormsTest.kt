@@ -176,4 +176,35 @@ class AccountFormsTest {
         compose.onNode(hasSetTextAction() and hasText("Password")).performTextInput("new-password")
         compose.onNodeWithText("Register").assertIsEnabled()
     }
+
+    @Test fun conflictsAndInvalidCodesFocusTheCorrectFieldsWithoutReusingBadInput() {
+        val failure = mutableStateOf<ApiFailure?>(null)
+        var submissions = 0
+        compose.setContent {
+            LycorisTheme { Surface { Column {
+                RegisterForm(
+                    Language.EN, false, { _, _, _, _, _ ->
+                        failure.value = ApiFailure.Http(400, if (++submissions == 1) 4008 else 40021)
+                    }, {}, failure = failure.value, dismissFailure = { failure.value = null },
+                    onSendCode = { EmailCodeReceipt(60, 600) },
+                )
+            } } }
+        }
+        compose.onNode(hasSetTextAction() and hasText("Email")).performTextInput("test@example.test")
+        val code = compose.onNode(hasSetTextAction() and hasText("Verification Code"))
+        code.performTextInput("123456")
+        compose.onNode(hasSetTextAction() and hasText("Password")).performTextInput("new-password")
+        val submit = compose.onNodeWithText("Register")
+        submit.performClick()
+        val username = compose.onNode(hasSetTextAction() and hasText("Username"))
+        username.assertIsFocused()
+        submit.assertIsNotEnabled()
+        assertEquals("123456", code.fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+        username.performTextReplacement("other-name")
+        submit.assertIsEnabled().performClick()
+        code.assertIsFocused()
+        assertEquals("", code.fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+        submit.assertIsNotEnabled()
+        compose.runOnIdle { assertEquals(2, submissions) }
+    }
 }

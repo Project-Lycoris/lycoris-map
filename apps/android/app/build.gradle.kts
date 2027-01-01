@@ -59,8 +59,8 @@ android {
         applicationId = "com.lycoris.maps"
         minSdk = 26
         targetSdk = 37
-        versionCode = 8
-        versionName = "1.3.1"
+        versionCode = 9
+        versionName = "1.3.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["googleMapsApiKey"] = googleMapsApiKey
         manifestPlaceholders["tencentMapsApiKey"] = tencentMapsApiKey

@@ -88,9 +88,13 @@ internal fun AccountPanel(
     val logoutAction = remember(panelScope) { AccountAction(panelScope) }
     val deleteAction = remember(panelScope) { AccountAction(panelScope) }
     val currentOnClose by rememberUpdatedState(onClose)
-    val effectivePage = if (page.requiresSession && account.user == null) AccountPage.LOGIN else page
-    LaunchedEffect(page, account.initialized, account.epoch, account.user?.publicId, account.busy) {
-        if (page.requiresSession && account.initialized && account.user == null && !account.busy) onPage(AccountPage.LOGIN)
+    val effectivePage = when {
+        page.requiresSession && account.user == null -> AccountPage.LOGIN
+        page == AccountPage.REGISTER && account.failure.registrationCreated -> AccountPage.LOGIN
+        else -> page
+    }
+    LaunchedEffect(page, effectivePage, account.initialized, account.busy) {
+        if (page != effectivePage && account.initialized && !account.busy) onPage(effectivePage)
     }
     LaunchedEffect(effectivePage) {
         if (effectivePage != AccountPage.DELETE_ACCOUNT) deleteAction.dismiss()
@@ -113,8 +117,18 @@ internal fun AccountPanel(
             Modifier.fillMaxWidth().padding(start = 30.dp, end = 30.dp, top = 8.dp, bottom = 22.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            (action.failure ?: logoutAction.failure ?: deleteAction.failure ?: account.failure?.takeIf { it is ApiFailure.SessionRequired })?.let { failure ->
+            val sessionNotice = account.failure?.takeIf {
+                it is ApiFailure.SessionRequired || (effectivePage == AccountPage.LOGIN && it.registrationCreated)
+            }
+            (action.failure ?: logoutAction.failure ?: deleteAction.failure ?: sessionNotice)?.let { failure ->
                 AccountNotice(accountFailureMessage(failure, language, effectivePage), language) { action.dismiss(); logoutAction.dismiss(); deleteAction.dismiss(); accounts.dismissFailure() }
+                if (effectivePage == AccountPage.REGISTER || failure.registrationCreated) {
+                    failure.supportRequestId?.let { id ->
+                        SelectionContainer {
+                            Text(lycorisString(R.string.account_request_id, language, id), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
             }
             action.photoFailure?.let {
                 AccountNotice(lycorisString(R.string.account_photo_read_error, language), language) { action.dismiss() }
@@ -140,8 +154,18 @@ internal fun AccountPanel(
                         val user = accounts.login(username, password)
                         if (accounts.identity()?.publicId == user.publicId) currentOnSignedIn()
                     } },
-                    onRegister = { currentOnPage(AccountPage.REGISTER) },
-                    onForgot = { currentOnPage(AccountPage.RESET) },
+                    onRegister = {
+                        accounts.dismissFailure()
+                        passwordReset = false
+                        deletedOutcome = null
+                        currentOnPage(AccountPage.REGISTER)
+                    },
+                    onForgot = {
+                        accounts.dismissFailure()
+                        passwordReset = false
+                        deletedOutcome = null
+                        currentOnPage(AccountPage.RESET)
+                    },
                     lockedUntilMs = account.loginLockedUntilMs,
                 )
                 AccountPage.REGISTER -> RegisterForm(
@@ -323,19 +347,26 @@ internal fun RegisterForm(
     var code by remember { mutableStateOf("") }
     val usernameRejected = !isRegistrableUsername(username)
     var showCredentials by remember { mutableStateOf(false) }
+    val usernameFocus = remember { FocusRequester() }
     val passwordFocus = remember { FocusRequester() }
-    LaunchedEffect(failure) {
-        if (failure is ApiFailure.Http && failure.serviceCode == 4002) {
-            // The server consumed this code. Username conflicts (4008) can reuse it.
-            showCredentials = false
-            code = ""
-            password = ""
+    val failureCode = (failure as? ApiFailure.Http)?.serviceCode
+    LaunchedEffect(failure, busy) {
+        if (busy) return@LaunchedEffect
+        when (failureCode) {
+            4002 -> {
+                // Only the email conflict spends the code. A username conflict can reuse it.
+                showCredentials = false
+                code = ""
+                password = ""
+            }
+            4005, 4008 -> if (showCredentials) usernameFocus.requestFocus()
+            4007 -> if (showCredentials) passwordFocus.requestFocus()
         }
     }
     LaunchedEffect(code, showCredentials) {
         if (code.length == 6 && showCredentials) passwordFocus.requestFocus()
     }
-    val ready = showCredentials && validEmailAddress(email) && code.length == 6 && username.isNotBlank() && !usernameRejected &&
+    val ready = showCredentials && validEmailAddress(email) && code.length == 6 && username.isNotBlank() && !usernameRejected && failureCode != 4008 &&
         validRegistrationPassword(password) && !busy
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         val codeBlocked = EmailCodeField(
@@ -353,11 +384,12 @@ internal fun RegisterForm(
         if (showCredentials) {
             AccountField(
                 username, { username = it; dismissFailure() }, lycorisString(R.string.account_username, language),
-                enabled = !busy && !codeBlocked, isError = usernameRejected,
+                enabled = !busy && !codeBlocked, isError = usernameRejected || failureCode == 4008,
+                modifier = Modifier.focusRequester(usernameFocus),
                 supportingText = if (usernameRejected) language.usernameRule() else lycorisString(R.string.account_suggested_name, language),
             )
             AccountField(
-                nickname, { nickname = it }, lycorisString(R.string.account_display_name_optional, language),
+                nickname, { nickname = it; dismissFailure() }, lycorisString(R.string.account_display_name_optional, language),
                 enabled = !busy && !codeBlocked, capitalization = KeyboardCapitalization.Words,
             )
             AccountField(
@@ -405,6 +437,10 @@ private fun EmailCodeField(
     LaunchedEffect(failure, busy) {
         if (!busy && failure is ApiFailure.Http) {
             when (failure.serviceCode) {
+                40021 -> {
+                    onCode("")
+                    codeFocus.requestFocus()
+                }
                 42931 -> timers.afterFailure(recipient, failure, System.currentTimeMillis())
                 4002 -> {
                     sendError = null
@@ -485,7 +521,7 @@ private fun EmailCodeField(
             accountFailureMessage(error, language, AccountPage.RESET),
             Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error,
         )
-        (error as? ApiFailure.Http)?.requestId?.let { id ->
+        error.supportRequestId?.let { id ->
             SelectionContainer {
                 Text(lycorisString(R.string.account_request_id, language, id), style = MaterialTheme.typography.bodySmall)
             }

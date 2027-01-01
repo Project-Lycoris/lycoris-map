@@ -6,6 +6,31 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AccountPresentationTest {
+    @Test fun onlyCommittedRegistrationGoesToLoginWithDefiniteNotice() {
+        val confirmed = listOf(ApiFailure.Http(503, 50323), ApiFailure.RegistrationCreated(null))
+        for (failure in confirmed) {
+            assertTrue(failure.registrationCreated)
+            assertTrue(accountFailureMessage(failure, Language.ZH, AccountPage.LOGIN).contains("账号已创建"))
+            assertTrue(accountFailureMessage(failure, Language.EN, AccountPage.LOGIN).contains("Sign in with"))
+        }
+        val uncertain = listOf(ApiFailure.Http(503, 503), ApiFailure.InvalidResponse(), ApiFailure.Network(true))
+        for (failure in uncertain) {
+            assertFalse(failure.registrationCreated)
+            assertFalse(accountFailureMessage(failure, Language.ZH, AccountPage.REGISTER).contains("账号已创建"))
+        }
+        assertFalse(ApiFailure.Http(400, 4002).registrationCreated)
+        assertFalse(ApiFailure.Http(503, 50321).registrationCreated)
+    }
+
+    @Test fun registrationShowsOnlyCanonicalRequestIds() {
+        val id = "01893a62-94ae-44f9-9202-29a810f572e2"
+        assertEquals(id, ApiFailure.Http(400, 4007, requestId = id).supportRequestId)
+        assertEquals(id, ApiFailure.RegistrationCreated(id).supportRequestId)
+        for (invalid in listOf("bad", "0-0-0-0-0", "$id extra", "r$id", "test@example.com", id.drop(1))) {
+            assertNull(ApiFailure.Http(500, requestId = invalid).supportRequestId)
+        }
+    }
+
     @Test fun ambiguousRegistrationExplainsPossibleCreationWithoutBlindRetry() {
         val network = accountFailureMessage(ApiFailure.Network(false), Language.EN, AccountPage.REGISTER)
         val service = accountFailureMessage(ApiFailure.Http(503), Language.ZH, AccountPage.REGISTER)

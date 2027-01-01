@@ -27,7 +27,9 @@ import com.lycoris.maps.core.network.requireBody
 import com.lycoris.maps.core.network.requireEnvelope
 import com.lycoris.maps.core.network.requireSuccess
 import com.lycoris.maps.core.network.requireUserData
+import com.lycoris.maps.core.network.requestId
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -98,6 +100,7 @@ class AccountRepository(
     private val mutable = MutableStateFlow(AccountState(epoch = cookies.epoch()))
     val state: StateFlow<AccountState> = mutable.asStateFlow()
     private val gate = Mutex()
+    private val registrationPending = AtomicBoolean()
     private val sessionLock = Any()
     private var privateScope = newPrivateScope()
     private var favoritesRead = 0L
@@ -196,9 +199,38 @@ class AccountRepository(
     suspend fun register(username: String, nickname: String, email: String, password: String, verificationCode: String): User {
         validateRegistration(username, nickname, email, password)
         if (!verificationCode.matches(Regex("[0-9]{6}"))) throw ApiFailure.InvalidInput("verificationCode")
-        return authenticate {
-            register(RegisterRequest(username.trim(), nickname.trim(), email.trim().lowercase(), password, verificationCode)).requireUserData()
+        // Serializing a duplicate behind the first POST would clear the new session and reuse a
+        // spent code. Keep the original request alive if the panel disappears while it is running.
+        if (!registrationPending.compareAndSet(false, true)) throw ApiFailure.InvalidInput("registrationPending")
+        val work = scope.async(io) {
+            authenticate {
+                val response = register(RegisterRequest(username.trim(), nickname.trim(), email.trim().lowercase(), password, verificationCode))
+                val created = response.requireUserData().validUser()
+                confirmRegistration(created, response.requestId())
+            }
         }
+        work.invokeOnCompletion { registrationPending.set(false) }
+        return work.await()
+    }
+
+    /** Only a matching /me may publish the new identity. Retry a transient read once, never the POST. */
+    private suspend fun LycorisApi.confirmRegistration(created: User, requestId: String?): User {
+        val meUrl = requireNotNull(cookies.origin.resolve("/api/me"))
+        var retried = false
+        while (cookies.loadForRequest(meUrl).isNotEmpty()) {
+            val current = try {
+                apiCall { me().requireUserData().validUser() }
+            } catch (failure: ApiFailure) {
+                val transient = failure is ApiFailure.Network ||
+                    (failure is ApiFailure.Http && failure.status in 502..504)
+                if (retried || !transient) break
+                retried = true
+                continue
+            }
+            if (current.publicId == created.publicId && cookies.loadForRequest(meUrl).isNotEmpty()) return current
+            break
+        }
+        throw ApiFailure.RegistrationCreated(requestId)
     }
 
     suspend fun sendEmailCode(email: String, reset: Boolean, language: String): EmailCodeReceipt = withContext(io) {

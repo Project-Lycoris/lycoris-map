@@ -14,6 +14,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.Cookie
@@ -25,6 +27,12 @@ import org.junit.Test
 class AccountRepositoryTest {
     private val userA = """{"code":0,"data":{"publicId":"user-a","nickname":"Synthetic A"}}"""
     private val userB = """{"code":0,"data":{"publicId":"user-b","nickname":"Synthetic B"}}"""
+    private val registrationId = "01893a62-94ae-44f9-9202-29a810f572e2"
+    private fun created() = MockResponse().setBody(userA)
+        .setHeader("Set-Cookie", "session=synthetic-a; Path=/; Max-Age=600; HttpOnly")
+        .setHeader("X-Request-ID", registrationId)
+    private suspend fun AccountRepository.signUp() =
+        register("synthetic", "", " Synthetic@Example.test ", "new-password", "123456")
     private val marker = """{"id":1,"lat":31.2,"lng":121.5,"category":"baby_room","title":"Synthetic"}"""
 
     private fun withRepository(block: suspend (MockWebServer, AccountRepository, SessionCookieJar) -> Unit) = runBlocking {
@@ -54,11 +62,97 @@ class AccountRepositoryTest {
         val fields = send.body.readUtf8()
         assertTrue(fields.contains("synthetic@example.test"))
         assertTrue(fields.contains("register"))
+        server.enqueue(created())
         server.enqueue(MockResponse().setBody(userA))
-        repository.register("synthetic", "", " Synthetic@Example.test ", "new-password", "123456")
+        repository.signUp()
         val registration = server.takeRequest()
         assertEquals("/api/register", registration.path)
         assertTrue(registration.body.readUtf8().contains("\"verificationCode\":\"123456\""))
+        val confirmation = server.takeRequest()
+        assertEquals("/api/me", confirmation.path)
+        assertEquals("session=synthetic-a", confirmation.getHeader("Cookie"))
+        assertEquals("user-a", repository.identity()?.publicId)
+    }
+
+    @Test fun registrationMissingCookieIsCreatedButLoggedOut() = withRepository { server, repository, jar ->
+        server.enqueue(MockResponse().setBody(userA).setHeader("X-Request-ID", registrationId))
+        try { repository.signUp(); fail("Missing cookie") }
+        catch (error: ApiFailure.RegistrationCreated) { assertEquals(registrationId, error.requestId) }
+        assertNull(repository.identity())
+        assertFalse(jar.hasCookies())
+        assertTrue(repository.state.value.failure is ApiFailure.RegistrationCreated)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test fun registrationNeverAdoptsAnUnverifiedOrDifferentIdentity() = withRepository { server, repository, jar ->
+        for (response in listOf(MockResponse().setBody(userB), MockResponse().setResponseCode(401),
+            MockResponse().setBody(userA).setHeader("Set-Cookie", "session=; Path=/; Max-Age=0"))) {
+            server.enqueue(created())
+            server.enqueue(response)
+            try { repository.signUp(); fail("Should ask for sign-in") }
+            catch (error: ApiFailure.RegistrationCreated) { assertEquals(registrationId, error.requestId) }
+            assertEquals("/api/register", server.takeRequest().path)
+            assertEquals("/api/me", server.takeRequest().path)
+            assertNull(repository.identity())
+            assertFalse(jar.hasCookies())
+            assertFalse(repository.state.value.busy)
+        }
+        assertEquals(6, server.requestCount)
+    }
+
+    @Test fun registrationTransientFailureRetriesOnlyMeAndCanRecover() = withRepository { server, repository, _ ->
+        server.enqueue(created())
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setBody(userA))
+        assertEquals("user-a", repository.signUp().publicId)
+        assertEquals("user-a", repository.identity()?.publicId)
+        assertNull(repository.state.value.failure)
+        assertEquals(listOf("/api/register", "/api/me", "/api/me"), List(3) { server.takeRequest().path })
+    }
+
+    @Test fun registrationConfirmationOutageCannotTriggerAnotherPost() = withRepository { server, repository, jar ->
+        server.enqueue(created())
+        repeat(2) { server.enqueue(MockResponse().setResponseCode(503)) }
+        try { repository.signUp(); fail("Unconfirmed session") }
+        catch (_: ApiFailure.RegistrationCreated) { }
+        assertEquals(listOf("/api/register", "/api/me", "/api/me"), List(3) { server.takeRequest().path })
+        assertNull(repository.identity())
+        assertFalse(jar.hasCookies())
+    }
+
+    @Test fun registrationFailureKeepsBusinessCodeAndNeverRestoresPreviousAccount() = withRepository { server, repository, jar ->
+        login(server, repository)
+        for (code in listOf(4002, 4007, 4008, 40021, 503, 50323)) {
+            server.enqueue(MockResponse().setResponseCode(if (code in setOf(503, 50323)) 503 else 400)
+                .setHeader("X-Request-ID", registrationId).setBody("""{"code":$code}"""))
+            try { repository.signUp(); fail("Expected service rejection") }
+            catch (failure: ApiFailure.Http) {
+                assertEquals(code, failure.serviceCode)
+                assertEquals(registrationId, failure.requestId)
+            }
+            val request = server.takeRequest()
+            assertEquals("/api/register", request.path)
+            assertNull(request.getHeader("Cookie"))
+            assertNull(repository.identity())
+            assertFalse(jar.hasCookies())
+        }
+        assertEquals(7, server.requestCount)
+    }
+
+    @Test fun dismissedOrDuplicateSignupDoesNotCancelOrReplayTheOriginal() = withRepository { server, repository, _ ->
+        coroutineScope {
+            server.enqueue(created().setBodyDelay(350, TimeUnit.MILLISECONDS))
+            server.enqueue(MockResponse().setBody(userA))
+            val caller = async(Dispatchers.Default) { repository.signUp() }
+            assertEquals("/api/register", server.takeRequest(3, TimeUnit.SECONDS)?.path)
+            caller.cancelAndJoin()
+            try { repository.signUp(); fail("Duplicate registration") }
+            catch (error: ApiFailure.InvalidInput) { assertEquals("registrationPending", error.field) }
+            val result = withTimeout(5_000) { repository.state.first { it.initialized && !it.busy } }
+            assertEquals("user-a", result.user?.publicId)
+            assertEquals("/api/me", server.takeRequest().path)
+            assertEquals(2, server.requestCount)
+        }
     }
 
     @Test fun emailShapedUsernameIsRefusedBeforeAnyRequestOrSessionChange() = withRepository { server, repository, jar ->

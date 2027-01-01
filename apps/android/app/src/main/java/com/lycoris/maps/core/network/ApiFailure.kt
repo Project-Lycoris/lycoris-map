@@ -24,6 +24,8 @@ sealed class ApiFailure(message: String) : IOException(message) {
     class InvalidInput(val field: String) : ApiFailure("Invalid $field")
     class SessionRequired : ApiFailure("Sign in required")
     class SessionChanged : ApiFailure("Account changed")
+    /** The registration POST succeeded but its session could not be verified. */
+    class RegistrationCreated(val requestId: String?) : ApiFailure("Account created, sign in required")
     class SecureStorage : ApiFailure("Could not save the secure session")
 }
 
@@ -33,9 +35,13 @@ val LycorisJson = Json {
     encodeDefaults = true
 }
 
+internal fun Response<*>.requestId(): String? = headers()["X-Request-ID"]?.takeIf { value ->
+    value.length in 1..128 && value.all { it.isLetterOrDigit() || it in "-_.:" }
+}
+
 fun Response<*>.requireSuccess() {
     if (isSuccessful) return
-    val requestId = headers()["X-Request-ID"]?.take(128)?.filter { it.isLetterOrDigit() || it in "-_.:" }
+    val requestId = requestId()
     // Never keep arbitrary HTML/private response bodies. Only bounded service diagnostics survive.
     val text = errorBody()?.use { body ->
         val source = body.source()
@@ -73,7 +79,7 @@ fun <T> Response<AuthEnvelope<T>>.requireEnvelope(): AuthEnvelope<T> {
         throw ApiFailure.Http(
             status = inferredStatus,
             serviceCode = envelope.code,
-            requestId = headers()["X-Request-ID"],
+            requestId = requestId(),
             serviceMessage = envelope.message.take(300),
             retryAfterSeconds = headers()["Retry-After"]?.toIntOrNull() ?: bodyRetryAfter,
         )
