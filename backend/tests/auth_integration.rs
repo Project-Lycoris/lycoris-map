@@ -798,7 +798,7 @@ async fn signup_logs_match_client_codes_and_omit_private_inputs() {
     let mut wrong_code = invalid.clone();
     wrong_code["verificationCode"] = serde_json::json!("919191");
     let duplicate_name = invalid.clone();
-    invalid["password"] = serde_json::json!("short");
+    invalid["password"] = serde_json::json!("z!1");
     let duplicate_email = register_body(&env, "new-name", "owner@example.com").await;
     for (path, body, code, outcome) in [
         ("/api/register", invalid, 4007, "invalid_password"),
@@ -851,7 +851,7 @@ async fn signup_logs_match_client_codes_and_omit_private_inputs() {
         for forbidden in [
             "@example.com",
             "bad-address",
-            "short",
+            "z!1",
             "taken-name",
             "new-name",
             "test-password",
@@ -868,14 +868,14 @@ async fn signup_logs_match_client_codes_and_omit_private_inputs() {
 async fn registration_checks_password_before_spending_code_and_can_assign_a_username() {
     let env = TestEnv::new().await;
     let mut body = register_body(&env, "   ", "private@example.com").await;
-    for invalid in ["1234567".to_owned(), "好".repeat(25)] {
+    for invalid in ["a🌻".to_owned(), "好".repeat(25)] {
         body["password"] = serde_json::json!(invalid);
         let response = submit_registration(&env, body.clone()).await;
         assert_eq!(response.status, StatusCode::BAD_REQUEST);
         assert_eq!(response.json()["code"], 4007);
     }
-    // 8 个 UTF-16 码元；空白用户名与昵称均不应回退到邮箱。
-    body["password"] = serde_json::json!("abcdef🌻");
+    // 4 个 UTF-16 码元；空白用户名与昵称均不应回退到邮箱。
+    body["password"] = serde_json::json!("ab🌻");
     let registered = submit_registration(&env, body).await;
     assert_eq!(registered.status, StatusCode::OK);
     let response = registered.json();
@@ -891,6 +891,33 @@ async fn registration_checks_password_before_spending_code_and_can_assign_a_user
     assert_eq!(other.status, StatusCode::OK);
     assert_eq!(other.json()["data"]["nickname"], "nickname");
     assert_ne!(other.json()["data"]["username"], username);
+}
+
+#[tokio::test]
+async fn registration_accepts_legacy_lengths_and_preserves_code_after_short_password() {
+    let env = TestEnv::new().await;
+    for length in 4..=7 {
+        let name = format!("legacy-{length}");
+        let email = format!("{name}@example.com");
+        let mut body = register_body(&env, &name, &email).await;
+        if length == 4 {
+            body["password"] = serde_json::json!("abc");
+            let response = submit_registration(&env, body.clone()).await;
+            assert_eq!(response.status, StatusCode::BAD_REQUEST);
+            assert_eq!(response.json()["code"], 4007);
+            assert_eq!(
+                response.json()["message"],
+                "Use at least 4 characters and no more than 72 UTF-8 bytes for your password."
+            );
+        }
+        // Retry with the original code, without issuing a second challenge.
+        let password = "x".repeat(length);
+        body["password"] = serde_json::json!(password);
+        let created = submit_registration(&env, body).await;
+        assert_eq!(created.status, StatusCode::OK);
+        assert!(created.session_cookie().is_some());
+        assert_eq!(login(&env, &email, &password).await.status, StatusCode::OK);
+    }
 }
 
 #[tokio::test]

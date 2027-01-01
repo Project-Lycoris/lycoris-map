@@ -38,7 +38,11 @@ fn invalid_registration_password() -> Response {
     web::api_error(
         StatusCode::BAD_REQUEST,
         4007,
-        "Use at least 8 characters and no more than 72 UTF-8 bytes for your password.",
+        format!(
+            "Use at least {} characters and no more than {} UTF-8 bytes for your password.",
+            password::MIN_REGISTRATION_PASSWORD_UTF16_UNITS,
+            password::MAX_BCRYPT_BYTES
+        ),
     )
 }
 

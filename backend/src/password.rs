@@ -16,8 +16,8 @@ use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 pub const MAX_BCRYPT_BYTES: usize = 72;
 /// 既有改密、重置流程的最短长度，按 Java `String.length()`（UTF-16 码元数）兼容。
 pub const MIN_PASSWORD_UTF16_UNITS: usize = 4;
-/// 仅对新注册生效，不影响存量账号凭据校验或升级。
-pub const MIN_REGISTRATION_PASSWORD_UTF16_UNITS: usize = 8;
+/// 旧版客户端仍允许注册 4 位密码。过渡期服务端兼容旧下限，新版客户端继续要求 8 位。
+pub const MIN_REGISTRATION_PASSWORD_UTF16_UNITS: usize = MIN_PASSWORD_UTF16_UNITS;
 /// 只用于生成计时对照哈希的固定输入；从不对应任何账号。
 const TIMING_REFERENCE_INPUT: &str = "lycoris-timing-reference";
 
