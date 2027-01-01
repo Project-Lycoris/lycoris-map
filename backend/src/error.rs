@@ -17,6 +17,19 @@ pub struct ApiResponse {
     pub data: Value,
 }
 
+/// In-process metadata only. Never buffer or log a response body to obtain its code.
+#[derive(Clone, Copy)]
+pub(crate) struct ApiCode(pub i32);
+
+impl IntoResponse for ApiResponse {
+    fn into_response(self) -> Response {
+        let code = ApiCode(self.code);
+        let mut response = axum::Json(self).into_response();
+        response.extensions_mut().insert(code);
+        response
+    }
+}
+
 impl ApiResponse {
     /// 成功体：`{"code":0,"message":"ok","data":...}`。
     pub fn ok(data: Value) -> Self {
@@ -90,7 +103,7 @@ impl ApiReply {
 impl IntoResponse for ApiReply {
     fn into_response(self) -> Response {
         match self.body {
-            ApiBody::Api(payload) => (self.status, axum::Json(payload)).into_response(),
+            ApiBody::Api(payload) => (self.status, payload).into_response(),
             ApiBody::Json(value) => (self.status, axum::Json(value)).into_response(),
             ApiBody::Text(text) => (
                 self.status,

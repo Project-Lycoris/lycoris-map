@@ -9,7 +9,6 @@ use crate::{
     web::{self, JsonBody},
 };
 use axum::{
-    Json,
     extract::{ConnectInfo, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -84,11 +83,11 @@ pub fn code_error(error: CodeError) -> Response {
     };
     let mut response = (
         status,
-        Json(ApiResponse {
+        ApiResponse {
             code,
             message: message.into(),
             data: json!({"retryAfterSeconds":retry}),
-        }),
+        },
     )
         .into_response();
     if let Some(retry) = retry {
@@ -166,11 +165,11 @@ pub async fn reset_password(
             let seconds = u32::try_from(retry_after_seconds.max(1)).unwrap_or(u32::MAX);
             let mut response = (
                 StatusCode::TOO_MANY_REQUESTS,
-                Json(ApiResponse {
+                ApiResponse {
                     code: 42932,
                     message: "Too many password reset attempts. Try again later.".into(),
                     data: json!({"retryAfterSeconds": seconds}),
-                }),
+                },
             )
                 .into_response();
             response.headers_mut().insert(
