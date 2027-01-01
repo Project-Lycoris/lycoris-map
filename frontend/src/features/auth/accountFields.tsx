@@ -140,8 +140,6 @@ export function accountError(error: unknown): string {
         if (error.code === 42931) return 'Too many incorrect codes. Try again in one hour.'
     }
     if (error instanceof Error) {
-        if (error.message === '账号已创建，请稍后登录')
-            return 'Your account was created. Please log in when the service is available.'
         if (error.message === '原密码错误或新密码不合法')
             return 'Check your current password and the new password.'
         return error.message

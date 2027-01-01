@@ -83,8 +83,10 @@ export const uiMessages = {
     'You can edit the suggested username.': '你可以修改系统推荐的用户名。',
     'Code sent. Valid for {time}.': '验证码已发送，剩余有效时间 {time}。',
     'Code expired. Request a new one.': '验证码已过期，请重新获取。',
-    'Your account was created. Please log in when the service is available.':
-        '账号已创建，请在服务恢复后登录。',
+    'Your account was created. Please log in with your new password.':
+        '账号已创建，请使用刚设置的密码登录。',
+    'We couldn’t confirm registration. Try logging in before registering again.':
+        '暂时无法确认注册结果，请先尝试登录，避免重复注册。',
     'Close languages': '关闭语言设置',
     'Close searching range': '关闭搜索范围',
     'Close searching type': '关闭搜索类别',

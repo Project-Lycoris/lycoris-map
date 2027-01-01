@@ -652,6 +652,163 @@ it.each([
         expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     },
 )
+function submitRegistration() {
+    fireEvent.click(screen.getByRole('button', { name: 'Register Here.' }))
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'test@example.test' } })
+    fireEvent.change(screen.getByLabelText('Verification Code'), { target: { value: '123456' } })
+    const pass = screen.getByLabelText('Password')
+    fireEvent.change(pass, { target: { value: 'long-pass' } })
+    fireEvent.submit(pass.closest('form')!)
+}
+it.each(['register', 'reset'])(
+    'clears and focuses only the rejected verification code on %s',
+    async (mode) => {
+        const reset = mode === 'reset'
+        const action = reset ? vi.spyOn(api, 'resetPassword') : vi.mocked(api.register)
+        const requestId = '080bc216-88c7-4d0b-99db-79598ee2aa35'
+        action.mockRejectedValueOnce(new ApiError(400, 'invalid', { code: 40021, requestId }))
+        setup()
+        await openAccount()
+        fireEvent.click(
+            screen.getByRole('button', { name: reset ? 'Forgot password?' : 'Register Here.' }),
+        )
+        const email = screen.getByLabelText('Email')
+        fireEvent.change(email, { target: { value: 'test@example.test' } })
+        const code = screen.getByLabelText('Verification Code')
+        fireEvent.change(code, { target: { value: '123456' } })
+        const password = screen.getByLabelText(reset ? 'New Password' : 'Password')
+        const other = screen.getByLabelText(reset ? 'Confirm Password' : 'Username')
+        const value = reset ? 'long-pass' : 'new-name'
+        fireEvent.change(password, { target: { value: 'long-pass' } })
+        fireEvent.change(other, { target: { value } })
+        fireEvent.submit(password.closest('form')!)
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('Verification code is invalid or expired.')
+        expect(alert).toHaveTextContent(`Request ID ${requestId}`)
+        expect(code).toHaveValue('')
+        expect(code).toHaveFocus()
+        expect(email).toHaveValue('test@example.test')
+        expect(password).toHaveValue('long-pass')
+        expect(other).toHaveValue(value)
+        const submit = screen.getByRole('button', { name: reset ? 'Reset Password' : 'Register' })
+        expect(submit).toBeDisabled()
+        fireEvent.click(submit)
+        expect(action).toHaveBeenCalledOnce()
+        fireEvent.change(code, { target: { value: '654321' } })
+        expect(screen.queryByText(/Request ID/)).not.toBeInTheDocument()
+        expect(submit).toBeEnabled()
+    },
+)
+it('keeps a usable code on 50322 and never shows a stale or unsafe request ID', async () => {
+    vi.spyOn(api, 'sendEmailCode').mockRejectedValueOnce(
+        new ApiError(503, 'unavailable', { code: 50322, requestId: 'req.send-1' }),
+    )
+    vi.mocked(api.register)
+        .mockRejectedValueOnce(
+            new ApiError(503, '账号已创建，请稍后登录', {
+                code: 50322,
+                requestId: 'req.submit-2',
+            }),
+        )
+        .mockRejectedValueOnce(
+            new ApiError(400, 'duplicate', {
+                code: 4008,
+                requestId: 'invalid@example.test',
+            }),
+        )
+        .mockRejectedValueOnce(new ApiError(503, 'unavailable', { requestId: 'req.submit-4' }))
+    setup()
+    await openAccount()
+    fireEvent.click(screen.getByRole('button', { name: 'Register Here.' }))
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'test@example.test' } })
+    const code = screen.getByLabelText('Verification Code')
+    fireEvent.change(code, { target: { value: '123456' } })
+    const pass = screen.getByLabelText('Password')
+    fireEvent.change(pass, { target: { value: 'long-pass' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send code' }))
+    expect(await screen.findByText('Request ID req.send-1')).toBeInTheDocument()
+    fireEvent.submit(pass.closest('form')!)
+    expect(await screen.findByText('Request ID req.submit-2')).toBeInTheDocument()
+    expect(screen.queryByText('Request ID req.send-1')).not.toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('previous unexpired code')
+    expect(code).toHaveValue('123456')
+    fireEvent.submit(pass.closest('form')!)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Choose another username')
+    expect(screen.queryByText(/Request ID/)).not.toBeInTheDocument()
+    expect(code).toHaveValue('123456')
+    fireEvent.submit(pass.closest('form')!)
+    expect(await screen.findByText('Request ID req.submit-4')).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('couldn’t confirm registration')
+    fireEvent.change(pass, { target: { value: 'short' } })
+    fireEvent.submit(pass.closest('form')!)
+    expect(screen.getByRole('alert')).toHaveTextContent('Use at least 8')
+    expect(screen.queryByText(/Request ID/)).not.toBeInTheDocument()
+})
+it.each([
+    new ApiError(503, 'Please sign in', { code: 50323 }),
+    new ApiError(503, '账号已创建，请稍后登录', { code: 503 }),
+    new ApiError(503, '账号已创建，请稍后登录'),
+    null,
+])('moves a confirmed signup without a session to a clean login form (%#)', async (error) => {
+    if (error) vi.mocked(api.register).mockRejectedValueOnce(error)
+    else vi.mocked(api.register).mockResolvedValueOnce(account('A'))
+    setup()
+    await openAccount()
+    submitRegistration()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Your account was created')
+    expect(screen.getByRole('heading', { name: 'Login' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Password')).toHaveValue('')
+    expect(screen.queryByLabelText('Verification Code')).not.toBeInTheDocument()
+    expect(api.register).toHaveBeenCalledOnce()
+    expect(api.login).not.toHaveBeenCalled()
+})
+it.each([
+    new ApiError(503, 'Unavailable'),
+    new ApiError(503, '账号已创建，请稍后登录', { code: 50399 }),
+    new ApiError(503, '账号已创建，请稍后登录。', { code: 503 }),
+    new ApiError(400, '账号已创建，请稍后登录', { code: 50323 }),
+    new ApiError(400, '账号已创建，请稍后登录'),
+    ApiError.network('offline'),
+    null,
+])(
+    'does not claim creation or an email conflict on an uncertain registration (%#)',
+    async (error) => {
+        if (error) vi.mocked(api.register).mockRejectedValueOnce(error)
+        else vi.mocked(api.register).mockResolvedValueOnce(null)
+        setup()
+        await openAccount()
+        submitRegistration()
+        expect(await screen.findByRole('alert')).toHaveTextContent('couldn’t confirm registration')
+        expect(api.register).toHaveBeenCalledOnce()
+    },
+)
+it('never resumes a queued bookmark for another session after signup', async () => {
+    vi.mocked(api.register).mockImplementationOnce(async () => {
+        server = account('B')
+        return account('A')
+    })
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'Bookmark place' }))
+    submitRegistration()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Your account was created')
+    expect(places.setFavorite).not.toHaveBeenCalled()
+    expect(screen.getByRole('heading', { name: 'Login' })).toBeInTheDocument()
+})
+it('does not reopen a dismissed registration when session confirmation fails', async () => {
+    const response = deferred<User | null>()
+    vi.mocked(api.register).mockReturnValueOnce(response.promise)
+    setup()
+    await openAccount()
+    submitRegistration()
+    await waitFor(() => expect(api.register).toHaveBeenCalledOnce())
+    fireEvent.click(screen.getByRole('button', { name: 'Close account window' }))
+    await act(async () => {
+        response.resolve(account('A'))
+    })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Login' })).toBeEnabled())
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
 it('returns to email entry after the server consumes a code for an already registered email', async () => {
     vi.mocked(api.register).mockRejectedValueOnce(new ApiError(400, 'duplicate', { code: 4002 }))
     vi.spyOn(api, 'sendEmailCode').mockResolvedValue({

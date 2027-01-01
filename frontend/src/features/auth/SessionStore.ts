@@ -252,10 +252,24 @@ export class SessionStore {
             throw new Error('Could not confirm updated profile. Refresh and try again.')
         this.publish({ user })
     }
+    // Registration already committed. Retry only the Cookie read, never the POST.
+    // A different account or a change in another tab must not resume a pending action.
+    private async confirmRegistration(created: User | null | void, epoch: number) {
+        if (!created?.publicId) throw new Error('Invalid account response')
+        for (let attempt = 0; attempt < 2 && epoch === this.snapshot.epoch; attempt++) {
+            const user = await this.me().catch(() => null)
+            if (!user) continue
+            if (epoch !== this.snapshot.epoch || user.publicId !== created.publicId) break
+            this.adopt(user)
+            return user
+        }
+        if (epoch === this.snapshot.epoch) this.adopt(null)
+        return null
+    }
     private async transition(
-        task: () => Promise<unknown>,
+        task: () => Promise<User | null | void>,
         requireOwner: boolean,
-        reconcileAfter = true,
+        after: 'reconcile' | 'anonymous' | 'register' = 'reconcile',
     ) {
         if (this.snapshot.busy) throw new Error('Please wait for the current account request.')
         const previous = this.snapshot.scope
@@ -276,13 +290,16 @@ export class SessionStore {
                 }
                 this.discard()
                 this.emitChange()
+                const startedEpoch = this.snapshot.epoch
                 try {
                     // Do not abort Set-Cookie responses or start a second cookie
                     // write while this one can still complete in the browser.
-                    await task()
+                    const result = await task()
+                    if (after === 'register')
+                        return await this.confirmRegistration(result, startedEpoch)
                     // Recovery is complete once acknowledged; a failed follow-up read
                     // must not turn a successful password reset into a retry prompt.
-                    if (!reconcileAfter) {
+                    if (after === 'anonymous') {
                         this.discard('anonymous')
                         return null
                     }
@@ -291,8 +308,12 @@ export class SessionStore {
                     if (epoch === this.snapshot.epoch) this.adopt(user)
                     return user
                 } catch (error) {
-                    // A failed register may already have created the account;
-                    // a failed logout may have left the server session intact.
+                    // A rejected or interrupted registration cannot identify the Cookie owner.
+                    if (after === 'register') {
+                        if (startedEpoch === this.snapshot.epoch) this.adopt(null)
+                        throw error
+                    }
+                    // A failed logout may have left the server session intact.
                     const epoch = this.snapshot.epoch
                     try {
                         const user = await this.me()
@@ -315,9 +336,10 @@ export class SessionStore {
         }
     }
     login = (input: api.LoginInput) => this.transition(() => api.login(input), false)
-    register = (input: api.RegisterInput) => this.transition(() => api.register(input), false)
+    register = (input: api.RegisterInput) =>
+        this.transition(() => api.register(input), false, 'register')
     resetPassword = (input: api.ResetPasswordInput) =>
-        this.transition(() => api.resetPassword(input), false, false)
+        this.transition(() => api.resetPassword(input), false, 'anonymous')
     logout = () =>
         this.transition(async () => {
             try {
@@ -365,7 +387,7 @@ export class SessionStore {
                     if (ownerPublicId) markConfirmedDeletionForCleanup(ownerPublicId)
                 },
                 true,
-                false,
+                'anonymous',
             )
             await runCleanup().catch(() => undefined)
             await this.client.invalidateQueries({ queryKey: publicKeys.markers() })

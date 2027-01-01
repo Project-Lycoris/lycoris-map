@@ -16,17 +16,35 @@ import {
     validEmailAddress,
 } from './accountFields'
 
+const legacyCreatedMessage = '账号已创建，请稍后登录'
+function notice(message: string, cause?: unknown) {
+    const id = cause instanceof ApiError ? cause.requestId : undefined
+    return { message, requestId: id && /^[a-z0-9._-]{1,128}$/i.test(id) ? id : undefined }
+}
+function AuthAlert({ message, requestId }: ReturnType<typeof notice>) {
+    const ui = useUi()
+    return (
+        <p className="account-status" role="alert">
+            {ui.message(message)}
+            {requestId && (
+                <span className="account-request-id">
+                    {ui.text('Request ID {id}', { id: requestId })}
+                </span>
+            )}
+        </p>
+    )
+}
+
 export function AuthForm({ register, reset = false }: { register: boolean; reset?: boolean }) {
     const ui = useUi(),
         usernameRuleId = useId(),
         session = useSession(),
         flow = useAccountFlow()!
     const emailInput = useRef<HTMLInputElement>(null)
-    const focusEmailAfterSubmit = useRef(false)
+    const focusAfterSubmit = useRef<'email' | 'code' | null>(null)
     const codeInput = useRef<HTMLInputElement>(null)
     const passwordInput = useRef<HTMLInputElement>(null)
     const [showCredentials, setShowCredentials] = useState(!register)
-    const [requestId, setRequestId] = useState<string>()
     const [emailBlurred, setEmailBlurred] = useState(false)
     const passwordRuleId = useId()
     const [identity, setIdentity] = useState(() =>
@@ -36,8 +54,10 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
         [password, setPassword] = useState('')
     const [confirmation, setConfirmation] = useState(''),
         [code, setCode] = useState('')
-    const [error, setError] = useState<string | null>(null),
-        [sendError, setSendError] = useState<string | null>(null)
+    const [error, setSubmitError] = useState<ReturnType<typeof notice> | null>(null),
+        [sendError, setSendError] = useState<ReturnType<typeof notice> | null>(null)
+    const setError = (message: string | null, cause?: unknown) =>
+        setSubmitError(message ? notice(message, cause) : null)
     const [sending, setSending] = useState(false),
         [expiresAt, setExpiresAt] = useState(0),
         [loginLockUntil, setLoginLockUntil] = useState(0)
@@ -50,9 +70,10 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
     const sendUntil = deadline?.resendAt ?? 0
     const lockUntil = deadline?.lockedUntil ?? loginLockUntil
     useEffect(() => {
-        if (!busy && focusEmailAfterSubmit.current) {
-            focusEmailAfterSubmit.current = false
-            emailInput.current?.focus()
+        if (!busy && focusAfterSubmit.current) {
+            const target = focusAfterSubmit.current === 'code' ? codeInput : emailInput
+            focusAfterSubmit.current = null
+            target.current?.focus()
         }
     }, [busy, error])
     useEffect(() => {
@@ -82,12 +103,17 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
     const resetVerification = () => {
         setExpiresAt(0)
         setShowCredentials(!register)
-        setRequestId(undefined)
         setError(null)
         setSendError(null)
         setCode('')
         setPassword('')
         setConfirmation('')
+    }
+    const signInAfterRegistration = () => {
+        if (!flow.isCurrent(flow.round)) return
+        resetVerification()
+        flow.setView('login')
+        flow.notify('Your account was created. Please log in with your new password.')
     }
     const failed = (error: unknown, fromSend = false) => {
         const delay = retryDelaySeconds(error)
@@ -103,20 +129,17 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
         if (!flow.isCurrent(flow.round)) return
         setNow(time)
         if (fromSend) {
-            setSendError(accountError(error))
-            if (
-                error instanceof ApiError &&
-                error.requestId &&
-                /^[a-z0-9._-]{1,128}$/i.test(error.requestId)
-            )
-                setRequestId(error.requestId)
+            setSendError(notice(accountError(error), error))
         } else {
             // A duplicate email consumes the code. A username conflict can reuse it.
             if (register && error instanceof ApiError && error.code === 4002) {
                 resetVerification()
-                focusEmailAfterSubmit.current = true
+                focusAfterSubmit.current = 'email'
+            } else if (verification && error instanceof ApiError && error.code === 40021) {
+                setCode('')
+                focusAfterSubmit.current = 'code'
             }
-            setError(accountError(error))
+            setError(accountError(error), verification ? error : undefined)
         }
         if (!verification && error instanceof ApiError && error.code === 42933)
             setLoginLockUntil(until)
@@ -125,7 +148,6 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
         if (busy || remaining) return
         if (!validEmail) return
         setSending(true)
-        setRequestId(undefined)
         setError(null)
         setSendError(null)
         try {
@@ -150,6 +172,7 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
     const submit = async (event: FormEvent) => {
         event.preventDefault()
         if (!session.store || busy || locked) return
+        setSendError(null)
         if (verification && !validEmail) {
             setError('Enter a valid email address.')
             return
@@ -181,7 +204,6 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
             return
         }
         setError(null)
-        setSendError(null)
         try {
             if (reset) {
                 await session.store.resetPassword({
@@ -194,20 +216,51 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
                     flow.notify('Password reset. Please log in with your new password.')
                 }
             } else {
-                if (register)
-                    await session.store.register({
+                if (register) {
+                    const registered = await session.store.register({
                         username: identity.trim(),
                         email: email.trim().toLowerCase(),
                         password,
                         verificationCode: code,
                     })
-                else await session.store.login({ username: identity.trim(), password })
+                    if (
+                        !registered ||
+                        session.store.getSnapshot().scope?.publicId !== registered.publicId
+                    )
+                        return signInAfterRegistration()
+                } else await session.store.login({ username: identity.trim(), password })
                 await flow.authenticated(flow.round)
             }
             setPassword('')
             setConfirmation('')
             setCode('')
         } catch (error) {
+            if (register && flow.isCurrent(flow.round)) {
+                const legacyCreated =
+                    error instanceof ApiError &&
+                    (error.code === 503 || error.code === undefined) &&
+                    error.message === legacyCreatedMessage
+                if (
+                    error instanceof ApiError &&
+                    error.status === 503 &&
+                    (error.code === 50323 || legacyCreated)
+                )
+                    return signInAfterRegistration()
+                if (
+                    !(error instanceof ApiError) ||
+                    error.status === 0 ||
+                    error.status === 408 ||
+                    error.code === 50323 ||
+                    legacyCreated ||
+                    (error.status >= 500 && error.code !== 50321 && error.code !== 50322)
+                ) {
+                    setError(
+                        'We couldn’t confirm registration. Try logging in before registering again.',
+                        error,
+                    )
+                    return
+                }
+            }
             if (!verification) setPassword('')
             failed(error)
         }
@@ -279,16 +332,7 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
                         </DesignButton>
                     </div>
                 )}
-                {sendError && (
-                    <p className="account-status" role="alert">
-                        {ui.message(sendError)}
-                        {requestId && (
-                            <span className="account-request-id">
-                                {ui.text('Request ID {id}', { id: requestId })}
-                            </span>
-                        )}
-                    </p>
-                )}
+                {sendError && <AuthAlert {...sendError} />}
                 {expiresAt > 0 && !locked && !sendError && (
                     <p className="account-status" role="status" aria-live="off">
                         {validity > 0
@@ -356,7 +400,10 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
                                 autoComplete="new-password"
                                 required
                                 value={confirmation}
-                                onChange={(event) => setConfirmation(event.target.value)}
+                                onChange={(event) => {
+                                    setConfirmation(event.target.value)
+                                    setError(null)
+                                }}
                                 disabled={busy}
                             />
                         )}
@@ -408,11 +455,11 @@ export function AuthForm({ register, reset = false }: { register: boolean; reset
                     </DesignButton>
                 )}
             </p>
-            {(error || flow.message) && (
-                <p className="account-status" role="alert">
-                    {ui.message(error ?? flow.message)}
-                </p>
-            )}
+            {error ? (
+                <AuthAlert {...error} />
+            ) : flow.message ? (
+                <AuthAlert {...notice(flow.message)} />
+            ) : null}
             <AccountSubmit
                 disabled={
                     busy ||
